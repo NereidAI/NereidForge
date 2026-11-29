@@ -208,7 +208,10 @@ jobs:
             platforms: linux/amd64,linux/arm64
             build-args: |
               VITE_APP_VERSION=@IMMUTABLE@
-              VITE_IMAGE_TAG=@IMMUTABLE@
+              # UI image selection must resolve through the floating dev tag;
+              # the immutable build identity stays in VITE_APP_VERSION and the
+              # OCI annotations, never in a selectable image reference.
+              VITE_IMAGE_TAG=0.0.0-dev
     steps:
       - uses: actions/checkout@v7
       - id: stamp
