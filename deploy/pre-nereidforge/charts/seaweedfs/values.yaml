@@ -51,6 +51,20 @@ s3:
   # nereidforge/optimized/* for the serving images that cannot authenticate.
   existingSecret: seaweedfs-s3-credentials
   configKey: s3-config.json
+  # Readiness gates on the S3 gateway's own health endpoint. The anonymous
+  # root path answers 403 by policy, so /status (200 once the listener serves)
+  # is the probe target; an httpGet on / would never go ready. Without this
+  # gate, helm --wait and rollout status return as soon as the process starts,
+  # before port 8333 accepts connections, and cold-start bucket provisioning
+  # races the listener (connection refused). Set to null to disable.
+  readinessProbe:
+    httpGet:
+      path: /status
+      port: s3
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 12
   resources:
     limits:
       cpu: "1"

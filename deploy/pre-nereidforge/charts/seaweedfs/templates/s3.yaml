@@ -37,6 +37,10 @@ spec:
           ports:
             - name: s3
               containerPort: 8333
+          {{- with .Values.s3.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           resources:
             {{- toYaml .Values.s3.resources | nindent 12 }}
           volumeMounts:
