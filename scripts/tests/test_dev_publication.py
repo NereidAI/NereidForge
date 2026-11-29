@@ -229,20 +229,30 @@ class DevelopmentPublicationTest(unittest.TestCase):
         self.assertNotIn("needs.alias-images.result != 'failure'", charts)
 
     def test_development_charts_keep_the_floating_identity_without_sha_pins(self):
-        """Dev charts package and publish as 0.0.0-dev only. The short-sha
-        identity stays on immutable images, never inside a development chart."""
+        """Dev charts delegate to the shared reusable engine on its
+        development channel, which packages 0.0.0-dev only and stamps the
+        source revision annotation inside the archive. The short-sha identity
+        stays on immutable images, never inside a development chart."""
         charts = job_block(self.text, "publish-charts")
-        self.assertIn('CHART_VERSION="$FLOATING"', charts)
         self.assertIn(
-            'package="${RUNNER_TEMP}/charts/${CHART_NAME}-${FLOATING}.tgz"',
+            "uses: NereidAI/.github/.github/workflows/publish-chart.yml@v1",
             charts,
         )
-        self.assertIn('pre_publish_floating_chart', charts)
+        self.assertIn("channel: development", charts)
+        # Render-only placeholders travel through the engine's lint/template
+        # gate; no real values or secrets are embedded at publication.
+        self.assertIn("set-values: ${{ matrix.set_values }}", charts)
+        self.assertIn("frontend.ingress.host=forge.example.test", charts)
+        # The job must not re-inline a packaging/publish implementation: the
+        # reusable engine owns normalization, revision stamping, the ORAS
+        # force-replace path, and the anonymous pullback byte verification.
+        self.assertNotIn("pre_publish_floating_chart", charts)
+        self.assertNotIn("03_package-charts.sh", charts)
+        self.assertNotIn("oras push", charts)
+        # The reusable development channel only ever selects 0.0.0-dev; no
+        # short-sha chart identity can enter this job.
+        self.assertNotIn("0.0.0-dev-", charts)
         self.assertNotIn('pre_publish_chart ', charts)
-        # The render gate treats any non-floating suite image as a failure.
-        self.assertIn('development chart must reference only floating', charts)
-        # The anonymous step must not pull a short-sha chart identity.
-        self.assertNotIn('helm pull "oci://$repository" --version "$IMMUTABLE"', charts)
 
     def test_gpu_images_are_not_static_chart_install_dependencies(self):
         chart_text = "\n".join(

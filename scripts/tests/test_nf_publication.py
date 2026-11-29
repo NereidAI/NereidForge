@@ -226,10 +226,12 @@ class HelperOwnershipTests(unittest.TestCase):
 
     def test_publish_dev_imports_only_the_nf_helper(self):
         workflow = PUBLISH_DEV.read_text(encoding="utf-8")
-        self.assertEqual(workflow.count("source scripts/lib/nf_publication.sh"), 2)
+        # Only the image preflight still sources the NF helper; floating chart
+        # publication delegates to the shared reusable engine.
+        self.assertEqual(workflow.count("source scripts/lib/nf_publication.sh"), 1)
         self.assertNotIn("source deploy/pre-nereidforge/scripts/lib/publication.sh", workflow)
         self.assertIn("pre_oras_resolve", workflow)
-        self.assertIn("pre_publish_floating_chart", workflow)
+        self.assertNotIn("pre_publish_floating_chart", workflow)
         # The immutable helper stays reserved for release publication.
         self.assertNotIn("pre_publish_chart ", workflow)
 
