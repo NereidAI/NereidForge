@@ -583,7 +583,9 @@ class DevelopmentGateTests(unittest.TestCase):
 
     def test_nf_delivery_has_no_pre_source_dependency(self):
         self.assertNotIn("deploy/pre-nereidforge/scripts", self.text)
-        self.assertEqual(self.text.count("source scripts/lib/nf_publication.sh"), 2)
+        # Only the image preflight sources the NF helper; the floating chart
+        # job delegates to the shared reusable publication engine.
+        self.assertEqual(self.text.count("source scripts/lib/nf_publication.sh"), 1)
 
 
 class CacheClassificationTests(unittest.TestCase):

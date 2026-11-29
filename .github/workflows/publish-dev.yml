@@ -15,10 +15,15 @@
 # workflow owns the five supporting charts and the pre installer.
 #
 # Development charts keep the rolling 0.0.0-dev identity inside Chart.yaml:
-# every profile publishes the same three floating NF charts, whose image
-# references stay on 0.0.0-dev and resolve through the floating image aliases,
-# so no development chart is ever bound to a short-sha identity. Only a v*
-# release tag pins the charts to an immutable bare SemVer (publish-images.yml).
+# every profile publishes the same three floating NF charts through the shared
+# reusable publication engine (NereidAI/.github publish-chart.yml@v1), whose
+# image references stay on 0.0.0-dev and resolve through the floating image
+# aliases, so no development chart is ever bound to a short-sha identity. The
+# engine stamps the exact source commit into the archive's
+# org.opencontainers.image.revision annotation, giving the digest-frozen
+# floating chart an intrinsic verifier checkout without a hand-managed
+# variable. Only a v* release tag pins the charts to an immutable bare SemVer
+# (publish-images.yml), where the revision stamp never runs.
 #
 # Image builds push only immutable tags. An existing immutable tag is reused,
 # never overwritten, and its source revision is checked before any build starts.
@@ -657,140 +662,30 @@ jobs:
     # rebuilding any builder image.
     if: >-
       ${{ always() && needs.alias-images.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        # NF owns exactly these three charts. The shared publication engine
+        # packages each with the rolling 0.0.0-dev identity and stamps the
+        # exact source commit into the archive's
+        # org.opencontainers.image.revision annotation, so the digest-frozen
+        # floating chart carries its own reproducible verifier checkout. The
+        # release workflow publishes the same three charts through the same
+        # reusable engine on protected v* tags, where revision stamping never
+        # runs.
         include:
           - name: nereidforge-ml-backend
             path: charts/ml-backend
-            set-values: ''
+            set_values: ''
           - name: nereidforge
             path: charts/nereidforge
-            set-values: frontend.ingress.host=forge.example.test
+            set_values: frontend.ingress.host=forge.example.test
           - name: nereidforge-tenant-check
             path: charts/tenant-check
-            set-values: ''
-    steps:
-      - uses: actions/checkout@v7
-      - uses: azure/setup-helm@v5
-        with:
-          version: v3.18.3
-      - uses: oras-project/setup-oras@v2
-        with:
-          version: 1.4.0
-      - name: Package and render the floating development chart
-        env:
-          CHART_PATH: ${{ matrix.path }}
-          CHART_NAME: ${{ matrix.name }}
-          SET_VALUES: ${{ matrix.set-values }}
-          FLOATING: ${{ needs.alias-images.outputs.floating }}
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/charts"
-          values_args=()
-          while IFS= read -r assignment; do
-            [[ -z "$assignment" ]] || values_args+=(--set "$assignment")
-          done <<< "$SET_VALUES"
-          helm lint "$CHART_PATH" "${values_args[@]}"
-          # The shared packager normalizes tar/gzip metadata so an interrupted
-          # same-commit rerun can byte-verify and reuse an existing chart.
-          # Development charts keep the rolling 0.0.0-dev identity; only a v*
-          # release tags an immutable bare SemVer into the chart.
-          CHART_VERSION="$FLOATING" \
-            CHARTS_OUTPUT_DIR="${RUNNER_TEMP}/charts" \
-            CHARTS_ARCHIVE="${RUNNER_TEMP}/nereidforge-charts.tar.gz" \
-            bash scripts/03_package-charts.sh
-          package="${RUNNER_TEMP}/charts/${CHART_NAME}-${FLOATING}.tgz"
-          test -s "$package"
-          metadata="$(helm show chart "$package")"
-          test "$(awk '/^name:/ {print $2; exit}' <<< "$metadata")" = "$CHART_NAME"
-          test "$(awk '/^version:/ {print $2; exit}' <<< "$metadata")" = "$FLOATING"
-          test "$(awk '/^appVersion:/ {print $2; exit}' <<< "$metadata" | tr -d '"')" = "$FLOATING"
-          helm template "$CHART_NAME" "$package" "${values_args[@]}" \
-            > "${RUNNER_TEMP}/${CHART_NAME}.yaml"
-          python3 - "${RUNNER_TEMP}/${CHART_NAME}.yaml" "$FLOATING" <<'PY'
-          import pathlib
-          import re
-          import sys
-
-          rendered = pathlib.Path(sys.argv[1]).read_text()
-          references = set(re.findall(
-              r"ghcr\.io/nereidai/[A-Za-z0-9][A-Za-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9._-]*",
-              rendered,
-          ))
-          # Fail closed on any short-sha pin or stray tag in a development
-          # chart: every suite-owned image must stay on the rolling tag.
-          mismatches = sorted(ref for ref in references if not ref.endswith(":" + sys.argv[2]))
-          if mismatches:
-              raise SystemExit("development chart must reference only floating "
-                               + sys.argv[2] + " images: " + ", ".join(mismatches))
-          PY
-      - name: Log in to GHCR with isolated publisher configuration
-        env:
-          GHCR_USERNAME: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HELM_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/helm-config.json
-          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
-        run: |
-          set -euo pipefail
-          mkdir -p "$(dirname "$HELM_REGISTRY_CONFIG")" "$(dirname "$ORAS_REGISTRY_CONFIG")"
-          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io \
-            --username "$GHCR_USERNAME" --password-stdin
-          printf '%s' "$GHCR_TOKEN" | oras login ghcr.io \
-            --registry-config "$ORAS_REGISTRY_CONFIG" \
-            --username "$GHCR_USERNAME" --password-stdin
-      - name: Publish the floating development chart
-        env:
-          CHART_NAME: ${{ matrix.name }}
-          FLOATING: ${{ needs.alias-images.outputs.floating }}
-          HELM_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/helm-config.json
-          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
-        run: |
-          set -euo pipefail
-          source scripts/lib/nf_publication.sh
-          pre_publish_floating_chart "ghcr.io/nereidai/charts/$CHART_NAME" \
-            "${RUNNER_TEMP}/charts/${CHART_NAME}-${FLOATING}.tgz" \
-            "$FLOATING"
-      - name: Anonymously verify the floating chart identity and render it
-        env:
-          CHART_NAME: ${{ matrix.name }}
-          SET_VALUES: ${{ matrix.set-values }}
-          FLOATING: ${{ needs.alias-images.outputs.floating }}
-          HELM_CONFIG_HOME: ${{ runner.temp }}/anonymous/helm/config
-          HELM_CACHE_HOME: ${{ runner.temp }}/anonymous/helm/cache
-          HELM_DATA_HOME: ${{ runner.temp }}/anonymous/helm/data
-          HELM_REGISTRY_CONFIG: ${{ runner.temp }}/anonymous/helm/registry-config.json
-          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/anonymous/oras-config.json
-        run: |
-          set -euo pipefail
-          mkdir -p "$HELM_CONFIG_HOME" "$HELM_CACHE_HOME" "$HELM_DATA_HOME" \
-            "$(dirname "$ORAS_REGISTRY_CONFIG")" "${RUNNER_TEMP}/anonymous/floating"
-          repository="ghcr.io/nereidai/charts/$CHART_NAME"
-          helm pull "oci://$repository" --version "$FLOATING" \
-            --destination "${RUNNER_TEMP}/anonymous/floating"
-          floating_package="${RUNNER_TEMP}/anonymous/floating/${CHART_NAME}-${FLOATING}.tgz"
-          test -s "$floating_package"
-          cmp "${RUNNER_TEMP}/charts/${CHART_NAME}-${FLOATING}.tgz" "$floating_package"
-          metadata="$(helm show chart "$floating_package")"
-          test "$(awk '/^version:/ {print $2; exit}' <<< "$metadata")" = "$FLOATING"
-          test "$(awk '/^appVersion:/ {print $2; exit}' <<< "$metadata" | tr -d '"')" = "$FLOATING"
-          floating_digest="$(oras resolve --registry-config "$ORAS_REGISTRY_CONFIG" \
-            "${repository}:${FLOATING}")"
-          values_args=()
-          while IFS= read -r assignment; do
-            [[ -z "$assignment" ]] || values_args+=(--set "$assignment")
-          done <<< "$SET_VALUES"
-          rendered="${RUNNER_TEMP}/anonymous/${CHART_NAME}.yaml"
-          helm template "$CHART_NAME" "$floating_package" "${values_args[@]}" \
-            > "$rendered"
-          test -s "$rendered"
-          if grep -Eq 'ghcr\.io/nereidai/[A-Za-z0-9][A-Za-z0-9._/-]*:0\.0\.0-dev-[0-9a-f]{7}' "$rendered"; then
-            echo "::error::floating chart leaks a short-sha image reference" >&2
-            exit 1
-          fi
-          {
-            echo "Floating chart: oci://${repository}:${FLOATING}@${floating_digest}"
-            echo "Anonymous pull is byte-identical to the packaged archive and renders only ${FLOATING} images."
-          } >> "$GITHUB_STEP_SUMMARY"
+            set_values: ''
+    uses: NereidAI/.github/.github/workflows/publish-chart.yml@v1
+    with:
+      chart-path: ${{ matrix.path }}
+      chart-name: ${{ matrix.name }}
+      channel: development
+      set-values: ${{ matrix.set_values }}
