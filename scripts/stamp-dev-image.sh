@@ -18,7 +18,13 @@ fi
 
 {
   echo "build_args<<BUILD_ARGS_EOF"
-  echo "VERSION=$IMMUTABLE"
+  # Development images keep the rolling 0.0.0-dev tag as their in-image
+  # version. The immutable 0.0.0-dev-<sha7> identity stays on the registry
+  # tag and on the OCI annotations below; baking it into VERSION would leak
+  # a short-sha reference into runtime image selection (NF_IMAGE_TAG /
+  # VITE_IMAGE_TAG feed compiled KFP pipelines and UI defaults), which must
+  # resolve through the floating tag on every development deployment.
+  echo "VERSION=0.0.0-dev"
   echo "GIT_SHA=$GITHUB_SHA"
   echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if [[ -n "$extra" ]]; then printf '%s\n' "$extra"; fi

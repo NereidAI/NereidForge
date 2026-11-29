@@ -322,6 +322,49 @@ class DevelopmentPublicationTest(unittest.TestCase):
             output_block(single, "build_args"),
         )
 
+    def test_stamp_keeps_in_image_version_floating_while_annotations_stay_immutable(self):
+        # The immutable short-sha identity belongs to registry tags and OCI
+        # annotations only. VERSION feeds NF_IMAGE_TAG/VITE_IMAGE_TAG, which
+        # select runtime images inside compiled KFP pipelines and the UI, so
+        # a development build must bake the rolling 0.0.0-dev tag there.
+        output = self.stamp("linux/amd64")
+        build_args = output_block(output, "build_args")
+        self.assertIn("VERSION=0.0.0-dev", build_args)
+        self.assertNotIn("VERSION=0.0.0-dev-abcdef1", build_args)
+        self.assertIn("GIT_SHA=abcdef1234567890", build_args)
+        # Build-time FROM bases keep their immutable pin: image DAG
+        # provenance is separate from runtime workload selection.
+        self.assertIn("BASE_IMAGE=example/base:0.0.0-dev-abcdef1", build_args)
+        annotations = output_block(output, "annotations")
+        self.assertIn(
+            "manifest:org.opencontainers.image.version=0.0.0-dev-abcdef1",
+            annotations,
+        )
+        self.assertIn(
+            "manifest:org.opencontainers.image.revision=abcdef1234567890",
+            annotations,
+        )
+
+    def test_frontend_selects_floating_images_while_display_version_stays_exact(self):
+        job = job_block(self.text, "publish-applications")
+        self.assertIn("VITE_IMAGE_TAG=0.0.0-dev", job)
+        self.assertNotIn("VITE_IMAGE_TAG=@IMMUTABLE@", job)
+        # The footer display version still carries the exact build identity.
+        self.assertIn("VITE_APP_VERSION=@IMMUTABLE@", job)
+
+    def test_runtime_base_pins_remain_build_time_only(self):
+        # RUNTIME_IMAGE/BASE_IMAGE immutable args are Dockerfile FROM bases
+        # for the image build DAG, not workload references; they must keep
+        # resolving to the same-run immutable tags.
+        dependent = job_block(self.text, "publish-dependent")
+        self.assertIn(
+            "RUNTIME_IMAGE=ghcr.io/nereidai/nf-runtime:@IMMUTABLE@", dependent
+        )
+        self.assertIn(
+            "XPU_BASE_IMAGE=ghcr.io/nereidai/trainer-xpu-base:@IMMUTABLE@",
+            dependent,
+        )
+
         multiple = self.stamp("linux/amd64,linux/arm64")
         self.assertTrue(
             all(
