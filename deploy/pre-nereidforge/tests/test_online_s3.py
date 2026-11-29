@@ -32,6 +32,11 @@ def load_helper(name):
 provision_s3_buckets = load_helper("provision_s3_buckets")
 s3_credentials = load_helper("s3_credentials")
 
+try:
+    from botocore.exceptions import EndpointConnectionError
+except ImportError:  # pragma: no cover - boto3 is an installer runtime dependency
+    EndpointConnectionError = None
+
 
 def response(status=200):
     return {"ResponseMetadata": {"HTTPStatusCode": status}}
@@ -143,6 +148,74 @@ class BucketProvisioningTest(unittest.TestCase):
         s3 = FakeS3(create_error=FakeS3Error("BucketAlreadyOwnedByYou", 409))
         provision_s3_buckets.ensure_bucket(s3, "mlpipeline")
         self.assertIn(("list", "mlpipeline", 1), s3.calls)
+
+
+@unittest.skipIf(EndpointConnectionError is None, "botocore is an installer dependency")
+class ConnectionRetryTest(unittest.TestCase):
+    def setUp(self):
+        self._saved = (
+            provision_s3_buckets.CONNECTION_RETRY_ATTEMPTS,
+            provision_s3_buckets.CONNECTION_RETRY_BASE_DELAY,
+            provision_s3_buckets.CONNECTION_RETRY_MAX_DELAY,
+        )
+        provision_s3_buckets.CONNECTION_RETRY_ATTEMPTS = 4
+        provision_s3_buckets.CONNECTION_RETRY_BASE_DELAY = 0
+        provision_s3_buckets.CONNECTION_RETRY_MAX_DELAY = 0
+        self.sleeps = []
+        self._orig_sleep = provision_s3_buckets.time.sleep
+        provision_s3_buckets.time.sleep = self.sleeps.append
+
+    def tearDown(self):
+        (
+            provision_s3_buckets.CONNECTION_RETRY_ATTEMPTS,
+            provision_s3_buckets.CONNECTION_RETRY_BASE_DELAY,
+            provision_s3_buckets.CONNECTION_RETRY_MAX_DELAY,
+        ) = self._saved
+        provision_s3_buckets.time.sleep = self._orig_sleep
+
+    def test_connection_refused_is_retried_until_the_listener_serves(self):
+        class FlakyS3(FakeS3):
+            def __init__(self, failures):
+                super().__init__(existing={"mlpipeline"})
+                self.failures = failures
+
+            def head_bucket(self, Bucket):
+                if self.failures:
+                    self.failures -= 1
+                    self.calls.append(("head", Bucket))
+                    raise EndpointConnectionError(endpoint_url="http://s3:8333")
+                return super().head_bucket(Bucket)
+
+        s3 = FlakyS3(failures=2)
+        provision_s3_buckets.ensure_buckets(s3, ("mlpipeline",))
+        self.assertEqual(
+            [call for call in s3.calls if call[0] == "head"],
+            [("head", "mlpipeline")] * 3,
+        )
+        self.assertEqual(len(self.sleeps), 2)
+
+    def test_persistent_connection_failure_fails_closed_after_bounded_retries(self):
+        s3 = FakeS3(existing={"mlpipeline"})
+
+        def always_refused(Bucket):
+            s3.calls.append(("head", Bucket))
+            raise EndpointConnectionError(endpoint_url="http://s3:8333")
+
+        s3.head_bucket = always_refused
+        with self.assertRaises(EndpointConnectionError):
+            provision_s3_buckets.ensure_buckets(s3, ("mlpipeline",))
+        self.assertEqual(
+            [call for call in s3.calls if call[0] == "head"],
+            [("head", "mlpipeline")] * 4,
+        )
+        self.assertEqual(len(self.sleeps), 3)
+
+    def test_http_and_auth_errors_are_never_retried(self):
+        s3 = FakeS3(head_error=FakeS3Error("AccessDenied", 403))
+        with self.assertRaises(FakeS3Error):
+            provision_s3_buckets.ensure_buckets(s3, ("mlpipeline",))
+        self.assertEqual(s3.calls, [("head", "mlpipeline")])
+        self.assertEqual(self.sleeps, [])
 
 
 class CredentialSecretTest(unittest.TestCase):
@@ -257,6 +330,28 @@ class PreChartRenderingTest(unittest.TestCase):
         self.assertNotIn("secretKey: nereidforge", rendered)
         with self.assertRaises(subprocess.CalledProcessError):
             self.render(chart, values={"s3": {"existingSecret": ""}})
+
+    def test_s3_deployment_gates_readiness_on_the_status_health_endpoint(self):
+        chart = PRE_ROOT / "charts/seaweedfs"
+        rendered = self.render(
+            chart,
+            release_name="seaweedfs",
+            values={"s3": {"existingSecret": SECRET_NAME, "configKey": "s3-config.json"}},
+        )
+        self.assertIn("readinessProbe:", rendered)
+        self.assertIn("path: /status", rendered)
+        self.assertIn("port: s3", rendered)
+        # The anonymous root path answers 403 by policy and must never be probed.
+        self.assertNotIn("path: /\n", rendered)
+
+    def test_s3_readiness_probe_is_disableable(self):
+        chart = PRE_ROOT / "charts/seaweedfs"
+        rendered = self.render(
+            chart,
+            release_name="seaweedfs",
+            values={"s3": {"existingSecret": SECRET_NAME, "readinessProbe": None}},
+        )
+        self.assertNotIn("readinessProbe:", rendered)
 
     def test_labelstudio_consumes_the_shared_secret(self):
         chart = PRE_ROOT / "charts/labelstudio"
@@ -489,6 +584,24 @@ class PreInstallerStaticTest(unittest.TestCase):
         self.assertIn("load_seaweedfs_s3_credentials secret seaweedfs-s3-credentials secret", kubeflow)
         self.assertNotIn("assuming ok", kubeflow)
         self.assertNotIn("mlpipeline bucket not provisioned", kubeflow)
+
+    def test_endpoint_checks_fail_closed_and_probe_the_s3_health_path(self):
+        seaweedfs = (PRE_ROOT / "scripts/10_infra/seaweedfs.sh").read_text()
+        self.assertIn("verify_seaweedfs_endpoint()", seaweedfs)
+        self.assertIn(
+            "http://seaweedfs-s3.nereidforge:8333/status",
+            seaweedfs,
+        )
+        # Anonymous root answers 403 by policy; the old ListAllMyBuckets
+        # probe failed on every run and was silently ignored by the && chain.
+        self.assertNotIn('grep -q "ListAllMyBucketsResult"', seaweedfs)
+        helper = seaweedfs[
+            seaweedfs.index("verify_seaweedfs_endpoint()") : seaweedfs.index(
+                'log_info "Verifying SeaweedFS endpoints..."'
+            )
+        ]
+        self.assertIn("log_err", helper)
+        self.assertIn("exit 1", helper)
 
 
 if __name__ == "__main__":

@@ -114,20 +114,33 @@ wait_statefulset_ready "seaweedfs-volume" "nereidforge"
 wait_deployment_ready "seaweedfs-filer" "nereidforge"
 wait_deployment_ready "seaweedfs-s3" "nereidforge"
 
-# Verify each endpoint.
+# Verify each endpoint. Fail closed: a silent check previously let bucket
+# provisioning race an unready S3 listener and die on connection refused.
+verify_seaweedfs_endpoint() {
+    local label="$1" pod_name="$2" url="$3" needle="${4:-}"
+    local output
+    if ! output="$($KUBECTL run -n nereidforge "$pod_name" --rm -i --restart=Never \
+        --image="$IMG_BUSYBOX" --timeout=120s -- wget -q -O - "$url" 2>&1)"; then
+        log_err "$label health check failed: $url was unreachable or returned an error"
+        exit 1
+    fi
+    if [[ -n "$needle" ]] && ! grep -q "$needle" <<<"$output"; then
+        log_err "$label health check failed: $url response did not contain $needle"
+        exit 1
+    fi
+    log_ok "$label is healthy"
+}
+
 log_info "Verifying SeaweedFS endpoints..."
 sleep 10
-kubectl run -n nereidforge sw-test-$$ --rm -i --restart=Never \
-    --image=$IMG_BUSYBOX -- \
-    wget -q -O - http://seaweedfs-master.nereidforge:9333/ | grep -q "SeaweedFS" && log_ok "Master UI is healthy"
-
-kubectl run -n nereidforge sw-test2-$$ --rm -i --restart=Never \
-    --image=$IMG_BUSYBOX -- \
-    wget -q -O - http://seaweedfs-filer.nereidforge:8888/ | grep -q "SeaweedFS Filer" && log_ok "Filer UI is healthy"
-
-kubectl run -n nereidforge sw-test3-$$ --rm -i --restart=Never \
-    --image=$IMG_BUSYBOX -- \
-    wget -q -O - http://seaweedfs-s3.nereidforge:8333/ | grep -q "ListAllMyBucketsResult" && log_ok "S3 API is healthy"
+verify_seaweedfs_endpoint "Master UI" "sw-test-$$" \
+    "http://seaweedfs-master.nereidforge:9333/" "SeaweedFS"
+verify_seaweedfs_endpoint "Filer UI" "sw-test2-$$" \
+    "http://seaweedfs-filer.nereidforge:8888/" "SeaweedFS Filer"
+# Anonymous S3 root answers 403 by policy; /status is the gateway health
+# endpoint and returns 200 once the listener serves, so no body needle.
+verify_seaweedfs_endpoint "S3 API" "sw-test3-$$" \
+    "http://seaweedfs-s3.nereidforge:8333/status"
 
 # Create every application bucket before any consumer starts. The helper exits
 # non-zero on endpoint, authentication, authorization, creation, or verification
