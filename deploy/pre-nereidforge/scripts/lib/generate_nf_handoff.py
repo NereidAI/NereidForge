@@ -156,6 +156,16 @@ def build_values(args):
                 "s3_endpoint": "http://seaweedfs-s3.nereidforge.svc.cluster.local:8333",
                 "bucket": "nereidforge",
             },
+            # The KServe predictor host base. The deploy router builds
+            # <model>-<version>.inference.<platform_domain> and only emits the
+            # Traefik IngressRoute when this is non-empty; without it every
+            # predictor stays cluster-local and the UI endpoint column is
+            # blank. Derive it from the same --base-domain as every other
+            # public host so a rebuilt environment cannot lose it (the value
+            # previously survived only as a manual Admin system_config row).
+            "serving": {
+                "platform_domain": args.serving_domain or args.base_domain,
+            },
         },
         "s3": {
             "endpoint": "http://seaweedfs-s3.nereidforge.svc.cluster.local:8333",
@@ -280,6 +290,9 @@ def parser():
     generate_parser.add_argument("--pg-user", required=True)
     generate_parser.add_argument("--dex-email", required=True)
     generate_parser.add_argument("--frontend-host", default="")
+    # Optional split-horizon override for predictor hosts; empty reuses
+    # --base-domain, which is the single-domain deployment default.
+    generate_parser.add_argument("--serving-domain", default="")
     generate_parser.add_argument("--sso-mode", choices=("ns", "oidc", "local"), default="ns")
     generate_parser.add_argument("--sso-ns-base-url", default="")
     generate_parser.add_argument("--sso-oidc-issuer", default="")
