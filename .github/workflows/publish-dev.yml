@@ -4,11 +4,21 @@
 # Scoped NereidForge development publication (root treaty §19.5). An explicit
 # manual dispatch on main selects one image profile:
 # - backend-frontend publishes only the two application images;
-# - cpu-xpu publishes the 16 core/CPU/Intel-XPU builder images;
-# - full publishes all 21 builder images.
-# The two application images (nereidforge-backend/nereidforge-frontend) are
-# unrelated to the hardware builder matrices and are published exclusively by
-# the backend-frontend profile; no hardware profile builds or aliases them.
+# - core publishes the 11 vendor-neutral pipeline images (runtime base,
+#   converters, ml-backend, notebook workbench, optimizer/evaluator and the
+#   CPU trainers);
+# - xpu publishes the 5 Intel-XPU images (vendor base, torch/LLM trainers,
+#   XPU evaluator and the OpenVINO model server);
+# - cu publishes the 3 NVIDIA CUDA trainers;
+# - rocm publishes the 2 AMD ROCm trainers;
+# - full publishes all 21 builder images, i.e. the union of the four hardware
+#   partitions.
+# Profile membership is the single-sourced builders/image-inventory.json
+# "profiles" section; this workflow only contributes the static build matrices
+# (context, Dockerfile, platforms, build arguments). The two application images
+# (nereidforge-backend/nereidforge-frontend) are unrelated to the hardware
+# builder matrices and are published exclusively by the backend-frontend
+# profile; no hardware profile builds or aliases them.
 # Every image uses an immutable 0.0.0-dev-<short-sha> identity. The floating
 # 0.0.0-dev tags are aliases of those verified manifests; no GitHub Release or
 # formal version is created. The independent pre-nereidforge-publish-dev
@@ -46,7 +56,10 @@ on:
         type: choice
         options:
           - full
-          - cpu-xpu
+          - core
+          - xpu
+          - cu
+          - rocm
           - backend-frontend
 
 permissions:
@@ -86,7 +99,10 @@ jobs:
           test "$GITHUB_REF_NAME" = main
           case "$IMAGE_PROFILE" in
             full) expected_count=21 ;;
-            cpu-xpu) expected_count=16 ;;
+            core) expected_count=11 ;;
+            xpu) expected_count=5 ;;
+            cu) expected_count=3 ;;
+            rocm) expected_count=2 ;;
             backend-frontend) expected_count=2 ;;
             *) echo "::error::Unsupported image profile: $IMAGE_PROFILE"; exit 2 ;;
           esac
@@ -116,23 +132,29 @@ jobs:
         run: |
           set -euo pipefail
           source scripts/lib/nf_publication.sh
-          # Hardware profiles inventory builder images only; the two
-          # application images belong to the backend-frontend profile.
-          images=(
-            inference-model-server-openvino-xpu ml-backend ml-backend-custom
-            nf-runtime prediction-jupyter-base
-            train-evaluator train-evaluator-xpu train-optimizer trainer-convert
-            trainer-convert-pp trainer-convert-tf trainer-llm-xpu trainer-paddle-cpu
-            trainer-torch-cpu trainer-torch-xpu trainer-xpu-base
-          )
           if [[ "$IMAGE_PROFILE" == backend-frontend ]]; then
             # Application-only publication must not even inventory builder tags.
             images=(nereidforge-backend nereidforge-frontend)
-          elif [[ "$IMAGE_PROFILE" == full ]]; then
-            images+=(
-              trainer-llm-cu trainer-llm-rocm trainer-paddle-cu
-              trainer-torch-cu trainer-torch-rocm
-            )
+          else
+            # Hardware profile membership is owned by the builder inventory;
+            # the static build matrices below only carry contexts/arguments.
+            # A direct command substitution (not a process substitution) makes
+            # an inventory read or unknown-profile failure abort under
+            # set -e instead of silently producing an empty image array.
+            selected_images="$(python3 - "$IMAGE_PROFILE" <<'PY'
+          import json
+          import sys
+
+          profile = sys.argv[1]
+          document = json.load(open("builders/image-inventory.json", encoding="utf-8"))
+          profiles = document["profiles"]
+          if profile not in profiles:
+              raise SystemExit(f"unsupported builder image profile: {profile!r}")
+          for name in profiles[profile]:
+              print(name)
+          PY
+            )"
+            mapfile -t images <<< "$selected_images"
           fi
           test "${#images[@]}" -eq "$EXPECTED_COUNT"
           existing=()
@@ -504,6 +526,7 @@ jobs:
       immutable: ${{ needs.preflight.outputs.immutable }}
       floating: ${{ needs.preflight.outputs.floating }}
     steps:
+      - uses: actions/checkout@v7
       - uses: oras-project/setup-oras@v2
         with:
           version: 1.4.0
@@ -526,21 +549,17 @@ jobs:
 
           profile = os.environ["IMAGE_PROFILE"]
           expected_count = int(os.environ["EXPECTED_COUNT"])
-          images = [
-              "inference-model-server-openvino-xpu", "ml-backend", "ml-backend-custom",
-              "nf-runtime", "prediction-jupyter-base", "train-evaluator",
-              "train-evaluator-xpu", "train-optimizer", "trainer-convert",
-              "trainer-convert-pp", "trainer-convert-tf", "trainer-llm-xpu",
-              "trainer-paddle-cpu", "trainer-torch-cpu", "trainer-torch-xpu",
-              "trainer-xpu-base",
-          ]
           if profile == "backend-frontend":
+              # Application-only dispatch never reads the builder inventory.
               images = ["nereidforge-backend", "nereidforge-frontend"]
-          elif profile == "full":
-              images += [
-                  "trainer-llm-cu", "trainer-llm-rocm", "trainer-paddle-cu",
-                  "trainer-torch-cu", "trainer-torch-rocm",
-              ]
+          else:
+              document = json.loads(
+                  Path("builders/image-inventory.json").read_text(encoding="utf-8")
+              )
+              profiles = document["profiles"]
+              if profile not in profiles:
+                  raise SystemExit(f"unsupported builder image profile: {profile!r}")
+              images = profiles[profile]
           multi_arch = {
               "nereidforge-backend", "nereidforge-frontend", "nf-runtime",
               "trainer-torch-cpu", "trainer-convert", "trainer-convert-tf",

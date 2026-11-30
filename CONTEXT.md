@@ -36,9 +36,11 @@ handoff.
 ### Image Profile
 
 A named, explicit inventory of images that must be built and verified together.
-`backend-frontend` contains only the two application images; `full` and
-`cpu-xpu` are the complete suite publication profiles. Every profile then
-publishes the same three floating `0.0.0-dev` charts after the image gate,
+`backend-frontend` contains only the two application images; the four
+self-contained hardware partitions `core` (11), `xpu` (5), `cu` (3) and
+`rocm` (2) split the 21 builder images, and `full` is their union. Profile
+membership is single-sourced in `builders/image-inventory.json`. Every profile
+then publishes the same three floating `0.0.0-dev` charts after the image gate,
 because development charts reference only rolling image tags. One profile must
 not silently substitute for another, and the application-only profile does not
 satisfy a Suite Release gate.

@@ -81,13 +81,14 @@ make nf-verify
 ```
 
 The builders gate includes its SDK, Paddle, XPU, inventory, and Dockerfile
-contracts. The NF gate composes the builder-owned 21/16-image hardware
-inventories with the two application images: hardware dev profiles publish 21
-(`full`) or 16 (`cpu-xpu`) builder images, `backend-frontend` publishes only
-the two application images, and the formal release gate still requires all 23
-images. The pre gate verifies only infrastructure, its five charts, installer,
-and handoff. The legacy aggregate `make test` remains as compatibility coverage
-while assertions move to their owning Modules.
+contracts. The NF gate composes the builder-owned image inventory (21 builder
+images split into the self-contained `core`/`xpu`/`cu`/`rocm` hardware
+partitions of 11/5/3/2 images, plus the `full` union) with the two application
+images: `backend-frontend` publishes only the two application images, and the
+formal release gate still requires all 23 images. The pre gate verifies only
+infrastructure, its five charts, installer, and handoff. The legacy aggregate
+`make test` remains as compatibility coverage while assertions move to their
+owning Modules.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for Module-specific checks, DCO
 requirements, source headers, and API-contract rules. Local dependencies are
@@ -100,21 +101,23 @@ configuration; no shared development secret is supplied.
 
 ### Development OCI publication
 
-An NF development publication explicitly selects one of three image profiles.
+An NF development publication explicitly selects one of six image profiles.
 `backend-frontend` builds and publishes only `nereidforge-backend` and
-`nereidforge-frontend` and schedules no builder or dependent-image jobs. The two
-hardware profiles publish builder images only: `full` covers all 21 builder
-images and `cpu-xpu` the 16 core/CPU/Intel-XPU builder images. Neither hardware
-profile builds the application images; they are exclusive to
-`backend-frontend`. Every profile additionally publishes the same three floating
-OCI Helm charts after the image gate succeeds, because development charts
-reference only rolling `0.0.0-dev` images and never bind a short-sha identity.
-`cpu-xpu` excludes only the five AMD/NVIDIA trainer images
-(`trainer-torch-cu`, `trainer-paddle-cu`, `trainer-llm-cu`,
-`trainer-torch-rocm`, and `trainer-llm-rocm`); Intel XPU images remain required.
-Publication occurs only by explicitly dispatching `publish-dev` on `main`;
-pushes, merges, and pull requests never start this workflow. The publication
-matrix is never a pull-request check. Select only the intended scope:
+`nereidforge-frontend` and schedules no builder or dependent-image jobs. The
+four hardware profiles publish builder images only, and each is self-contained
+(every NF base image its members depend on ships inside the same profile):
+`core` covers the 11 vendor-neutral pipeline images (runtime base, converters,
+ml-backend, notebook workbench, optimizer/evaluator and the CPU trainers),
+`xpu` the 5 Intel-XPU images, `cu` the 3 NVIDIA CUDA trainers, and `rocm` the
+2 AMD ROCm trainers. `full` is the 21-image union of the four hardware
+partitions and remains the default. No hardware profile builds the application
+images; they are exclusive to `backend-frontend`. Every profile additionally
+publishes the same three floating OCI Helm charts after the image gate
+succeeds, because development charts reference only rolling `0.0.0-dev` images
+and never bind a short-sha identity. Publication occurs only by explicitly
+dispatching `publish-dev` on `main`; pushes, merges, and pull requests never
+start this workflow. The publication matrix is never a pull-request check.
+Select only the intended scope:
 
 ```bash
 # Two application images only; no builder images. The three floating
@@ -122,11 +125,12 @@ matrix is never a pull-request check. Select only the intended scope:
 gh workflow run publish-dev.yml --repo NereidAI/NereidForge --ref main \
   -f image_profile=backend-frontend
 
-# 16-image core/CPU/Intel-XPU builder snapshot plus three floating charts.
+# One hardware partition (11 core, 5 XPU, 3 CUDA or 2 ROCm images) plus
+# three floating charts; each partition is independently publishable.
 gh workflow run publish-dev.yml --repo NereidAI/NereidForge --ref main \
-  -f image_profile=cpu-xpu
+  -f image_profile=xpu
 
-# Full 21-builder-image snapshot plus three floating charts (the default).
+# Full 21-builder-image union plus three floating charts (the default).
 gh workflow run publish-dev.yml --repo NereidAI/NereidForge --ref main \
   -f image_profile=full
 ```
@@ -205,10 +209,10 @@ publishes an OCI installer artifact and all five charts with floating
 aliases of the immutable manifests; no moving GitHub Release is created.
 
 The separate NF development workflow publishes either the two-image
-`backend-frontend` application scope, or a builder-only hardware snapshot of 21
-`full` images or 16 `cpu-xpu` images; every profile then publishes the same
-three floating `0.0.0-dev` charts. The application images are never part of a
-hardware-profile run. Images and charts use deliberately different identity
+`backend-frontend` application scope, or one of the builder-only hardware
+partitions (`core` 11, `xpu` 5, `cu` 3, `rocm` 2) / their 21-image `full`
+union; every profile then publishes the same three floating `0.0.0-dev`
+charts. The application images are never part of a hardware-profile run. Images and charts use deliberately different identity
 contracts: image builds never overwrite an existing immutable tag and push no
 floating tag, while development charts keep only the moving `0.0.0-dev`
 identity and are allowed to roll forward through a verified, rollback-protected

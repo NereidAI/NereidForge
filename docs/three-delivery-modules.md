@@ -58,17 +58,21 @@ or become a versioned Interface.
 The application Module composes suite releases without taking ownership of
 builder implementations:
 
-- `backend-frontend`: only the 2 application images, with no builder or chart
+- `backend-frontend`: only the 2 application images, with no builder image
   publication; this development scope is not a complete Suite Release;
-- `full`: all 21 builder images; hardware profiles never build the two
-  application images, which are exclusive to `backend-frontend`;
-- `cpu-xpu`: 16 builder images, i.e. the `full` builder set minus the five
-  AMD/NVIDIA trainer images;
-- exactly five AMD/NVIDIA trainer images are excluded from `cpu-xpu`;
+- `full`: all 21 builder images, i.e. the union of the four hardware
+  partitions; hardware profiles never build the two application images, which
+  are exclusive to `backend-frontend`;
+- `core`: 11 vendor-neutral pipeline images (runtime base, converters,
+  ml-backend, notebook workbench, optimizer/evaluator and the CPU trainers);
+- `xpu`: 5 Intel-XPU images, `cu`: 3 NVIDIA CUDA trainers and `rocm`: 2 AMD
+  ROCm trainers; the five `cu`/`rocm` images are the single-arch vendor
+  trainers that have no arm64 publication path;
 - every selected immutable image passes inventory, reuse/collision, anonymous
   digest, platform, and source-revision checks before floating aliases move;
-- all three NF charts wait for the complete `full` or `cpu-xpu` image gate and
-  are not scheduled by `backend-frontend`;
+- all three NF charts wait for the selected image gate to pass and are
+  published by every profile, including `backend-frontend`, because they
+  reference only floating `0.0.0-dev` image tags;
 - formal publication continues to require all 23 images;
 - Pre-NereidForge publication remains independent: five charts and its source
   installer, with no NF artifact gate.
