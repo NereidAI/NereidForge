@@ -502,8 +502,13 @@ def test_post_nms_run_publishes_named_output_descriptor(tmp_path, monkeypatch):
 
     class _Compiled:
         def infer_new_request(self, _inputs):
-            return {"boxes": boxes.copy(), "scores": scores.copy(),
-                    "labels": labels.copy()}
+            # Real OpenVINO runtimes key results by ConstOutput port objects;
+            # str(port) is a debug repr and must not be used as the tensor name.
+            return {
+                _FakeConstOutput("boxes"): boxes.copy(),
+                _FakeConstOutput("scores"): scores.copy(),
+                _FakeConstOutput("labels"): labels.copy(),
+            }
 
     class _Core:
         def read_model(self, model_path):
@@ -731,17 +736,61 @@ def test_decode_post_nms_filters_confidence_orders_and_caps_detections():
         "scores": np.array([0.4, 0.9, 0.0], dtype=np.float32),
         "labels": np.array([1, 0, 0], dtype=np.int64),
     }
-    outputs = [
-        {"name": "boxes", "shape": [-1, 4], "dtype": "FP32"},
-        {"name": "scores", "shape": [-1], "dtype": "FP32"},
-        {"name": "labels", "shape": [-1], "dtype": "INT64"},
-    ]
-    dets, names = mp.decode_post_nms(arrays, outputs, nc=2, conf=0.25)
+    dets, names = mp.decode_post_nms(arrays, nc=2, conf=0.25)
     # The zero-score padding row is dropped; survivors are score-ordered.
     assert [d["score"] for d in dets] == [0.9, 0.4]
     assert dets[0]["class_id"] == 0
     assert dets[0]["box"] == [50.0, 60.0, 70.0, 80.0]
     assert names == {"boxes": "boxes", "scores": "scores", "labels": "labels"}
+
+
+class _FakeConstOutput:
+    """Minimal stand-in for OpenVINO's ConstOutput infer-result key object."""
+
+    def __init__(self, name):
+        self._name = name
+
+    def get_any_name(self):
+        return self._name
+
+    def __str__(self):
+        # Real OpenVINO str() is a debug repr that must NOT be used as the key.
+        return f"<ConstOutput: names[{self._name}] shape=[?] type: f32>"
+
+
+def test_output_key_name_reads_friendly_name_from_port_objects():
+    """Runtime infer dicts are keyed by ConstOutput ports, not name strings."""
+    assert mp.output_key_name(_FakeConstOutput("boxes")) == "boxes"
+    assert mp.output_key_name("scores") == "scores"
+
+
+def test_run_infer_outputs_normalizes_port_object_keys():
+    """The post-NMS path can look up tensors by friendly name on real runtimes."""
+    raw = {
+        _FakeConstOutput("boxes"): np.zeros((1, 4), dtype=np.float32),
+        _FakeConstOutput("scores"): np.ones((1,), dtype=np.float32),
+        _FakeConstOutput("labels"): np.zeros((1,), dtype=np.int64),
+    }
+
+    class _Compiled:
+        def infer_new_request(self, _inputs):
+            return raw
+
+    arrays = mp.run_infer_outputs(_Compiled(), np.zeros((1, 3, 8, 8), dtype=np.float32))
+    assert set(arrays) == {"boxes", "scores", "labels"}
+
+
+def test_decode_post_nms_tolerates_sink_port_result_names():
+    """Some OV conversions expose the Result layer name rather than its alias."""
+    arrays = {
+        "boxes/sink_port_0": np.array([[0.0, 0.0, 1.0, 1.0]], dtype=np.float32),
+        "scores/sink_port_0": np.array([0.9], dtype=np.float32),
+        "labels/sink_port_0": np.array([1], dtype=np.int64),
+    }
+    dets, names = mp.decode_post_nms(arrays, nc=2, conf=0.25)
+    assert len(dets) == 1
+    assert dets[0]["class_id"] == 1
+    assert names["boxes"] == "boxes/sink_port_0"
 
 
 def test_decode_post_nms_rejects_label_id_outside_dataset_range():
@@ -751,13 +800,8 @@ def test_decode_post_nms_rejects_label_id_outside_dataset_range():
         "scores": np.array([0.9], dtype=np.float32),
         "labels": np.array([7], dtype=np.int64),
     }
-    outputs = [
-        {"name": "boxes", "shape": [-1, 4], "dtype": "FP32"},
-        {"name": "scores", "shape": [-1], "dtype": "FP32"},
-        {"name": "labels", "shape": [-1], "dtype": "INT64"},
-    ]
     try:
-        mp.decode_post_nms(arrays, outputs, nc=2, conf=0.25)
+        mp.decode_post_nms(arrays, nc=2, conf=0.25)
     except mp.PackageError as e:
         assert e.code == "BAD_REQUEST"
     else:

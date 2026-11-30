@@ -819,6 +819,20 @@ def decode_yolov8(raw, nc, conf, iou_thr, agnostic=False):
     return dets
 
 
+def output_key_name(key):
+    """Normalize one infer-result key to its friendly tensor name.
+
+    Current OpenVINO runtimes key ``infer_new_request`` results by ConstOutput
+    port objects whose ``str()`` is a debug repr, not the tensor name; older
+    versions keyed by plain strings. Prefer the port's own friendly name in
+    both cases so downstream name lookups match ``inspect_ir`` output names.
+    """
+    getter = getattr(key, "get_any_name", None)
+    if callable(getter):
+        return str(getter())
+    return str(key)
+
+
 def run_infer_outputs(compiled, x):
     """Run one inference and return every named output as native-dtype arrays.
 
@@ -829,7 +843,7 @@ def run_infer_outputs(compiled, x):
     import numpy as np
 
     result = compiled.infer_new_request([x])
-    arrays = {str(name): np.asarray(value) for name, value in result.items()}
+    arrays = {output_key_name(name): np.asarray(value) for name, value in result.items()}
     for name, arr in arrays.items():
         if np.issubdtype(arr.dtype, np.floating) and not np.isfinite(arr).all():
             raise RuntimeError(
@@ -847,7 +861,23 @@ def run_infer(compiled, x):
     return np.asarray(next(iter(arrays.values())), dtype=np.float32)
 
 
-def decode_post_nms(arrays, outputs, nc, conf, top_k=MAX_DETECTIONS):
+def _resolve_runtime_output(arrays, logical):
+    """Map a logical tensor (boxes/scores/labels) onto a runtime result key.
+
+    Exact friendly-name match first; then tolerate OpenVINO variants that keep
+    the Result layer name (``boxes/sink_port_0``) instead of its output alias.
+    Returns the runtime key, or None when the tensor is absent.
+    """
+    runtime_lower = {str(k).lower(): k for k in arrays}
+    if logical in runtime_lower:
+        return runtime_lower[logical]
+    for lowered, original in runtime_lower.items():
+        if lowered == logical or lowered.startswith(logical + "/") or lowered.endswith("/" + logical):
+            return original
+    return None
+
+
+def decode_post_nms(arrays, nc, conf, top_k=MAX_DETECTIONS):
     """Decode torchvision post-NMS outputs into the shared detection dict shape.
 
     Mirrors ``nseval.decode_named`` (the evaluator/optimizer convention): NMS
@@ -861,9 +891,8 @@ def decode_post_nms(arrays, outputs, nc, conf, top_k=MAX_DETECTIONS):
     """
     import numpy as np
 
-    by_lower = {str(o.get("name") or "").lower(): str(o.get("name")) for o in outputs}
-    boxes_name = by_lower.get("boxes")
-    if not boxes_name or boxes_name not in arrays:
+    boxes_name = _resolve_runtime_output(arrays, "boxes")
+    if not boxes_name:
         raise PackageError("BAD_REQUEST", "post-NMS topology requires a 'boxes' output")
     boxes = np.asarray(arrays[boxes_name], dtype=np.float32)
     while boxes.ndim > 2:
@@ -871,13 +900,13 @@ def decode_post_nms(arrays, outputs, nc, conf, top_k=MAX_DETECTIONS):
     boxes = boxes.reshape(-1, 4)
     n = len(boxes)
 
-    scores_name = by_lower.get("scores")
-    if scores_name and scores_name in arrays:
+    scores_name = _resolve_runtime_output(arrays, "scores")
+    if scores_name:
         scores = np.asarray(arrays[scores_name], dtype=np.float32).reshape(-1)[:n]
     else:
         scores = np.ones(n, dtype=np.float32)
-    labels_name = by_lower.get("labels")
-    if labels_name and labels_name in arrays:
+    labels_name = _resolve_runtime_output(arrays, "labels")
+    if labels_name:
         cls_ids = np.asarray(arrays[labels_name]).reshape(-1)[:n].astype(int)
     else:
         cls_ids = np.zeros(n, dtype=int)
@@ -895,9 +924,9 @@ def decode_post_nms(arrays, outputs, nc, conf, top_k=MAX_DETECTIONS):
         "box": [round(float(v), 6) for v in boxes[i]],
     } for i in order]
     output_names = {"boxes": boxes_name}
-    if scores_name and scores_name in arrays:
+    if scores_name:
         output_names["scores"] = scores_name
-    if labels_name and labels_name in arrays:
+    if labels_name:
         output_names["labels"] = labels_name
     return dets, output_names
 
@@ -1348,7 +1377,7 @@ def _verify_post_nms(policy, inputs, outputs, labels, nc, xml_path,
     except Exception as e:  # noqa: BLE001
         raise PackageError("NUMERIC_MISMATCH", f"CPU verification failed: {e}") from e
     ref_dets, output_names = decode_post_nms(
-        ref_arrays, outputs, nc, policy["conf"],
+        ref_arrays, nc, policy["conf"],
     )
     log(f"CPU reference detections: {len(ref_dets)}")
     _require_detections(ref_dets)
@@ -1357,7 +1386,7 @@ def _verify_post_nms(policy, inputs, outputs, labels, nc, xml_path,
     try:
         gpu_compiled = core.compile_model(core.read_model(xml_path), "GPU")
         gpu_arrays = run_infer_outputs(gpu_compiled, x)
-        gpu_dets, _ = decode_post_nms(gpu_arrays, outputs, nc, policy["conf"])
+        gpu_dets, _ = decode_post_nms(gpu_arrays, nc, policy["conf"])
         score_delta_max, box_iou_min = compare_dets(
             ref_dets, gpu_dets, labels,
             policy["score_delta"], policy["box_iou"],
