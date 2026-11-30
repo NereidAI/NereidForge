@@ -6,6 +6,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -98,6 +99,39 @@ class HelmHandoffRenderingTest(unittest.TestCase):
         self.assertIn('NF_ADMIN_ROTATE', rendered)
         self.assertIn('value: "false"', rendered)
         self.assertIn('before-hook-creation', rendered)
+
+    def test_gpu_capacity_cluster_rbac_is_rendered_read_only(self):
+        # GPU capacity discovery reads cluster-scoped node allocatable data,
+        # so the chart itself must own the ClusterRole/Binding: a reinstalled
+        # cluster must not silently lose the /system/compute-resources data
+        # source because an out-of-band kubectl apply was forgotten.
+        documents = self.rendered.split("\n---\n")
+        # Match only the top-level kind line: the binding's indented roleRef
+        # also contains the text "kind: ClusterRole" and must not count.
+        role_docs = [doc for doc in documents if re.search(r"^kind: ClusterRole$", doc, re.M)]
+        binding_docs = [
+            doc for doc in documents if re.search(r"^kind: ClusterRoleBinding$", doc, re.M)
+        ]
+        self.assertEqual(1, len(role_docs))
+        self.assertEqual(1, len(binding_docs))
+
+        role = role_docs[0]
+        self.assertIn("name: nereidforge-node-reader", role)
+        # Cluster-scoped object: the role document carries no namespace key.
+        self.assertNotIn("namespace:", role)
+        self.assertIn('resources: ["nodes"]', role)
+        self.assertIn('verbs: ["get", "list", "watch"]', role)
+        # Read-only contract: no mutating verb may appear in the role document.
+        for verb in ("create", "update", "patch", "delete", "deletecollection"):
+            self.assertNotIn(verb, role)
+
+        binding = binding_docs[0]
+        self.assertIn("name: nereidforge-node-reader", binding)
+        self.assertIn("kind: ServiceAccount", binding)
+        self.assertIn("name: nereidforge\n", binding)
+        self.assertIn("namespace: nereidforge", binding)
+        self.assertIn("kind: ClusterRole\n", binding)
+        self.assertIn("apiGroup: rbac.authorization.k8s.io", binding)
 
     def test_deep_merged_config_preserves_secret_env_placeholders(self):
         rendered = self.rendered

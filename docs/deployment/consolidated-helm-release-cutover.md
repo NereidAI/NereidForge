@@ -96,7 +96,11 @@ CNPG database are untouched.
    ```
 
 3. Re-apply the cluster-wide GPU capacity RBAC. Its subject ServiceAccount is
-   now the shared `nereidforge` SA instead of `nereidforge-backend`:
+   now the shared `nereidforge` SA instead of `nereidforge-backend`. Current
+   chart releases render this ClusterRole/ClusterRoleBinding themselves
+   (`templates/gpu-capacity-rbac.yaml`) and reconcile it on every upgrade; the
+   standalone manifest is only needed before the first Helm install or for
+   non-Helm bootstraps:
 
    ```bash
    kubectl apply -f scripts/manifests/gpu-capacity-rbac.yaml
@@ -194,8 +198,10 @@ is not zero-downtime; it only avoids Service/Ingress object replacement.
 - No orphaned `nereidforge-backend-*` or `nereidforge-frontend` SA/RBAC/ConfigMap
   objects remain; the notebook, packaging, training and train-logs Roles bind
   the new `nereidforge` SA.
-- The platform admin login and the GPU capacity endpoint
-  (`/api/v1/gpu-capacity`, backed by the updated ClusterRoleBinding) work.
+- The platform admin login and the GPU capacity endpoints
+  (`/api/v1/system/compute-resources` for the deploy dialog and the legacy
+  `/api/v1/gpu-capacity`, both backed by the chart-owned
+  `nereidforge-node-reader` ClusterRoleBinding) work.
 
 ## Rollback
 
