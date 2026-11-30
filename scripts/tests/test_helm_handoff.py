@@ -104,6 +104,9 @@ class HelmHandoffRenderingTest(unittest.TestCase):
         self.assertIn('host: nereidforge-postgresql-rw.nereidforge.svc.cluster.local', rendered)
         self.assertIn('base_url: https://nereidsphere.example.test', rendered)
         self.assertIn('namespace: nereidforge', rendered)
+        # The handoff generator wires the predictor host base from
+        # --base-domain into the merged serving config automatically.
+        self.assertIn('platform_domain: example.test', rendered)
         # Empty placeholders are configuration keys, not credentials. They allow
         # NEREIDFORGE_* environment overrides sourced from retained Secrets.
         self.assertIn('password: ""', rendered)

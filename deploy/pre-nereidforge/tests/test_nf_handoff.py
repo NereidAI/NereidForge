@@ -65,8 +65,25 @@ class HandoffGeneratorTest(unittest.TestCase):
                 'existingSecret: "pg-nereidforge-postgresql-credentials"',
                 'lsTokenKey: "NEREIDFORGE_LABELSTUDIO_TOKEN"',
                 'path: "/notebook-servers"', 'rotatePassword: false',
+                # The KServe predictor domain base must be derived from
+                # --base-domain so rebuilt environments keep external endpoints
+                # (PyYAML safe_dump quotes dotted string values).
+                'platform_domain: "example.test"',
             ):
                 self.assertIn(expected, content)
+
+    def test_serving_domain_override_replaces_the_base_domain_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "values.yaml"
+            result = subprocess.run(
+                generator_args(output) + ["--serving-domain", "predictors.example.test"],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            content = output.read_text(encoding="utf-8")
+            self.assertIn('platform_domain: "predictors.example.test"', content)
+            # The base domain still drives every other public host.
+            self.assertIn("nereidforge.example.test", content)
 
     def test_validation_rejects_literal_credentials_in_both_values_files(self):
         with tempfile.TemporaryDirectory() as directory:
