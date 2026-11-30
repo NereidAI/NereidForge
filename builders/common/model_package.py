@@ -9,11 +9,14 @@ NF core invokes it as a single-container Kubernetes Batch job with one argument:
     python /app/model_package.py --spec-uri s3://.../package-request.json
 
 IR runs produce FP16 or INT8 packages with mandatory CPU/GPU numerical checks.
-Direct ONNX runs produce FP32 packages with graph/contract/hash validation only;
-they require no dataset and never claim unexecuted golden or device checks. The
-container owns tensor introspection, server repository layout, descriptor
-authoring, reproducible tar, staging upload, and result writing. NF core never
-shares those helpers (ADR-017; edge package solution D4-D12).
+Two IR output topologies are supported: the YOLO rank-3 anchor head (decoded
+here) and the NF torchvision post-NMS export with named boxes/scores/labels
+outputs whose NMS and top-k are baked into the graph. Direct ONNX runs produce
+FP32 packages with graph/contract/hash validation only; they require no
+dataset and never claim unexecuted golden or device checks. The container owns
+tensor introspection, server repository layout, descriptor authoring,
+reproducible tar, staging upload, and result writing. NF core never shares
+those helpers (ADR-017; edge package solution D4-D12).
 
 The loose payload files are uploaded to ``output.staging_uri`` BEFORE the
 reproducible tar.gz is derived from those same files; the tar remains the only
@@ -52,6 +55,17 @@ ONNX_STRUCTURAL = "onnx-structural"
 
 # Descriptor precision enum (artifact.precision).
 PRECISIONS = {"FP16", "FP32", "INT8"}
+
+# IR output topology. ``anchors`` is the single rank-3 YOLO raw head decoded
+# inside this script; ``post_nms`` is the NF torchvision export convention with
+# named boxes/scores/labels outputs whose NMS and top-k are baked into the graph.
+TOPOLOGY_ANCHORS = "anchors"
+TOPOLOGY_POST_NMS = "post_nms"
+ANCHOR_DECODER_KIND = "detection.anchors"
+POST_NMS_DECODER_KIND = "detection.post_nms"
+# Upper bound retained in the descriptor and verification golden vector. Kept
+# equal to the anchor decoder top_k and the nseval.decode_named default.
+MAX_DETECTIONS = 300
 
 # OV element-type token -> descriptor dtype string (NI hard-compares "FP32").
 _DTYPE_MAP = {
@@ -132,6 +146,16 @@ def server_model_name(model_id):
 def normalize_family(hint):
     """Map a base-model/architecture hint to the decoder family this packager supports."""
     raw = str(hint or "").lower()
+    # NF torchvision exports share the named boxes/scores/labels post-NMS
+    # contract (builders/trainer-torch/models.py DetectionExport).
+    if "fasterrcnn" in raw or "faster_rcnn" in raw or "faster r-cnn" in raw:
+        return "faster-rcnn"
+    if "maskrcnn" in raw or "mask_rcnn" in raw:
+        return "mask-rcnn"
+    if "retinanet" in raw:
+        return "retinanet"
+    if "fcos" in raw:
+        return "fcos"
     if "yolov8" in raw or raw in ("yolo", "yolov8", "yolov8n", "yolov8s", "yolov8m", "yolov8l", "yolov8x"):
         return "yolov8"
     if "yolov5" in raw:
@@ -682,6 +706,43 @@ def assert_static_io(inputs, outputs):
             )
 
 
+def assert_static_inputs(inputs):
+    """Validate the D7 rule for post-NMS graphs.
+
+    A torchvision post-NMS graph cannot be fully static: the detection count
+    is a runtime value, so boxes/scores/labels carry a dynamic first dimension.
+    The input still has to be a fixed static NCHW tensor (the optimizer reshapes
+    every edge IR to [1,3,S,S]); dynamic inputs remain unsupported.
+    """
+    for t in inputs:
+        dims = t.get("shape") or []
+        if any(d == -1 for d in dims):
+            raise PackageError(
+                "UNSUPPORTED_IR",
+                f"dynamic input tensor {t.get('name')!r} shape {dims} is not "
+                "packageable; the optimizer must emit a static NCHW input",
+            )
+
+
+def detect_ir_topology(outputs):
+    """Classify IR outputs into the packager's two decoder topologies.
+
+    Decision is tensor-shape based, not family-hint based, so an unknown
+    architecture hint still packages when its graph follows a known contract.
+    Named boxes plus scores/labels identifies the torchvision post-NMS export;
+    a rank-3 tensor identifies the YOLO anchor head; anything else falls back to
+    anchors, preserving the legacy single-tensor behavior.
+    """
+    names = {str(o.get("name") or "").lower() for o in outputs}
+    if "boxes" in names and ("scores" in names or "labels" in names):
+        return TOPOLOGY_POST_NMS
+    if any(isinstance(o.get("shape"), list) and len(o["shape"]) == 3 for o in outputs):
+        return TOPOLOGY_ANCHORS
+    if "boxes" in names:
+        return TOPOLOGY_POST_NMS
+    return TOPOLOGY_ANCHORS
+
+
 # -- preprocess + YOLOv8 anchor decode + NMS --------------------------------
 
 def letterbox(im, sz):
@@ -758,17 +819,87 @@ def decode_yolov8(raw, nc, conf, iou_thr, agnostic=False):
     return dets
 
 
-def run_infer(compiled, x):
+def run_infer_outputs(compiled, x):
+    """Run one inference and return every named output as native-dtype arrays.
+
+    Post-NMS graphs need all three outputs (boxes/scores/labels); integer label
+    tensors must not be coerced to float. Finiteness is enforced only on
+    floating tensors because label ids are integers by contract.
+    """
     import numpy as np
 
-    out = list(compiled.infer_new_request([x]).values())[0]
-    arr = np.asarray(out, dtype=np.float32)
-    if not np.isfinite(arr).all():
-        raise RuntimeError(
-            f"non-finite values in model output "
-            f"({int((~np.isfinite(arr)).sum())} / {arr.size})"
+    result = compiled.infer_new_request([x])
+    arrays = {str(name): np.asarray(value) for name, value in result.items()}
+    for name, arr in arrays.items():
+        if np.issubdtype(arr.dtype, np.floating) and not np.isfinite(arr).all():
+            raise RuntimeError(
+                f"non-finite values in output {name!r} "
+                f"({int((~np.isfinite(arr)).sum())} / {arr.size})"
+            )
+    return arrays
+
+
+def run_infer(compiled, x):
+    """Return the single anchor-head output as a float32 numpy array."""
+    import numpy as np
+
+    arrays = run_infer_outputs(compiled, x)
+    return np.asarray(next(iter(arrays.values())), dtype=np.float32)
+
+
+def decode_post_nms(arrays, outputs, nc, conf, top_k=MAX_DETECTIONS):
+    """Decode torchvision post-NMS outputs into the shared detection dict shape.
+
+    Mirrors ``nseval.decode_named`` (the evaluator/optimizer convention): NMS
+    and top-k are already baked into the graph, so this only squeezes the batch
+    axis, aligns the three tensors, filters confidence and caps the count.
+    Padding rows emitted by the export wrapper carry zero scores and disappear
+    in the confidence filter. Returned boxes stay in letterbox-input pixel xyxy
+    so source_normalized_box/compare_dets work unchanged. Also returns the
+    output-name mapping that actually carried data, for descriptor authoring.
+    Raises BAD_REQUEST on a missing boxes tensor or a label id outside nc.
+    """
+    import numpy as np
+
+    by_lower = {str(o.get("name") or "").lower(): str(o.get("name")) for o in outputs}
+    boxes_name = by_lower.get("boxes")
+    if not boxes_name or boxes_name not in arrays:
+        raise PackageError("BAD_REQUEST", "post-NMS topology requires a 'boxes' output")
+    boxes = np.asarray(arrays[boxes_name], dtype=np.float32)
+    while boxes.ndim > 2:
+        boxes = boxes[0]
+    boxes = boxes.reshape(-1, 4)
+    n = len(boxes)
+
+    scores_name = by_lower.get("scores")
+    if scores_name and scores_name in arrays:
+        scores = np.asarray(arrays[scores_name], dtype=np.float32).reshape(-1)[:n]
+    else:
+        scores = np.ones(n, dtype=np.float32)
+    labels_name = by_lower.get("labels")
+    if labels_name and labels_name in arrays:
+        cls_ids = np.asarray(arrays[labels_name]).reshape(-1)[:n].astype(int)
+    else:
+        cls_ids = np.zeros(n, dtype=int)
+
+    if n and int(cls_ids.max(initial=-1)) >= nc:
+        raise PackageError(
+            "BAD_REQUEST",
+            f"label id {int(cls_ids.max())} exceeds the {nc} dataset labels",
         )
-    return arr
+    keep = np.where(scores >= conf)[0]
+    order = keep[np.argsort(-scores[keep])][:top_k]
+    dets = [{
+        "class_id": int(cls_ids[i]),
+        "score": round(float(scores[i]), 6),
+        "box": [round(float(v), 6) for v in boxes[i]],
+    } for i in order]
+    output_names = {"boxes": boxes_name}
+    if scores_name and scores_name in arrays:
+        output_names["scores"] = scores_name
+    if labels_name and labels_name in arrays:
+        output_names["labels"] = labels_name
+    return dets, output_names
 
 
 def compare_dets(ref, got, labels, score_delta_tol, box_iou_min):
@@ -1052,18 +1183,235 @@ def _run_onnx(spec, s3):
         )
 
 
+def _load_sample_tensor(sample_path, sample_uri, imgsz):
+    """Read the fixed positive sample and build its letterbox input tensor.
+
+    Both IR topologies consume the same external preprocessing (RGB, 1/255,
+    letterbox to the static input size); the torchvision graph's ImageNet
+    normalization is baked into the exported model itself.
+    """
+    import cv2
+
+    im = cv2.imread(sample_path)
+    if im is None:
+        raise PackageError("BAD_REQUEST", f"cannot read sample image {sample_uri}")
+    return letterbox(im, imgsz)
+
+
+def _device_rows(ref_dets, gpu_dets, score_delta_max, box_iou_min, ov_version):
+    """Build the shared CPU/GPU/NPU verification matrix for one IR package."""
+    devices = [{
+        "device": "intel:CPU",
+        "status": "passed",
+        "detections": len(ref_dets),
+        "score_delta_max": 0.0,
+        "box_iou_min": 1.0,
+        "openvino_version": ov_version,
+    }, {
+        "device": "intel:GPU",
+        "status": "passed",
+        "detections": len(gpu_dets),
+        "score_delta_max": score_delta_max,
+        "box_iou_min": box_iou_min,
+        "openvino_version": ov_version,
+    }]
+    # NPU cannot be claimed without hardware (no NPU in the build cluster).
+    devices.append({
+        "device": "intel:NPU",
+        "status": "unverified",
+        "reason": "no-npu-hardware-in-build-cluster",
+    })
+    return devices
+
+
+def _require_detections(ref_dets):
+    """Reject a golden sample with no detections instead of shipping an empty claim."""
+    if not ref_dets:
+        raise PackageError(
+            "NUMERIC_MISMATCH",
+            "positive sample yields zero detections on CPU; refusing to package "
+            "without a real golden result",
+        )
+
+
+def _verify_anchors(policy, inputs, outputs, labels, nc, xml_path,
+                    sample_path, sample_uri, opt_metrics, ov):
+    """Verify the YOLO single rank-3 anchor-head IR (the legacy IR contract).
+
+    Decodes the raw anchor tensor on both devices, compares detections, and
+    returns the descriptor io/decoder sections plus the golden detections.
+    """
+    anchor_out = next(
+        (o for o in outputs if isinstance(o["shape"], list) and len(o["shape"]) == 3),
+        outputs[0],
+    )
+    channels = anchor_out["shape"][1]
+    if channels != 4 + nc and channels > 0:
+        raise PackageError(
+            "BAD_REQUEST",
+            f"labels/output channels inconsistent: {nc} labels but output "
+            f"{anchor_out['name']} has {channels} channels (expected {4 + nc})",
+        )
+
+    # D7: anchor edge IRs must be fully static for every tensor.
+    assert_static_io(inputs, outputs)
+    in_shape = inputs[0]["shape"]
+    imgsz = int(in_shape[2]) if len(in_shape) == 4 else int(opt_metrics.get("imgsz") or 640)
+    if len(in_shape) != 4 or in_shape[2] != in_shape[3]:
+        log(f"warn: unexpected input shape {in_shape}")
+
+    x, meta = _load_sample_tensor(sample_path, sample_uri, imgsz)
+    core = ov.Core()
+    log("compiling reference on CPU ...")
+    try:
+        cpu_compiled = core.compile_model(core.read_model(xml_path), "CPU")
+        ref_raw = run_infer(cpu_compiled, x)
+    except Exception as e:  # noqa: BLE001
+        raise PackageError("NUMERIC_MISMATCH", f"CPU verification failed: {e}") from e
+    ref_dets = decode_yolov8(ref_raw, nc, policy["conf"], policy["iou"])
+    log(f"CPU reference detections: {len(ref_dets)}")
+    _require_detections(ref_dets)
+
+    log("compiling + verifying on Intel GPU ...")
+    try:
+        gpu_compiled = core.compile_model(core.read_model(xml_path), "GPU")
+        gpu_raw = run_infer(gpu_compiled, x)
+        gpu_dets = decode_yolov8(gpu_raw, nc, policy["conf"], policy["iou"])
+        score_delta_max, box_iou_min = compare_dets(
+            ref_dets, gpu_dets, labels,
+            policy["score_delta"], policy["box_iou"],
+        )
+    except PackageError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise PackageError("NUMERIC_MISMATCH", f"GPU verification failed: {e}") from e
+    log(f"GPU verification passed ({len(gpu_dets)} dets, within tolerance)")
+
+    return {
+        "ref_dets": ref_dets,
+        "meta": meta,
+        "in_shape": in_shape,
+        "devices": _device_rows(
+            ref_dets, gpu_dets, score_delta_max, box_iou_min, ov.__version__,
+        ),
+        "io_outputs": [{
+            "name": anchor_out["name"],
+            "shape": anchor_out["shape"],
+            "layout": "NCA",
+            "dtype": anchor_out["dtype"],
+        }],
+        "decoder": {
+            "kind": ANCHOR_DECODER_KIND,
+            "output": anchor_out["name"],
+            "threshold": policy["conf"],
+            "nms": {"iou": policy["iou"], "agnostic": False, "top_k": 300},
+        },
+    }
+
+
+def _verify_post_nms(policy, inputs, outputs, labels, nc, xml_path,
+                     sample_path, sample_uri, opt_metrics, ov):
+    """Verify a torchvision post-NMS IR (named boxes/scores/labels outputs).
+
+    NMS and top-k are baked into the exported graph, so verification decodes
+    the named tensors without anchor math. Outputs legitimately carry a dynamic
+    detection-count dimension; only the input is required static (D7 exception).
+    """
+    assert_static_inputs(inputs)
+    output_names_set = {str(o.get("name") or "").lower() for o in outputs}
+    if "boxes" not in output_names_set:
+        raise PackageError(
+            "BAD_REQUEST",
+            "post-NMS topology requires a named 'boxes' output",
+        )
+    boxes_meta = next(
+        o for o in outputs if str(o.get("name") or "").lower() == "boxes"
+    )
+    box_shape = boxes_meta.get("shape") or []
+    if len(box_shape) != 2 or box_shape[-1] != 4:
+        raise PackageError(
+            "BAD_REQUEST",
+            f"post-NMS 'boxes' output must be rank 2 with last dim 4, got {box_shape}",
+        )
+
+    in_shape = inputs[0]["shape"]
+    imgsz = int(in_shape[2]) if len(in_shape) == 4 else int(opt_metrics.get("imgsz") or 640)
+    if len(in_shape) != 4 or in_shape[2] != in_shape[3]:
+        log(f"warn: unexpected input shape {in_shape}")
+
+    x, meta = _load_sample_tensor(sample_path, sample_uri, imgsz)
+    core = ov.Core()
+    log("compiling post-NMS reference on CPU ...")
+    try:
+        cpu_compiled = core.compile_model(core.read_model(xml_path), "CPU")
+        ref_arrays = run_infer_outputs(cpu_compiled, x)
+    except Exception as e:  # noqa: BLE001
+        raise PackageError("NUMERIC_MISMATCH", f"CPU verification failed: {e}") from e
+    ref_dets, output_names = decode_post_nms(
+        ref_arrays, outputs, nc, policy["conf"],
+    )
+    log(f"CPU reference detections: {len(ref_dets)}")
+    _require_detections(ref_dets)
+
+    log("compiling + verifying post-NMS graph on Intel GPU ...")
+    try:
+        gpu_compiled = core.compile_model(core.read_model(xml_path), "GPU")
+        gpu_arrays = run_infer_outputs(gpu_compiled, x)
+        gpu_dets, _ = decode_post_nms(gpu_arrays, outputs, nc, policy["conf"])
+        score_delta_max, box_iou_min = compare_dets(
+            ref_dets, gpu_dets, labels,
+            policy["score_delta"], policy["box_iou"],
+        )
+    except PackageError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise PackageError("NUMERIC_MISMATCH", f"GPU verification failed: {e}") from e
+    log(f"GPU verification passed ({len(gpu_dets)} dets, within tolerance)")
+
+    io_outputs = []
+    for tensor in outputs:
+        entry = {
+            "name": tensor["name"],
+            "shape": tensor["shape"],
+            "layout": "ND",
+            "dtype": tensor["dtype"],
+        }
+        if str(tensor.get("name") or "").lower() == "boxes":
+            # Boxes use the letterbox input pixel frame; unmap happens client-side.
+            entry["coords"] = "input-pixel-xyxy"
+        io_outputs.append(entry)
+
+    return {
+        "ref_dets": ref_dets,
+        "meta": meta,
+        "in_shape": in_shape,
+        "devices": _device_rows(
+            ref_dets, gpu_dets, score_delta_max, box_iou_min, ov.__version__,
+        ),
+        "io_outputs": io_outputs,
+        "decoder": {
+            "kind": POST_NMS_DECODER_KIND,
+            "outputs": output_names,
+            "threshold": policy["conf"],
+            "top_k": MAX_DETECTIONS,
+        },
+    }
+
+
 def run(spec_uri):
     """Build one precision package end to end.
 
     Direct ONNX requests take the structural FP32 path. IR requests download
     labels and a fixed positive sample, run mandatory CPU/Intel-GPU checks, and
-    retain their existing numerical contract. Both paths publish staging, a
-    reproducible tar, a sidecar, and a result through one shared owner.
+    retain their existing numerical contract. Two IR topologies are supported:
+    the YOLO rank-3 anchor head and the torchvision named boxes/scores/labels
+    post-NMS export. Every path publishes staging, a reproducible tar, a
+    sidecar, and a result through one shared owner.
     Raises PackageError on any contract/verification failure (exit 2).
     """
     s3 = s3_client()
     spec = parse_spec(s3_read_json(s3, spec_uri))
-    source, output, policy = spec["source"], spec["output"], spec["policy"]
+    source, policy = spec["source"], spec["policy"]
     precision = spec["precision"]
     if source.get("onnx_uri"):
         _run_onnx(spec, s3)
@@ -1089,88 +1437,23 @@ def run(spec_uri):
         raise PackageError("BAD_REQUEST", "labels unavailable from dataset or IR rt_info")
     nc = len(labels)
 
-    anchor_out = next(
-        (o for o in outputs if isinstance(o["shape"], list) and len(o["shape"]) == 3),
-        outputs[0],
-    )
-    channels = anchor_out["shape"][1]
-    if channels != 4 + nc and channels > 0:
-        raise PackageError(
-            "BAD_REQUEST",
-            f"labels/output channels inconsistent: {nc} labels but output "
-            f"{anchor_out['name']} has {channels} channels (expected {4 + nc})",
+    topology = detect_ir_topology(outputs)
+    family = normalize_family(source["family_hint"])
+    log(f"IR topology: {topology} (family hint: {source['family_hint']!r} -> {family})")
+    if topology == TOPOLOGY_POST_NMS:
+        verified = _verify_post_nms(
+            policy, inputs, outputs, labels, nc, xml_path,
+            sample_path, sample_uri, opt_metrics, ov,
         )
-
-    # D7: edge IRs must be fully static for every precision and every tensor.
-    assert_static_io(inputs, outputs)
-    in_shape = inputs[0]["shape"]
-    imgsz = int(in_shape[2]) if len(in_shape) == 4 else int(opt_metrics.get("imgsz") or 640)
-    if len(in_shape) != 4 or in_shape[2] != in_shape[3]:
-        log(f"warn: unexpected input shape {in_shape}")
-
-    import cv2
-
-    im = cv2.imread(sample_path)
-    if im is None:
-        raise PackageError("BAD_REQUEST", f"cannot read sample image {sample_uri}")
-    x, meta = letterbox(im, imgsz)
-
-    # -- CPU reference (golden vector + first device row) --------------------
-    core = ov.Core()
-    log("compiling reference on CPU ...")
-    try:
-        cpu_model = core.read_model(xml_path)
-        cpu_compiled = core.compile_model(cpu_model, "CPU")
-        ref_raw = run_infer(cpu_compiled, x)
-    except Exception as e:  # noqa: BLE001
-        raise PackageError("NUMERIC_MISMATCH", f"CPU verification failed: {e}") from e
-    ref_dets = decode_yolov8(ref_raw, nc, policy["conf"], policy["iou"])
-    log(f"CPU reference detections: {len(ref_dets)}")
-    if not ref_dets:
-        raise PackageError(
-            "NUMERIC_MISMATCH",
-            "positive sample yields zero detections on CPU; refusing to package "
-            "without a real golden result",
+    else:
+        verified = _verify_anchors(
+            policy, inputs, outputs, labels, nc, xml_path,
+            sample_path, sample_uri, opt_metrics, ov,
         )
-    devices = [{
-        "device": "intel:CPU",
-        "status": "passed",
-        "detections": len(ref_dets),
-        "score_delta_max": 0.0,
-        "box_iou_min": 1.0,
-        "openvino_version": ov.__version__,
-    }]
-
-    # -- Intel GPU comparison (mandatory on the edge-verified profile) -------
-    log("compiling + verifying on Intel GPU ...")
-    try:
-        gpu_compiled = core.compile_model(core.read_model(xml_path), "GPU")
-        gpu_raw = run_infer(gpu_compiled, x)
-        gpu_dets = decode_yolov8(gpu_raw, nc, policy["conf"], policy["iou"])
-        score_delta_max, box_iou_min = compare_dets(
-            ref_dets, gpu_dets, labels,
-            policy["score_delta"], policy["box_iou"],
-        )
-    except PackageError:
-        raise
-    except Exception as e:  # noqa: BLE001
-        raise PackageError("NUMERIC_MISMATCH", f"GPU verification failed: {e}") from e
-    devices.append({
-        "device": "intel:GPU",
-        "status": "passed",
-        "detections": len(gpu_dets),
-        "score_delta_max": score_delta_max,
-        "box_iou_min": box_iou_min,
-        "openvino_version": ov.__version__,
-    })
-    log(f"GPU verification passed ({len(gpu_dets)} dets, within tolerance)")
-
-    # NPU cannot be claimed without hardware (no NPU in the build cluster).
-    devices.append({
-        "device": "intel:NPU",
-        "status": "unverified",
-        "reason": "no-npu-hardware-in-build-cluster",
-    })
+    ref_dets = verified["ref_dets"]
+    devices = verified["devices"]
+    in_shape = verified["in_shape"]
+    meta = verified["meta"]
 
     expected_dets = [{
         "class_id": d["class_id"],
@@ -1219,7 +1502,6 @@ def run(spec_uri):
     sample_sha = next(
         f["sha256"] for f in files if f["path"] == "samples/positive.jpg"
     )
-    family = normalize_family(source["family_hint"])
     quality_gate = build_quality_gate(precision, opt_metrics, gate_report)
     descriptor = {
         "schema": SCHEMA,
@@ -1262,19 +1544,9 @@ def run(spec_uri):
                     "pad_value": 114,
                 },
             }],
-            "outputs": [{
-                "name": anchor_out["name"],
-                "shape": anchor_out["shape"],
-                "layout": "NCA",
-                "dtype": anchor_out["dtype"],
-            }],
+            "outputs": verified["io_outputs"],
         },
-        "decoder": {
-            "kind": "detection.anchors",
-            "output": anchor_out["name"],
-            "threshold": policy["conf"],
-            "nms": {"iou": policy["iou"], "agnostic": False, "top_k": 300},
-        },
+        "decoder": verified["decoder"],
         "verification": {
             "sample": {"path": "samples/positive.jpg", "sha256": sample_sha},
             "coords": "source-normalized-xyxy",

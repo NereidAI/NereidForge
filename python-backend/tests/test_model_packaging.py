@@ -473,6 +473,116 @@ def test_ir_run_retains_ovms_runtime_and_package_semantics(tmp_path, monkeypatch
         assert item["sha256"] == hashlib.sha256(payload).hexdigest()
 
 
+def test_post_nms_run_publishes_named_output_descriptor(tmp_path, monkeypatch):
+    """A torchvision boxes/scores/labels IR packages with a post-NMS decoder."""
+    kwargs = _minimal_request_kwargs()
+    kwargs["source"]["family_hint"] = "fasterrcnn_mobilenet_v3_large_fpn"
+    kwargs["source"]["supporting_artifacts"] = []
+    request = build_package_request(**kwargs)
+    s3 = _FakePackageS3()
+    s3.objects.update({
+        "bucket/requests/task-123.json": json.dumps(request).encode(),
+        "bucket/models/m.xml": b"<xml/>",
+        "bucket/models/m.bin": b"weights",
+        "bucket/datasets/coco/positive.jpg": b"sample",
+    })
+    monkeypatch.setattr(mp, "s3_client", lambda: s3)
+    monkeypatch.setattr(
+        mp, "resolve_labels_and_sample",
+        lambda *_: (["mask", "no-mask"], "s3://bucket/datasets/coco/positive.jpg"),
+    )
+
+    boxes = np.array([
+        [100.0, 100.0, 200.0, 200.0],
+        [300.0, 300.0, 400.0, 400.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ], dtype=np.float32)
+    scores = np.array([0.95, 0.8, 0.0], dtype=np.float32)
+    labels = np.array([0, 1, 0], dtype=np.int64)
+
+    class _Compiled:
+        def infer_new_request(self, _inputs):
+            return {"boxes": boxes.copy(), "scores": scores.copy(),
+                    "labels": labels.copy()}
+
+    class _Core:
+        def read_model(self, model_path):
+            return model_path
+
+        def compile_model(self, _model, _device):
+            return _Compiled()
+
+    fake_ov = types.SimpleNamespace(Core=_Core, __version__="2025.1")
+    inputs = [{"name": "images", "shape": [1, 3, 640, 640], "dtype": "FP32"}]
+    outputs = [
+        {"name": "boxes", "shape": [-1, 4], "dtype": "FP32"},
+        {"name": "scores", "shape": [-1], "dtype": "FP32"},
+        {"name": "labels", "shape": [-1], "dtype": "INT64"},
+    ]
+    monkeypatch.setattr(
+        mp, "inspect_ir", lambda *_: (inputs, outputs, ["mask", "no-mask"], fake_ov),
+    )
+    monkeypatch.setitem(
+        sys.modules, "cv2",
+        types.SimpleNamespace(imread=lambda _: np.zeros((640, 640, 3), dtype=np.uint8)),
+    )
+    monkeypatch.setattr(
+        mp, "letterbox",
+        lambda _image, size: (
+            np.zeros((1, 3, size, size), dtype=np.float32), (640, 640, 1.0, 0, 0),
+        ),
+    )
+    work = tmp_path / "postnms-work"
+    work.mkdir()
+    monkeypatch.setattr(mp.tempfile, "mkdtemp", lambda **_kwargs: str(work))
+
+    mp.run("s3://bucket/requests/task-123.json")
+
+    package_bytes = s3.objects["bucket/packages/m.tar.gz"]
+    with tarfile.open(fileobj=io.BytesIO(package_bytes), mode="r:gz") as archive:
+        members = {name: archive.extractfile(name).read() for name in archive.getnames()}
+    assert set(members) == {
+        "nereid-model.json",
+        "labels.txt",
+        "repository/m-abc/1/model.bin",
+        "repository/m-abc/1/model.xml",
+        "samples/positive.jpg",
+    }
+    descriptor = json.loads(members["nereid-model.json"])
+    assert descriptor["model"]["family"] == "faster-rcnn"
+    assert descriptor["io"]["outputs"] == [
+        {"name": "boxes", "shape": [-1, 4], "layout": "ND", "dtype": "FP32",
+         "coords": "input-pixel-xyxy"},
+        {"name": "scores", "shape": [-1], "layout": "ND", "dtype": "FP32"},
+        {"name": "labels", "shape": [-1], "layout": "ND", "dtype": "INT64"},
+    ]
+    assert descriptor["decoder"] == {
+        "kind": "detection.post_nms",
+        "outputs": {"boxes": "boxes", "scores": "scores", "labels": "labels"},
+        "threshold": 0.25,
+        "top_k": 300,
+    }
+    expect = descriptor["verification"]["expect"]
+    assert expect["detection_count"] == 2
+    assert [d["label"] for d in expect["detections"]] == ["mask", "no-mask"]
+    # Letterbox scale 1 with no pad: source-normalized boxes equal box / 640.
+    assert expect["detections"][0]["box"] == [
+        round(100 / 640, 6), round(100 / 640, 6),
+        round(200 / 640, 6), round(200 / 640, 6),
+    ]
+    devices = {d["device"]: d for d in descriptor["verification"]["devices"]}
+    assert devices["intel:CPU"]["status"] == "passed"
+    assert devices["intel:GPU"]["status"] == "passed"
+    assert devices["intel:GPU"]["detections"] == 2
+    assert devices["intel:NPU"]["status"] == "unverified"
+    # The letterbox preprocessing contract is shared with the anchor topology.
+    assert descriptor["io"]["inputs"][0]["preprocess"]["resize"] == "letterbox"
+    for item in descriptor["artifact"]["files"]:
+        payload = members[item["path"]]
+        assert item["bytes"] == len(payload)
+        assert item["sha256"] == hashlib.sha256(payload).hexdigest()
+
+
 def test_reproducible_tar_is_byte_stable_and_normalized(tmp_path):
     """D10: tar bytes are independent of mtime/uid/gid and member order is fixed."""
     root = tmp_path / "pkg"
@@ -587,6 +697,95 @@ def test_packager_normalizes_family_hint_without_core_decoder_knowledge():
     assert mp.normalize_family("yolov8n.pt") == "yolov8"
     assert mp.normalize_family("YOLOv5s") == "yolov5"
     assert mp.normalize_family("") == "yolov8"
+    # NF torchvision exports share the named post-NMS decoder contract.
+    assert mp.normalize_family("fasterrcnn_mobilenet_v3_large_fpn") == "faster-rcnn"
+    assert mp.normalize_family("Faster R-CNN ResNet-50") == "faster-rcnn"
+    assert mp.normalize_family("maskrcnn_resnet50_fpn_v2") == "mask-rcnn"
+    assert mp.normalize_family("retinanet_resnet50_fpn_v2") == "retinanet"
+    assert mp.normalize_family("fcos_resnet50_fpn") == "fcos"
+
+
+def test_detect_ir_topology_classifies_named_post_nms_and_anchor_graphs():
+    """Topology follows tensor names/shapes, not the family hint string."""
+    post_nms = [
+        {"name": "boxes", "shape": [-1, 4], "dtype": "FP32"},
+        {"name": "scores", "shape": [-1], "dtype": "FP32"},
+        {"name": "labels", "shape": [-1], "dtype": "INT64"},
+    ]
+    assert mp.detect_ir_topology(post_nms) == mp.TOPOLOGY_POST_NMS
+    anchors = [{"name": "output0", "shape": [1, 6, 8400], "dtype": "FP32"}]
+    assert mp.detect_ir_topology(anchors) == mp.TOPOLOGY_ANCHORS
+    # Unknown graphs keep the legacy anchor behavior instead of failing closed.
+    legacy = [{"name": "weird", "shape": [1, 5], "dtype": "FP32"}]
+    assert mp.detect_ir_topology(legacy) == mp.TOPOLOGY_ANCHORS
+
+
+def test_decode_post_nms_filters_confidence_orders_and_caps_detections():
+    """Post-NMS decode only thresholds and orders; NMS stays inside the graph."""
+    arrays = {
+        "boxes": np.array([
+            [10.0, 20.0, 30.0, 40.0],
+            [50.0, 60.0, 70.0, 80.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ], dtype=np.float32),
+        "scores": np.array([0.4, 0.9, 0.0], dtype=np.float32),
+        "labels": np.array([1, 0, 0], dtype=np.int64),
+    }
+    outputs = [
+        {"name": "boxes", "shape": [-1, 4], "dtype": "FP32"},
+        {"name": "scores", "shape": [-1], "dtype": "FP32"},
+        {"name": "labels", "shape": [-1], "dtype": "INT64"},
+    ]
+    dets, names = mp.decode_post_nms(arrays, outputs, nc=2, conf=0.25)
+    # The zero-score padding row is dropped; survivors are score-ordered.
+    assert [d["score"] for d in dets] == [0.9, 0.4]
+    assert dets[0]["class_id"] == 0
+    assert dets[0]["box"] == [50.0, 60.0, 70.0, 80.0]
+    assert names == {"boxes": "boxes", "scores": "scores", "labels": "labels"}
+
+
+def test_decode_post_nms_rejects_label_id_outside_dataset_range():
+    """A label id the dataset cannot name is a contract failure, not a silent clip."""
+    arrays = {
+        "boxes": np.array([[0.0, 0.0, 1.0, 1.0]], dtype=np.float32),
+        "scores": np.array([0.9], dtype=np.float32),
+        "labels": np.array([7], dtype=np.int64),
+    }
+    outputs = [
+        {"name": "boxes", "shape": [-1, 4], "dtype": "FP32"},
+        {"name": "scores", "shape": [-1], "dtype": "FP32"},
+        {"name": "labels", "shape": [-1], "dtype": "INT64"},
+    ]
+    try:
+        mp.decode_post_nms(arrays, outputs, nc=2, conf=0.25)
+    except mp.PackageError as e:
+        assert e.code == "BAD_REQUEST"
+    else:
+        raise AssertionError("label id outside the dataset range must fail BAD_REQUEST")
+
+
+def test_post_nms_static_input_gate_allows_dynamic_detection_outputs():
+    """D7 exception: dynamic N is legal for post-NMS outputs, inputs stay static."""
+    static_input = [{"name": "images", "shape": [1, 3, 640, 640]}]
+    dynamic_outputs = [
+        {"name": "boxes", "shape": [-1, 4]},
+        {"name": "scores", "shape": [-1]},
+        {"name": "labels", "shape": [-1]},
+    ]
+    mp.assert_static_inputs(static_input)  # no raise
+    try:
+        mp.assert_static_inputs([{"name": "images", "shape": [-1, 3, 640, 640]}])
+    except mp.PackageError as e:
+        assert e.code == "UNSUPPORTED_IR"
+    else:
+        raise AssertionError("dynamic inputs must stay rejected")
+    # The anchor gate is unchanged and still rejects the dynamic outputs.
+    try:
+        mp.assert_static_io(static_input, dynamic_outputs)
+    except mp.PackageError as e:
+        assert e.code == "UNSUPPORTED_IR"
+    else:
+        raise AssertionError("anchor D7 gate must still reject dynamic tensors")
 
 
 def test_packager_rejects_bad_precision_spec():
