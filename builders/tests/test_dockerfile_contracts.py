@@ -359,7 +359,13 @@ printf '%s\\n' "$*" >> "$FAKE_SUDO_LOG"
     def test_large_rocm_build_prepares_storage_before_buildx(self):
         workflow = DEVELOPMENT_WORKFLOW.read_text(encoding="utf-8")
         job = job_block(workflow, "publish-base")
-        self.assertIn("if: matrix.name == 'trainer-torch-rocm'", job)
+        # Dynamic matrices have no per-entry matrix.name condition; the step
+        # gates on actual rocm membership in the inventory-derived selection.
+        self.assertIn(
+            "if: contains(fromJSON(needs.preflight.outputs.selected), "
+            "'trainer-torch-rocm')",
+            job,
+        )
         self.assertIn("Prepare ROCm BuildKit storage", job)
         self.assertIn("run: bash scripts/prepare-rocm-buildkit-storage.sh", job)
         self.assertLess(

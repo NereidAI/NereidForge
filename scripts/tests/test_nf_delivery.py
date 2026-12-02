@@ -109,6 +109,18 @@ APPLICATION_DEFINITIONS = {
 }
 
 
+def _load_matrix_module():
+    """Load the workflow's stdlib matrix composer without a package layout."""
+    module_path = ROOT / "scripts" / "lib" / "dev_build_matrix.py"
+    spec = importlib.util.spec_from_file_location("dev_build_matrix", module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+dev_build_matrix = _load_matrix_module()
+
+
 def inventory_entries(path):
     """Read the list-based image inventory schema used by both Modules."""
     document = json.loads(path.read_text(encoding="utf-8"))
@@ -211,9 +223,17 @@ class ApplicationInventoryTests(unittest.TestCase):
                 "ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.immutable }}",
                 job_block(self.dev, "publish-applications"),
             )
-        base_names = matrix_names(self.dev, "publish-base")
+        # Hardware matrices are dynamic now: the composed full profile must
+        # never contain an application image, and the workflow text carries
+        # no static hardware entries that could hardcode one.
+        builder_document = json.loads(BUILDER_INVENTORY.read_text(encoding="utf-8"))
+        composed = dev_build_matrix.compose_matrices(builder_document, "full")
+        base_names = [
+            entry["name"] for tier in composed.values() for entry in tier
+        ]
         for name in APPLICATION_IMAGES:
             self.assertNotIn(name, base_names)
+        self.assertEqual(matrix_names(self.dev, "publish-base"), [])
 
     def test_formal_application_matrix_retains_sources_and_multi_architecture_indexes(self):
         applications = job_block(self.formal, "applications")
@@ -329,9 +349,10 @@ class ImageCompositionTests(unittest.TestCase):
         self.assertEqual(version_exceptions, {"prediction-jupyter-base": "py3.12"})
 
     def test_publish_dev_derives_profile_membership_from_the_inventory(self):
-        # The workflow keeps only build contexts/arguments in its static
-        # matrices; profile membership is single-sourced in the inventory and
-        # read by both preflight (bash) and alias verification (python).
+        # Profile membership AND build specs are single-sourced in the
+        # inventory; preflight composes dynamic matrices from it (python
+        # module), the existing-tag check reads it via bash, and alias
+        # verification reads it again via python.
         preflight = job_block(self.dev, "preflight")
         alias = job_block(self.dev, "alias-images")
         self.assertIn('open("builders/image-inventory.json"', preflight)
@@ -346,12 +367,31 @@ class ImageCompositionTests(unittest.TestCase):
         self.assertNotIn("images+=(", preflight)
         self.assertNotIn("images += [", alias)
         self.assertNotIn("opt-tensorrt", self.dev)
-        # Static matrices still cover every builder image exactly once across
-        # the two hardware jobs, so matrix/profile drift cannot pass silently.
-        matrix = set(matrix_names(self.dev, "publish-base")) | set(
-            matrix_names(self.dev, "publish-dependent")
+        # The workflow text carries no static hardware entries; the composed
+        # full-profile dynamic matrices must still cover every builder image
+        # exactly once across the two jobs, so matrix/profile drift cannot
+        # pass silently.
+        self.assertEqual(matrix_names(self.dev, "publish-base"), [])
+        self.assertEqual(matrix_names(self.dev, "publish-dependent"), [])
+        full_matrices = dev_build_matrix.compose_matrices(
+            self.builder_document, "full"
         )
+        matrix = {
+            entry["name"]
+            for tier in full_matrices.values()
+            for entry in tier
+        }
         self.assertEqual(matrix, BUILDER_IMAGES)
+        # Every composed entry must resolve to a real build context/Dockerfile
+        # and carry the stamp-script field vocabulary.
+        for tier in full_matrices.values():
+            for entry in tier:
+                self.assertTrue((ROOT / entry["context"]).is_dir(), entry["name"])
+                self.assertTrue((ROOT / entry["file"]).is_file(), entry["name"])
+                self.assertEqual(
+                    set(entry),
+                    {"name", "context", "file", "platforms", "build_args"},
+                )
 
     def test_formal_release_still_requires_all_23_composed_images(self):
         release = job_block(PUBLISH_IMAGES.read_text(encoding="utf-8"), "release-assets")

@@ -111,13 +111,18 @@ ml-backend, notebook workbench, optimizer/evaluator and the CPU trainers),
 `xpu` the 5 Intel-XPU images, `cu` the 3 NVIDIA CUDA trainers, and `rocm` the
 2 AMD ROCm trainers. `full` is the 21-image union of the four hardware
 partitions and remains the default. No hardware profile builds the application
-images; they are exclusive to `backend-frontend`. Every profile additionally
-publishes the same three floating OCI Helm charts after the image gate
-succeeds, because development charts reference only rolling `0.0.0-dev` images
-and never bind a short-sha identity. Publication occurs only by explicitly
-dispatching `publish-dev` on `main`; pushes, merges, and pull requests never
-start this workflow. The publication matrix is never a pull-request check.
-Select only the intended scope:
+images; they are exclusive to `backend-frontend`. Profile membership and the
+per-image development build specs (context, Dockerfile, platforms, build
+arguments) are both single-sourced in `builders/image-inventory.json`; the
+preflight job composes profile-filtered dynamic matrices, so a dispatch
+schedules runner jobs only for the images the selected profile owns — an
+excluded partition never consumes a runner or builds another vendor's images.
+Every profile additionally publishes the same three floating OCI Helm charts
+after the image gate succeeds, because development charts reference only
+rolling `0.0.0-dev` images and never bind a short-sha identity. Publication
+occurs only by explicitly dispatching `publish-dev` on `main`; pushes,
+merges, and pull requests never start this workflow. The publication matrix is
+never a pull-request check. Select only the intended scope:
 
 ```bash
 # Two application images only; no builder images. The three floating
@@ -145,8 +150,8 @@ Charts follow the opposite identity rule: a development chart keeps the rolling
 three floating charts publish only after the image gate succeeds, on every
 profile; the moving tag is replaced through a digest read-back with rollback,
 and a same-commit rerun is a verified no-op. The run summary records the profile
-and all 2, 16, or 21 verified digests. Excluded aliases are not evidence for the
-selected snapshot. Registry failures and source-revision collisions fail closed.
+and all 2, 3, 5, 11 or 21 verified digests. Excluded aliases are not evidence
+for the selected snapshot. Registry failures and source-revision collisions fail closed.
 Repeating a manual dispatch for the same commit and profile resumes missing
 artifacts without rewriting existing ones; no formal release is created. Only a
 formal `v<SemVer>` tag pins a chart once, to an immutable bare SemVer.

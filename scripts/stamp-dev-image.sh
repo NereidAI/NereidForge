@@ -27,7 +27,21 @@ fi
   echo "VERSION=0.0.0-dev"
   echo "GIT_SHA=$GITHUB_SHA"
   echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  if [[ -n "$extra" ]]; then printf '%s\n' "$extra"; fi
+  if [[ -n "$extra" ]]; then
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      if [[ "$line" == *=* ]]; then
+        # Literal KEY=VALUE spec (base images, versions, immutable refs).
+        printf '%s\n' "$line"
+      else
+        # Bare KEY: pass through from the job-level environment, where the
+        # workflow maps vars.* onto the allowed token vocabulary. An unset
+        # variable expands to an empty build arg, identical to an empty
+        # Actions variable in the previous static matrix.
+        printf '%s=%s\n' "$line" "${!line:-}"
+      fi
+    done <<< "$extra"
+  fi
   echo "BUILD_ARGS_EOF"
 
   echo "annotations<<ANNOTATIONS_EOF"
