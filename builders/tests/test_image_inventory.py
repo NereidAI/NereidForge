@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -113,16 +114,45 @@ def _workflow(name: str) -> dict:
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
 
+#: Bare build-arg tokens the publish jobs map from GitHub Actions variables.
+#: Kept in lockstep with scripts/lib/dev_build_matrix.py ALLOWED_ENV_ARGS.
+ALLOWED_ENV_ARGS = frozenset(
+    {"TORCH_CPU_INDEX", "TORCH_XPU_INDEX", "PADDLE_GPU_INDEX", "TORCH_ROCM_INDEX", "HF_ENDPOINT"}
+)
+#: Hardware profiles whose matrices the composition module can produce.
+HARDWARE_PROFILES = ("full", "core", "xpu", "cu", "rocm")
+
+
+@lru_cache(maxsize=1)
+def _matrix_module():
+    """Load the workflow's stdlib matrix composer without package layout."""
+    module_path = ROOT / "scripts" / "lib" / "dev_build_matrix.py"
+    spec = importlib.util.spec_from_file_location("dev_build_matrix", module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@lru_cache(maxsize=1)
+def _dev_matrices() -> dict[str, dict[str, list[dict]]]:
+    """Composed base/dependent matrices for every hardware profile."""
+    module = _matrix_module()
+    document = json.loads(INVENTORY_PATH.read_text(encoding="utf-8"))
+    return {
+        profile: module.compose_matrices(document, profile)
+        for profile in HARDWARE_PROFILES
+    }
+
+
 @lru_cache(maxsize=1)
 def _development_entries() -> dict[str, dict]:
-    document = _workflow("publish-dev.yml")
-    jobs = document["jobs"]
-    entries = [
-        *jobs["publish-base"]["strategy"]["matrix"]["include"],
-        *jobs["publish-dependent"]["strategy"]["matrix"]["include"],
-    ]
-    assert len({entry["name"] for entry in entries}) == len(entries)
-    return {entry["name"]: entry for entry in entries}
+    """All matrix entries of the full profile (the complete 21-image set)."""
+    entries: dict[str, dict] = {}
+    for tier in ("base", "dependent"):
+        for entry in _dev_matrices()["full"][tier]:
+            assert entry["name"] not in entries, entry["name"]
+            entries[entry["name"]] = entry
+    return entries
 
 
 @lru_cache(maxsize=1)
@@ -259,15 +289,123 @@ def test_notebook_is_the_only_fixed_version_exception(images: dict) -> None:
 
 def test_development_build_matrices_match_inventory(images: dict) -> None:
     # Hardware dev profiles publish builder images only; the two application
-    # images are exclusive to the backend-frontend profile matrix.
+    # images are exclusive to the backend-frontend profile matrix. The full
+    # profile's composed matrices must therefore cover exactly the 21 builder
+    # images with the inventory's own context/file/platforms and dependency
+    # references, while every dev_build spec is vocabulary-checked.
     entries = _development_entries()
     assert set(entries) == EXPECTED_IMAGES
     assert set(entries).isdisjoint(APPLICATION_IMAGES)
     for name, image in images.items():
         definition = entries[name]
         _assert_build_definition(image, definition)
-        dependencies = set(DEPENDENCY_PATTERN.findall(definition.get("build-args") or ""))
+        dependencies = set(DEPENDENCY_PATTERN.findall(definition.get("build_args") or ""))
         assert dependencies == set(image["dependencies"]), name
+        for arg in image["dev_build"]["args"]:
+            if "=" in arg:
+                assert re.match(r"^[A-Z][A-Z0-9_]*=.+$", arg), (name, arg)
+            else:
+                assert arg in ALLOWED_ENV_ARGS, (name, arg)
+
+
+def test_dev_matrix_composition_is_profile_exact_and_partition_pure(
+    inventory: dict,
+    images: dict[str, dict],
+) -> None:
+    """A dispatch may only schedule its own partition's runner jobs.
+
+    Each composed profile equals the inventory membership exactly (no image
+    from another vendor partition leaks in), the base/dependent split follows
+    the declared NF dependencies, and the rocm/cu profiles have an empty
+    dependent tier so their dependent job skips rather than spinning.
+    """
+    for profile in HARDWARE_PROFILES:
+        matrices = _dev_matrices()[profile]
+        composed = [
+            entry["name"]
+            for tier in ("base", "dependent")
+            for entry in matrices[tier]
+        ]
+        # Order differs from the flat membership list because the matrix is
+        # split into base/dependent tiers; membership and count must match.
+        assert set(composed) == set(inventory["profiles"][profile]), profile
+        assert len(composed) == len(inventory["profiles"][profile]), profile
+        assert set(composed).isdisjoint(APPLICATION_IMAGES), profile
+        for entry in matrices["base"]:
+            assert images[entry["name"]]["dependencies"] == [], entry["name"]
+            assert set(entry) == {"name", "context", "file", "platforms", "build_args"}
+        for entry in matrices["dependent"]:
+            assert images[entry["name"]]["dependencies"], entry["name"]
+
+    # Explicit vendor-purity assertions for the narrow hardware profiles.
+    by_suffix = {
+        "rocm": {"trainer-llm-rocm", "trainer-torch-rocm"},
+        "cu": {"trainer-llm-cu", "trainer-paddle-cu", "trainer-torch-cu"},
+    }
+    for profile, expected in by_suffix.items():
+        matrices = _dev_matrices()[profile]
+        names = {entry["name"] for tier in matrices.values() for entry in tier}
+        assert names == expected
+        assert matrices["dependent"] == []
+    xpu_names = {
+        entry["name"]
+        for tier in _dev_matrices()["xpu"].values()
+        for entry in tier
+    }
+    assert xpu_names == EXPECTED_PARTITIONS["xpu"]
+    # full is the union of the four disjoint partitions and splits 16 base
+    # images plus 5 NF-dependent images.
+    full = _dev_matrices()["full"]
+    assert len(full["base"]) == 16 and len(full["dependent"]) == 5
+
+
+def test_publish_dev_workflow_uses_dynamic_profile_matrices() -> None:
+    """The workflow must not statically expand all 21 images per dispatch.
+
+    Static include lists made a rocm dispatch schedule 22 runner jobs and
+    skip 20 at the step level. Both hardware jobs now consume the preflight
+    dynamic matrices, and the only build-step gate is the existing-image
+    check; profile exclusion happens before any runner is scheduled.
+    """
+    document = _workflow("publish-dev.yml")
+    jobs = document["jobs"]
+    preflight_outputs = jobs["preflight"]["outputs"]
+    assert "base_matrix" in preflight_outputs and "dependent_matrix" in preflight_outputs
+    matrix_step = next(
+        step for step in jobs["preflight"]["steps"] if step.get("id") == "matrix"
+    )
+    assert "scripts/lib/dev_build_matrix.py" in matrix_step["run"]
+
+    for job_name, output_name in (
+        ("publish-base", "base_matrix"),
+        ("publish-dependent", "dependent_matrix"),
+    ):
+        job = jobs[job_name]
+        include = job["strategy"]["matrix"]["include"]
+        assert isinstance(include, str)
+        assert include == f"${{{{ fromJSON(needs.preflight.outputs.{output_name}) }}}}"
+        # The five regional-index variables are the only vars.* surface; they
+        # are interpolated at job level, never inside the dynamic matrix.
+        env = job["env"]
+        assert set(env) == set(ALLOWED_ENV_ARGS)
+        build_step = next(
+            step for step in job["steps"]
+            if step.get("uses") == "docker/build-push-action@v6"
+        )
+        condition = build_step["if"]
+        assert "fromJSON(needs.preflight.outputs.existing)" in condition
+        assert "outputs.selected" not in condition
+        assert "is excluded by the" not in str(job)
+
+    # ROCm storage preparation stays tied to actual rocm membership.
+    rocm_step = next(
+        step for step in jobs["publish-base"]["steps"]
+        if "ROCm BuildKit storage" in step.get("name", "")
+    )
+    assert "trainer-torch-rocm" in rocm_step["if"]
+    # The application matrix remains a dedicated static two-image job.
+    applications = jobs["publish-applications"]["strategy"]["matrix"]["include"]
+    assert {entry["name"] for entry in applications} == set(APPLICATION_IMAGES)
 
 
 def test_development_application_matrix_owns_only_the_application_images() -> None:

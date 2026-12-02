@@ -13,9 +13,12 @@
 # - rocm publishes the 2 AMD ROCm trainers;
 # - full publishes all 21 builder images, i.e. the union of the four hardware
 #   partitions.
-# Profile membership is the single-sourced builders/image-inventory.json
-# "profiles" section; this workflow only contributes the static build matrices
-# (context, Dockerfile, platforms, build arguments). The two application images
+# Profile membership AND build specs are single-sourced in
+# builders/image-inventory.json ("profiles" and per-image "dev_build"). The
+# preflight job composes profile-filtered dynamic matrices through
+# scripts/lib/dev_build_matrix.py, so a rocm dispatch schedules exactly its
+# two rocm runner jobs instead of expanding all 21 static entries and
+# skipping 19 of them at the step level. The two application images
 # (nereidforge-backend/nereidforge-frontend) are unrelated to the hardware
 # builder matrices and are published exclusively by the backend-frontend
 # profile; no hardware profile builds or aliases them.
@@ -70,8 +73,9 @@ concurrency:
   group: publish-dev-${{ github.ref }}
   cancel-in-progress: false
 
-# Specialized wheel indexes use public upstream defaults in the matrix below;
-# same-named Actions variables may override them with trusted regional mirrors.
+# Specialized wheel indexes use public upstream defaults in the hardware
+# publish jobs' env blocks below; same-named Actions variables may override
+# them with trusted regional mirrors.
 jobs:
   preflight:
     name: Derive identity and inventory existing immutable images
@@ -83,6 +87,8 @@ jobs:
       expected_count: ${{ steps.ver.outputs.expected_count }}
       selected: ${{ steps.inventory.outputs.selected }}
       existing: ${{ steps.inventory.outputs.existing }}
+      base_matrix: ${{ steps.matrix.outputs.base_matrix }}
+      dependent_matrix: ${{ steps.matrix.outputs.dependent_matrix }}
     steps:
       - uses: actions/checkout@v7
       - uses: oras-project/setup-oras@v2
@@ -137,10 +143,10 @@ jobs:
             images=(nereidforge-backend nereidforge-frontend)
           else
             # Hardware profile membership is owned by the builder inventory;
-            # the static build matrices below only carry contexts/arguments.
-            # A direct command substitution (not a process substitution) makes
-            # an inventory read or unknown-profile failure abort under
-            # set -e instead of silently producing an empty image array.
+            # the matrix step below turns the same membership into dynamic
+            # build matrices. A direct command substitution (not a process
+            # substitution) makes an inventory read or unknown-profile failure
+            # abort under set -e instead of silently producing an empty array.
             selected_images="$(python3 - "$IMAGE_PROFILE" <<'PY'
           import json
           import sys
@@ -206,6 +212,33 @@ jobs:
           )"
           echo "selected=$selected_json" >> "$GITHUB_OUTPUT"
           echo "Selected $IMAGE_PROFILE image profile ($EXPECTED_COUNT images); the floating charts stay gated on the verified image aliases"
+      - id: matrix
+        name: Compose profile-filtered base/dependent build matrices
+        env:
+          IMAGE_PROFILE: ${{ steps.ver.outputs.image_profile }}
+        run: |
+          set -euo pipefail
+          if [[ "$IMAGE_PROFILE" == backend-frontend ]]; then
+            # Application-only dispatch must not expand a single builder job.
+            for tier in base_matrix dependent_matrix; do
+              {
+                echo "${tier}<<MATRIX_EOF"
+                echo "[]"
+                echo "MATRIX_EOF"
+              } >> "$GITHUB_OUTPUT"
+            done
+          else
+            # The module validates the inventory and the build-arg vocabulary,
+            # then emits exactly the images the selected profile owns. An empty
+            # dependent tier (cu/rocm) makes the dependent job skip cleanly.
+            for tier in base dependent; do
+              {
+                echo "${tier}_matrix<<MATRIX_EOF"
+                python3 scripts/lib/dev_build_matrix.py "$IMAGE_PROFILE" "$tier"
+                echo "MATRIX_EOF"
+              } >> "$GITHUB_OUTPUT"
+            done
+          fi
 
   publish-applications:
     # Keep application-only dispatch narrow: the full base/dependent matrices
@@ -278,119 +311,32 @@ jobs:
     if: inputs.image_profile != 'backend-frontend'
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    # Regional wheel-index variables are interpolated in this job-level env
+    # block and passed through by name via the inventory's bare dev_build
+    # args: values routed through a dynamic matrix cannot carry
+    # ${{ vars.* }} expressions. Empty values mean pristine upstream sources
+    # (root treaty section 17); the specialized XPU/Paddle/ROCm indexes keep
+    # their public upstream defaults.
+    env:
+      TORCH_CPU_INDEX: ${{ vars.TORCH_CPU_INDEX }}
+      TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX || 'https://download.pytorch.org/whl/xpu' }}
+      PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX || 'https://www.paddlepaddle.org.cn/packages/stable/cu129' }}
+      TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm6.3' }}
+      HF_ENDPOINT: ${{ vars.HF_ENDPOINT }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: nf-runtime
-            context: kfp-pipelines/docker
-            file: kfp-pipelines/docker/Dockerfile.runtime
-            platforms: linux/amd64,linux/arm64
-            build-args: ''
-          - name: trainer-torch-cpu
-            context: builders
-            file: builders/trainer-torch/Dockerfile
-            platforms: linux/amd64,linux/arm64
-            build-args: |
-              TORCH_CPU_INDEX=${{ vars.TORCH_CPU_INDEX }}
-          - name: trainer-paddle-cpu
-            context: builders
-            file: builders/trainer-paddle/Dockerfile
-            platforms: linux/amd64
-            build-args: |
-              PYTHON_BASE_IMAGE=python:3.11-slim
-          - name: trainer-convert
-            context: kfp-pipelines/docker
-            file: kfp-pipelines/docker/Dockerfile.convert
-            platforms: linux/amd64,linux/arm64
-            build-args: |
-              PYTHON_BASE_IMAGE=python:3.14-slim
-              TORCH_CPU_INDEX=${{ vars.TORCH_CPU_INDEX }}
-          - name: trainer-convert-tf
-            context: kfp-pipelines/docker
-            file: kfp-pipelines/docker/Dockerfile.convert-tf
-            platforms: linux/amd64,linux/arm64
-            build-args: |
-              PYTHON_BASE_IMAGE=python:3.11-slim
-          - name: trainer-convert-pp
-            context: kfp-pipelines/docker
-            file: kfp-pipelines/docker/Dockerfile.convert-pp
-            platforms: linux/amd64
-            build-args: |
-              PYTHON_BASE_IMAGE=python:3.11-slim
-          - name: inference-model-server-openvino-xpu
-            context: builders/inference-model-server-openvino-xpu
-            file: builders/inference-model-server-openvino-xpu/Dockerfile
-            platforms: linux/amd64
-            build-args: |
-              BASE_IMAGE=openvino/model_server:2025.1
-          - name: ml-backend
-            context: builders/ml-backend
-            file: builders/ml-backend/Dockerfile
-            platforms: linux/amd64
-            build-args: |
-              TORCH_CPU_INDEX=${{ vars.TORCH_CPU_INDEX }}
-          - name: ml-backend-custom
-            context: builders/ml-backend-custom
-            file: builders/ml-backend-custom/Dockerfile
-            platforms: linux/amd64
-            build-args: |
-              TORCH_CPU_INDEX=${{ vars.TORCH_CPU_INDEX }}
-          - name: prediction-jupyter-base
-            context: builders/notebook-base
-            file: builders/notebook-base/Dockerfile
-            platforms: linux/amd64
-            build-args: |
-              JUPYTER_BASE_IMAGE=quay.io/jupyter/base-notebook:python-3.12.9
-              TORCH_CPU_INDEX=${{ vars.TORCH_CPU_INDEX }}
-          - name: trainer-xpu-base
-            context: builders/trainer-xpu
-            file: builders/trainer-xpu/Dockerfile
-            platforms: linux/amd64
-            build-args: |
-              TORCH_XPU_INDEX=${{ vars.TORCH_XPU_INDEX || 'https://download.pytorch.org/whl/xpu' }}
-          - name: trainer-torch-cu
-            context: builders
-            file: builders/trainer-torch/Dockerfile.cu
-            platforms: linux/amd64
-            build-args: |
-              BASE_IMAGE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel
-          - name: trainer-paddle-cu
-            context: builders
-            file: builders/trainer-paddle/Dockerfile.cu
-            platforms: linux/amd64
-            build-args: |
-              BASE_IMAGE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel
-              PADDLE_GPU_INDEX=${{ vars.PADDLE_GPU_INDEX || 'https://www.paddlepaddle.org.cn/packages/stable/cu129' }}
-          - name: trainer-llm-cu
-            context: builders
-            file: builders/trainer-llm-cu/Dockerfile
-            platforms: linux/amd64
-            build-args: |
-              BASE_IMAGE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel
-          - name: trainer-torch-rocm
-            context: builders
-            file: builders/trainer-torch/Dockerfile.rocm
-            platforms: linux/amd64
-            build-args: |
-              BASE_IMAGE=rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0
-              TORCH_ROCM_INDEX=${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm6.3' }}
-          - name: trainer-llm-rocm
-            context: builders
-            file: builders/trainer-llm-rocm/Dockerfile
-            platforms: linux/amd64
-            build-args: |
-              BASE_IMAGE=rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0
+        # Only the selected profile's base images expand into runner jobs;
+        # an empty array skips the whole job instead of scheduling excluded
+        # entries whose build step would then be gated off individually.
+        include: ${{ fromJSON(needs.preflight.outputs.base_matrix) }}
     steps:
       - uses: actions/checkout@v7
-      - name: Record an image excluded by the selected hardware profile
-        if: ${{ !contains(fromJSON(needs.preflight.outputs.selected), matrix.name) }}
-        run: echo "${{ matrix.name }} is excluded by the ${{ needs.preflight.outputs.image_profile }} profile; it will not be built or aliased"
       - id: stamp
         name: Derive immutable build arguments and valid annotation levels
         env:
           IMMUTABLE: ${{ needs.preflight.outputs.immutable }}
-          EXTRA_BUILD_ARGS: ${{ matrix.build-args }}
+          EXTRA_BUILD_ARGS: ${{ matrix.build_args }}
           PLATFORMS: ${{ matrix.platforms }}
         run: bash scripts/stamp-dev-image.sh
       - name: Free runner disk
@@ -399,7 +345,9 @@ jobs:
                       /opt/hostedtoolcache/CodeQL /usr/local/.ghcup || true
           df -h / /mnt
       - name: Prepare ROCm BuildKit storage
-        if: matrix.name == 'trainer-torch-rocm' && contains(fromJSON(needs.preflight.outputs.selected), matrix.name)
+        # full and rocm are the only profiles whose selection contains the
+        # ROCm trainer; membership comes from the inventory-derived list.
+        if: contains(fromJSON(needs.preflight.outputs.selected), 'trainer-torch-rocm')
         run: bash scripts/prepare-rocm-buildkit-storage.sh
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
@@ -410,7 +358,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build missing immutable image without moving the floating alias
-        if: ${{ contains(fromJSON(needs.preflight.outputs.selected), matrix.name) && !contains(fromJSON(needs.preflight.outputs.existing), matrix.name) }}
+        if: ${{ !contains(fromJSON(needs.preflight.outputs.existing), matrix.name) }}
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
@@ -431,52 +379,28 @@ jobs:
     if: inputs.image_profile != 'backend-frontend'
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    # Same vars passthrough as publish-base: dependent XPU images request
+    # TORCH_XPU_INDEX/HF_ENDPOINT through bare inventory build args.
+    env:
+      TORCH_CPU_INDEX: ${{ vars.TORCH_CPU_INDEX }}
+      TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX || 'https://download.pytorch.org/whl/xpu' }}
+      PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX || 'https://www.paddlepaddle.org.cn/packages/stable/cu129' }}
+      TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm6.3' }}
+      HF_ENDPOINT: ${{ vars.HF_ENDPOINT }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: train-optimizer
-            context: builders
-            file: builders/optimizer/Dockerfile
-            platforms: linux/amd64,linux/arm64
-            build-args: |
-              RUNTIME_IMAGE=ghcr.io/nereidai/nf-runtime:@IMMUTABLE@
-          - name: train-evaluator
-            context: builders
-            file: builders/evaluator/Dockerfile
-            platforms: linux/amd64,linux/arm64
-            build-args: |
-              RUNTIME_IMAGE=ghcr.io/nereidai/nf-runtime:@IMMUTABLE@
-          - name: train-evaluator-xpu
-            context: builders
-            file: builders/evaluator-xpu/Dockerfile
-            platforms: linux/amd64
-            build-args: |
-              XPU_BASE_IMAGE=ghcr.io/nereidai/trainer-xpu-base:@IMMUTABLE@
-          - name: trainer-torch-xpu
-            context: builders
-            file: builders/trainer-torch/Dockerfile.xpu
-            platforms: linux/amd64
-            build-args: |
-              BASE_IMAGE=ghcr.io/nereidai/trainer-xpu-base:@IMMUTABLE@
-              TORCH_XPU_INDEX=${{ vars.TORCH_XPU_INDEX || 'https://download.pytorch.org/whl/xpu' }}
-          - name: trainer-llm-xpu
-            context: builders
-            file: builders/trainer-llm-xpu/Dockerfile
-            platforms: linux/amd64
-            build-args: |
-              BASE_IMAGE=ghcr.io/nereidai/trainer-xpu-base:@IMMUTABLE@
-              HF_ENDPOINT=${{ vars.HF_ENDPOINT }}
+        # Empty for cu/rocm (their partitions have no NF-dependent images),
+        # which makes GitHub skip this job instead of running excluded
+        # matrix entries. The needs edge still serializes after publish-base.
+        include: ${{ fromJSON(needs.preflight.outputs.dependent_matrix) }}
     steps:
       - uses: actions/checkout@v7
-      - name: Record an image excluded by the selected hardware profile
-        if: ${{ !contains(fromJSON(needs.preflight.outputs.selected), matrix.name) }}
-        run: echo "${{ matrix.name }} is excluded by the ${{ needs.preflight.outputs.image_profile }} profile; it will not be built or aliased"
       - id: stamp
         name: Derive immutable build arguments and valid annotation levels
         env:
           IMMUTABLE: ${{ needs.preflight.outputs.immutable }}
-          EXTRA_BUILD_ARGS: ${{ matrix.build-args }}
+          EXTRA_BUILD_ARGS: ${{ matrix.build_args }}
           PLATFORMS: ${{ matrix.platforms }}
         run: bash scripts/stamp-dev-image.sh
       - name: Free runner disk
@@ -493,7 +417,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build missing immutable image without moving the floating alias
-        if: ${{ contains(fromJSON(needs.preflight.outputs.selected), matrix.name) && !contains(fromJSON(needs.preflight.outputs.existing), matrix.name) }}
+        if: ${{ !contains(fromJSON(needs.preflight.outputs.existing), matrix.name) }}
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
@@ -512,14 +436,18 @@ jobs:
     name: Anonymously verify selected images and move floating aliases
     needs: [preflight, publish-applications, publish-base, publish-dependent]
     # A deliberately unselected matrix is skipped, not failed. Check only the
-    # selected publication path so every other result still fails closed.
+    # selected publication path so every other result still fails closed. The
+    # dependent job is legitimately skipped (empty matrix) for cu/rocm, whose
+    # partitions contain no NF-dependent images, so 'skipped' is accepted
+    # there; a failure still fails closed through the explicit success check.
     if: >-
       ${{ always() && needs.preflight.result == 'success' &&
           ((inputs.image_profile == 'backend-frontend' &&
             needs.publish-applications.result == 'success') ||
            (inputs.image_profile != 'backend-frontend' &&
             needs.publish-base.result == 'success' &&
-            needs.publish-dependent.result == 'success')) }}
+            (needs.publish-dependent.result == 'success' ||
+             needs.publish-dependent.result == 'skipped'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:

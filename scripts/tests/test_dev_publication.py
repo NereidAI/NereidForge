@@ -2,6 +2,8 @@
 # Copyright (C) 2026 YIQISOFT
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -16,6 +18,26 @@ ROOT = Path(__file__).parents[2]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "publish-dev.yml"
 STAMP_SCRIPT_PATH = ROOT / "scripts" / "stamp-dev-image.sh"
 ROCM_STORAGE_SCRIPT_PATH = ROOT / "scripts" / "prepare-rocm-buildkit-storage.sh"
+INVENTORY_PATH = ROOT / "builders" / "image-inventory.json"
+
+
+def _load_matrix_module():
+    """Load the workflow's stdlib matrix composer without a package layout."""
+    module_path = ROOT / "scripts" / "lib" / "dev_build_matrix.py"
+    spec = importlib.util.spec_from_file_location("dev_build_matrix", module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+dev_build_matrix = _load_matrix_module()
+
+
+def _composed_profile_names(profile):
+    """Image names the dynamic matrix would schedule for *profile*."""
+    inventory = json.loads(INVENTORY_PATH.read_text(encoding="utf-8"))
+    matrices = dev_build_matrix.compose_matrices(inventory, profile)
+    return {entry["name"] for tier in matrices.values() for entry in tier}
 AMD_NVIDIA_IMAGES = {
     "trainer-llm-cu",
     "trainer-llm-rocm",
@@ -65,6 +87,12 @@ def job_block(text, name):
 
 
 def matrix_names(text, job_name):
+    """Static ``- name:`` matrix entries of a job.
+
+    Only publish-applications and publish-charts still carry static include
+    lists. The hardware jobs consume preflight dynamic matrices, so their
+    result is intentionally empty (asserted by the regression tests below).
+    """
     return set(re.findall(r"(?m)^          - name: ([a-z0-9-]+)\s*$", job_block(text, job_name)))
 
 
@@ -104,12 +132,21 @@ class DevelopmentPublicationTest(unittest.TestCase):
     def test_complete_image_snapshot_is_published_before_the_three_charts(self):
         self.assertEqual(len(EXPECTED_IMAGES), 23)
         applications = matrix_names(self.text, "publish-applications")
-        hardware = matrix_names(self.text, "publish-base") | matrix_names(self.text, "publish-dependent")
-        # The application images never enter the hardware matrices.
+        # Hardware jobs schedule preflight dynamic matrices; the full profile
+        # composes the complete 21-image builder snapshot.
+        hardware = _composed_profile_names("full")
+        # The application images never enter the hardware matrices, and the
+        # hardware job blocks must not carry any static include entries.
         self.assertEqual(applications, APPLICATION_IMAGES)
         self.assertEqual(hardware, HARDWARE_IMAGES)
         self.assertTrue(hardware.isdisjoint(APPLICATION_IMAGES))
         self.assertEqual(applications | hardware, EXPECTED_IMAGES)
+        for job_name in ("publish-base", "publish-dependent"):
+            self.assertEqual(
+                matrix_names(self.text, job_name),
+                set(),
+                "hardware matrices must be composed dynamically, not static",
+            )
         self.assertIn("needs: alias-images", job_block(self.text, "publish-charts"))
         self.assertEqual(
             matrix_names(self.text, "publish-charts"),
@@ -139,12 +176,34 @@ class DevelopmentPublicationTest(unittest.TestCase):
         self.assertIn('echo "selected=$selected_json" >> "$GITHUB_OUTPUT"', preflight)
         self.assertIn('echo "expected_count=$expected_count" >> "$GITHUB_OUTPUT"', preflight)
 
-        for job_name in ("publish-base", "publish-dependent"):
+        # Profile exclusion happens before any runner is scheduled: preflight
+        # composes dynamic matrices through the stdlib module and the hardware
+        # jobs consume them via fromJSON. The old per-entry selected-membership
+        # step filters (which scheduled all 21 jobs on every dispatch) are gone.
+        self.assertIn(
+            "base_matrix: ${{ steps.matrix.outputs.base_matrix }}", preflight
+        )
+        self.assertIn(
+            "dependent_matrix: ${{ steps.matrix.outputs.dependent_matrix }}", preflight
+        )
+        self.assertIn("python3 scripts/lib/dev_build_matrix.py", preflight)
+        for job_name, output_name in (
+            ("publish-base", "base_matrix"),
+            ("publish-dependent", "dependent_matrix"),
+        ):
             job = job_block(self.text, job_name)
-            self.assertIn("contains(fromJSON(needs.preflight.outputs.selected), matrix.name)", job)
+            self.assertIn(
+                f"include: ${{{{ fromJSON(needs.preflight.outputs.{output_name}) }}}}",
+                job,
+            )
+            self.assertNotIn("outputs.selected), matrix.name", job)
         base = job_block(self.text, "publish-base")
-        self.assertIn("if: ${{ !contains(fromJSON(needs.preflight.outputs.selected), matrix.name) }}", base)
-        self.assertIn("if: matrix.name == 'trainer-torch-rocm' && contains(fromJSON(needs.preflight.outputs.selected), matrix.name)", base)
+        # ROCm storage preparation stays tied to actual rocm membership.
+        self.assertIn(
+            "if: contains(fromJSON(needs.preflight.outputs.selected), "
+            "'trainer-torch-rocm')",
+            base,
+        )
 
         alias = job_block(self.text, "alias-images")
         self.assertIn('profile = os.environ["IMAGE_PROFILE"]', alias)
@@ -160,6 +219,117 @@ class DevelopmentPublicationTest(unittest.TestCase):
         self.assertNotIn("cpu-xpu", self.text)
         self.assertNotIn("nereidforge-backend", job_block(self.text, "publish-base"))
         self.assertNotIn("nereidforge-frontend", job_block(self.text, "publish-dependent"))
+
+    def test_each_hardware_profile_schedules_only_its_own_partition(self):
+        """Regression for the static-matrix job explosion: a rocm dispatch
+        used to schedule 22 runner jobs and skip 20 at the step level. The
+        composer must emit exactly the inventory membership per profile, with
+        no cross-vendor images and correct base/dependent tiering, so no
+        excluded image ever consumes a runner."""
+        inventory = json.loads(INVENTORY_PATH.read_text(encoding="utf-8"))
+        expected_sizes = {
+            "full": 21,
+            "core": 11,
+            "xpu": 5,
+            "cu": 3,
+            "rocm": 2,
+        }
+        seen_sets = []
+        for profile, size in expected_sizes.items():
+            matrices = dev_build_matrix.compose_matrices(inventory, profile)
+            names = {
+                entry["name"]
+                for tier in matrices.values()
+                for entry in tier
+            }
+            self.assertEqual(names, set(inventory["profiles"][profile]), profile)
+            self.assertEqual(len(names), size, profile)
+            self.assertTrue(names.isdisjoint(APPLICATION_IMAGES), profile)
+            # The dependent tier holds exactly the images declaring an NF base.
+            dependent = {entry["name"] for entry in matrices["dependent"]}
+            declared_dependent = {
+                image["name"]
+                for image in inventory["images"]
+                if image["name"] in names and image["dependencies"]
+            }
+            self.assertEqual(dependent, declared_dependent, profile)
+            for entry in (
+                *matrices["base"], *matrices["dependent"]
+            ):
+                self.assertEqual(
+                    set(entry),
+                    {"name", "context", "file", "platforms", "build_args"},
+                )
+            seen_sets.append(names)
+
+        # The four hardware partitions are pairwise disjoint and full is their
+        # union, so no vendor can ever build another vendor's images.
+        full, core, xpu, cu, rocm = seen_sets
+        partitions = [core, xpu, cu, rocm]
+        for index, left in enumerate(partitions):
+            for right in partitions[index + 1:]:
+                self.assertTrue(left.isdisjoint(right))
+        self.assertEqual(core | xpu | cu | rocm, full)
+        self.assertEqual(rocm, {"trainer-llm-rocm", "trainer-torch-rocm"})
+        self.assertEqual(
+            cu, {"trainer-llm-cu", "trainer-paddle-cu", "trainer-torch-cu"}
+        )
+        self.assertEqual(
+            xpu,
+            {
+                "inference-model-server-openvino-xpu",
+                "train-evaluator-xpu",
+                "trainer-llm-xpu",
+                "trainer-torch-xpu",
+                "trainer-xpu-base",
+            },
+        )
+        # cu/rocm have no NF-dependent images: their dependent job is skipped
+        # via an empty matrix instead of spinning excluded runners.
+        for profile in ("cu", "rocm"):
+            self.assertEqual(
+                dev_build_matrix.compose_matrices(inventory, profile)["dependent"],
+                [],
+            )
+        self.assertEqual(
+            len(dev_build_matrix.compose_matrices(inventory, "full")["base"]), 16
+        )
+        self.assertEqual(
+            len(dev_build_matrix.compose_matrices(inventory, "full")["dependent"]), 5
+        )
+
+    def test_matrix_cli_emits_one_profile_tier_as_compact_json(self):
+        """The preflight step drives the module through its CLI; validate the
+        exact invocation contract, including fail-fast usage errors."""
+        result = subprocess.run(
+            ["python3", "scripts/lib/dev_build_matrix.py", "rocm", "base"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        entries = json.loads(result.stdout)
+        self.assertEqual(
+            {entry["name"] for entry in entries},
+            {"trainer-llm-rocm", "trainer-torch-rocm"},
+        )
+        rejected = subprocess.run(
+            ["python3", "scripts/lib/dev_build_matrix.py", "rocm", "bogus-tier"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("usage:", rejected.stderr)
+        unknown = subprocess.run(
+            ["python3", "scripts/lib/dev_build_matrix.py", "bogus-profile", "base"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(unknown.returncode, 2)
 
     def test_backend_frontend_profile_runs_only_two_application_image_builds(self):
         """The narrow profile skips builder/dependent matrices but still
@@ -184,6 +354,15 @@ class DevelopmentPublicationTest(unittest.TestCase):
                 1,
                 "each application must occur once in the narrow matrix",
             )
+        # The matrix step emits empty tiers so an application-only dispatch
+        # schedules zero builder runner jobs.
+        self.assertIn(
+            'if [[ "$IMAGE_PROFILE" == backend-frontend ]]; then\n'
+            "            # Application-only dispatch must not expand a single builder job.\n"
+            '            for tier in base_matrix dependent_matrix; do',
+            preflight,
+        )
+        self.assertIn('echo "[]"', preflight)
         for job_name in ("publish-base", "publish-dependent"):
             job = job_block(self.text, job_name)
             self.assertIn("if: inputs.image_profile != 'backend-frontend'", job)
@@ -335,6 +514,42 @@ class DevelopmentPublicationTest(unittest.TestCase):
             annotations,
         )
 
+    def test_stamp_passes_bare_args_through_from_the_job_environment(self):
+        # Dynamic matrix entries cannot carry ${{ vars.* }} expressions, so
+        # the inventory requests regional indexes as bare tokens; the stamp
+        # script must resolve them from the job-level environment. An unset
+        # variable becomes an empty build arg, matching an empty Actions
+        # variable under the previous static matrix.
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "github-output"
+            environment = os.environ.copy()
+            environment.update(
+                IMMUTABLE="0.0.0-dev-abcdef1",
+                EXTRA_BUILD_ARGS=(
+                    "TORCH_CPU_INDEX\n"
+                    "HF_ENDPOINT\n"
+                    "BASE_IMAGE=example/base:@IMMUTABLE@"
+                ),
+                PLATFORMS="linux/amd64",
+                GITHUB_SHA="abcdef1234567890",
+                GITHUB_OUTPUT=str(output),
+                TORCH_CPU_INDEX="https://example.test/whl",
+                HF_ENDPOINT="",
+            )
+            subprocess.run(
+                ["bash", str(STAMP_SCRIPT_PATH)],
+                cwd=ROOT,
+                env=environment,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            build_args = output_block(output.read_text(encoding="utf-8"), "build_args")
+            self.assertIn("TORCH_CPU_INDEX=https://example.test/whl", build_args)
+            self.assertIn("HF_ENDPOINT=", build_args)
+            # Literal specs keep passing through with immutable substitution.
+            self.assertIn("BASE_IMAGE=example/base:0.0.0-dev-abcdef1", build_args)
+
     def test_frontend_selects_floating_images_while_display_version_stays_exact(self):
         job = job_block(self.text, "publish-applications")
         self.assertIn("VITE_IMAGE_TAG=0.0.0-dev", job)
@@ -345,15 +560,28 @@ class DevelopmentPublicationTest(unittest.TestCase):
     def test_runtime_base_pins_remain_build_time_only(self):
         # RUNTIME_IMAGE/BASE_IMAGE immutable args are Dockerfile FROM bases
         # for the image build DAG, not workload references; they must keep
-        # resolving to the same-run immutable tags.
-        dependent = job_block(self.text, "publish-dependent")
+        # resolving to the same-run immutable tags. Build specs are now
+        # single-sourced in the inventory's per-image dev_build section.
+        inventory = json.loads(INVENTORY_PATH.read_text(encoding="utf-8"))
+        dev_args = {
+            image["name"]: image["dev_build"]["args"] for image in inventory["images"]
+        }
+        joined = "\n".join(arg for args in dev_args.values() for arg in args)
         self.assertIn(
-            "RUNTIME_IMAGE=ghcr.io/nereidai/nf-runtime:@IMMUTABLE@", dependent
+            "RUNTIME_IMAGE=ghcr.io/nereidai/nf-runtime:@IMMUTABLE@", joined
         )
         self.assertIn(
-            "XPU_BASE_IMAGE=ghcr.io/nereidai/trainer-xpu-base:@IMMUTABLE@",
-            dependent,
+            "XPU_BASE_IMAGE=ghcr.io/nereidai/trainer-xpu-base:@IMMUTABLE@", joined
         )
+        # Every NF-dependent image must pin its declared base immutably, so a
+        # dependent build can never float onto a different-run base.
+        for image in inventory["images"]:
+            if not image["dependencies"]:
+                continue
+            self.assertTrue(
+                any("@IMMUTABLE@" in arg for arg in dev_args[image["name"]]),
+                image["name"],
+            )
 
         multiple = self.stamp("linux/amd64,linux/arm64")
         self.assertTrue(
@@ -554,7 +782,14 @@ printf '%s\\n' "$*" >> "$FAKE_SUDO_LOG"
 
     def test_large_rocm_build_prepares_storage_before_buildx(self):
         job = job_block(self.text, "publish-base")
-        self.assertIn("if: matrix.name == 'trainer-torch-rocm'", job)
+        # The step runs only when the selected profile actually contains the
+        # ROCm trainer; with dynamic matrices there is no per-entry matrix.name
+        # condition to attach it to, so membership comes from the selected list.
+        self.assertIn(
+            "if: contains(fromJSON(needs.preflight.outputs.selected), "
+            "'trainer-torch-rocm')",
+            job,
+        )
         self.assertIn("Prepare ROCm BuildKit storage", job)
         self.assertIn("run: bash scripts/prepare-rocm-buildkit-storage.sh", job)
         self.assertLess(

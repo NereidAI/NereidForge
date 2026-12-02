@@ -6,28 +6,46 @@
       "dockerfile": "builders/inference-model-server-openvino-xpu/Dockerfile",
       "context": "builders/inference-model-server-openvino-xpu",
       "platforms": ["linux/amd64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "BASE_IMAGE=openvino/model_server:2025.1"
+        ]
+      }
     },
     {
       "name": "ml-backend",
       "dockerfile": "builders/ml-backend/Dockerfile",
       "context": "builders/ml-backend",
       "platforms": ["linux/amd64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "TORCH_CPU_INDEX"
+        ]
+      }
     },
     {
       "name": "ml-backend-custom",
       "dockerfile": "builders/ml-backend-custom/Dockerfile",
       "context": "builders/ml-backend-custom",
       "platforms": ["linux/amd64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "TORCH_CPU_INDEX"
+        ]
+      }
     },
     {
       "name": "nf-runtime",
       "dockerfile": "kfp-pipelines/docker/Dockerfile.runtime",
       "context": "kfp-pipelines/docker",
       "platforms": ["linux/amd64", "linux/arm64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": []
+      }
     },
     {
       "name": "prediction-jupyter-base",
@@ -35,119 +53,220 @@
       "context": "builders/notebook-base",
       "platforms": ["linux/amd64"],
       "dependencies": [],
-      "version": "py3.12"
+      "version": "py3.12",
+      "dev_build": {
+        "args": [
+          "JUPYTER_BASE_IMAGE=quay.io/jupyter/base-notebook:python-3.12.9",
+          "TORCH_CPU_INDEX"
+        ]
+      }
     },
     {
       "name": "train-evaluator",
       "dockerfile": "builders/evaluator/Dockerfile",
       "context": "builders",
       "platforms": ["linux/amd64", "linux/arm64"],
-      "dependencies": ["nf-runtime"]
+      "dependencies": [
+        "nf-runtime"
+      ],
+      "dev_build": {
+        "args": [
+          "RUNTIME_IMAGE=ghcr.io/nereidai/nf-runtime:@IMMUTABLE@"
+        ]
+      }
     },
     {
       "name": "train-evaluator-xpu",
       "dockerfile": "builders/evaluator-xpu/Dockerfile",
       "context": "builders",
       "platforms": ["linux/amd64"],
-      "dependencies": ["trainer-xpu-base"]
+      "dependencies": [
+        "trainer-xpu-base"
+      ],
+      "dev_build": {
+        "args": [
+          "XPU_BASE_IMAGE=ghcr.io/nereidai/trainer-xpu-base:@IMMUTABLE@"
+        ]
+      }
     },
     {
       "name": "train-optimizer",
       "dockerfile": "builders/optimizer/Dockerfile",
       "context": "builders",
       "platforms": ["linux/amd64", "linux/arm64"],
-      "dependencies": ["nf-runtime"]
+      "dependencies": [
+        "nf-runtime"
+      ],
+      "dev_build": {
+        "args": [
+          "RUNTIME_IMAGE=ghcr.io/nereidai/nf-runtime:@IMMUTABLE@"
+        ]
+      }
     },
     {
       "name": "trainer-convert",
       "dockerfile": "kfp-pipelines/docker/Dockerfile.convert",
       "context": "kfp-pipelines/docker",
       "platforms": ["linux/amd64", "linux/arm64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "PYTHON_BASE_IMAGE=python:3.14-slim",
+          "TORCH_CPU_INDEX"
+        ]
+      }
     },
     {
       "name": "trainer-convert-pp",
       "dockerfile": "kfp-pipelines/docker/Dockerfile.convert-pp",
       "context": "kfp-pipelines/docker",
       "platforms": ["linux/amd64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "PYTHON_BASE_IMAGE=python:3.11-slim"
+        ]
+      }
     },
     {
       "name": "trainer-convert-tf",
       "dockerfile": "kfp-pipelines/docker/Dockerfile.convert-tf",
       "context": "kfp-pipelines/docker",
       "platforms": ["linux/amd64", "linux/arm64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "PYTHON_BASE_IMAGE=python:3.11-slim"
+        ]
+      }
     },
     {
       "name": "trainer-llm-cu",
       "dockerfile": "builders/trainer-llm-cu/Dockerfile",
       "context": "builders",
       "platforms": ["linux/amd64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "BASE_IMAGE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel"
+        ]
+      }
     },
     {
       "name": "trainer-llm-rocm",
       "dockerfile": "builders/trainer-llm-rocm/Dockerfile",
       "context": "builders",
       "platforms": ["linux/amd64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "BASE_IMAGE=rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0"
+        ]
+      }
     },
     {
       "name": "trainer-llm-xpu",
       "dockerfile": "builders/trainer-llm-xpu/Dockerfile",
       "context": "builders",
       "platforms": ["linux/amd64"],
-      "dependencies": ["trainer-xpu-base"]
+      "dependencies": [
+        "trainer-xpu-base"
+      ],
+      "dev_build": {
+        "args": [
+          "BASE_IMAGE=ghcr.io/nereidai/trainer-xpu-base:@IMMUTABLE@",
+          "HF_ENDPOINT"
+        ]
+      }
     },
     {
       "name": "trainer-paddle-cpu",
       "dockerfile": "builders/trainer-paddle/Dockerfile",
       "context": "builders",
       "platforms": ["linux/amd64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "PYTHON_BASE_IMAGE=python:3.11-slim"
+        ]
+      }
     },
     {
       "name": "trainer-paddle-cu",
       "dockerfile": "builders/trainer-paddle/Dockerfile.cu",
       "context": "builders",
       "platforms": ["linux/amd64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "BASE_IMAGE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel",
+          "PADDLE_GPU_INDEX"
+        ]
+      }
     },
     {
       "name": "trainer-torch-cpu",
       "dockerfile": "builders/trainer-torch/Dockerfile",
       "context": "builders",
       "platforms": ["linux/amd64", "linux/arm64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "TORCH_CPU_INDEX"
+        ]
+      }
     },
     {
       "name": "trainer-torch-cu",
       "dockerfile": "builders/trainer-torch/Dockerfile.cu",
       "context": "builders",
       "platforms": ["linux/amd64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "BASE_IMAGE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel"
+        ]
+      }
     },
     {
       "name": "trainer-torch-rocm",
       "dockerfile": "builders/trainer-torch/Dockerfile.rocm",
       "context": "builders",
       "platforms": ["linux/amd64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "BASE_IMAGE=rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0",
+          "TORCH_ROCM_INDEX"
+        ]
+      }
     },
     {
       "name": "trainer-torch-xpu",
       "dockerfile": "builders/trainer-torch/Dockerfile.xpu",
       "context": "builders",
       "platforms": ["linux/amd64"],
-      "dependencies": ["trainer-xpu-base"]
+      "dependencies": [
+        "trainer-xpu-base"
+      ],
+      "dev_build": {
+        "args": [
+          "BASE_IMAGE=ghcr.io/nereidai/trainer-xpu-base:@IMMUTABLE@",
+          "TORCH_XPU_INDEX"
+        ]
+      }
     },
     {
       "name": "trainer-xpu-base",
       "dockerfile": "builders/trainer-xpu/Dockerfile",
       "context": "builders/trainer-xpu",
       "platforms": ["linux/amd64"],
-      "dependencies": []
+      "dependencies": [],
+      "dev_build": {
+        "args": [
+          "TORCH_XPU_INDEX"
+        ]
+      }
     }
   ],
   "profiles": {
