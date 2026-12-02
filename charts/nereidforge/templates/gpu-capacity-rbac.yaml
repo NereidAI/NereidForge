@@ -1,0 +1,44 @@
+{{/*
+Copyright (C) 2026 YIQISOFT
+SPDX-License-Identifier: Apache-2.0
+*/}}
+
+{{- /*
+Cluster-scoped, strictly read-only RBAC for GPU capacity discovery.
+
+The GET /api/v1/system/compute-resources endpoint reads node
+status.allocatable extended resources (gpu.intel.com/xe, nvidia.com/gpu,
+amd.com/gpu) through the gpu_capacity client. Nodes are cluster-scoped
+objects, so a namespaced Role cannot grant this access: without this
+ClusterRole/ClusterRoleBinding the API server answers 403, the client
+silently degrades to an empty vendor map, and the deployment dialog device
+selector shows CPU only. The chart (not an out-of-band kubectl apply) owns
+these objects so every helm upgrade reconciles them and a reinstalled
+cluster cannot silently lose GPU discovery again. The role never grants
+write verbs and only touches the nodes resource.
+*/ -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nereidforge.fullname" . }}-node-reader
+  labels:
+    {{- include "nereidforge.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "nereidforge.fullname" . }}-node-reader
+  labels:
+    {{- include "nereidforge.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "nereidforge.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: ClusterRole
+  name: {{ include "nereidforge.fullname" . }}-node-reader
+  apiGroup: rbac.authorization.k8s.io

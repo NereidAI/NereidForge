@@ -2,8 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Grant the consolidated NereidForge release read-only access to cluster
-# nodes, so the GET /gpu-capacity endpoint can report per-vendor GPU/vGPU
-# capacity from node allocatable extended resources (incl. shared-dev-num).
+# nodes, so the GET /api/v1/system/compute-resources endpoint can report
+# per-vendor GPU/vGPU capacity from node allocatable extended resources
+# (incl. shared-dev-num).
+#
+# Ownership: the consolidated Helm chart renders an equivalent
+# ClusterRole/ClusterRoleBinding (templates/gpu-capacity-rbac.yaml) and
+# reconciles it on every install/upgrade, so Helm-based deployments do not
+# apply this file. It is retained only for non-Helm bootstraps and for
+# repairing a cluster before the chart release can be installed. Object names
+# stay identical (nereidforge-node-reader) so applying this file after a Helm
+# release converges to the same policy instead of creating a duplicate.
 # Apply once per cluster:
 #   kubectl apply -f gpu-capacity-rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
