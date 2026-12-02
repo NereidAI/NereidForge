@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -50,8 +51,10 @@ from models import DEFAULT_ARCH, input_size, resolve_model_name
 
 from common import (
     Progress,
+    ProgressWatchdog,
     build_manifest,
     build_training_metrics,
+    configure_native_threads,
     download_dataset,
     publish_file,
     read_config,
@@ -59,6 +62,70 @@ from common import (
 )
 
 TASK = "detection"
+
+# ---------------------------------------------------------------------------
+# Live progress probe
+# ---------------------------------------------------------------------------
+# PaddleX's repo-API train() blocks in a child process and offers no Python
+# callback, so the only observable epoch channel is its output directory:
+# the PaddleDetection logger writes `Epoch: [n] ...` lines into train.log and
+# one numeric checkpoint directory (`0/`, `1/`, ...) per finished epoch.
+_PPDET_EPOCH_LINE = re.compile(r"Epoch:\s*\[(\d+)\]")
+_PPDET_SCALAR = re.compile(r"([a-z_]+):\s+(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
+#: Numeric scalars surfaced to the UI curves. `eta` is a clock string ("1:57:18")
+#: and is deliberately excluded: progress history columns stay numeric.
+_PROGRESS_SCALARS = ("learning_rate", "loss", "batch_cost", "data_cost", "ips")
+
+
+def _latest_paddlex_log_line(log_path: str) -> str:
+    """Return the last PaddleDetection `Epoch:` line of *log_path* ("" if absent).
+
+    The file grows continuously during training, so it is streamed line by
+    line instead of being read whole; a missing or unreadable file yields an
+    empty string and the checkpoint-directory fallback takes over.
+    """
+    latest = ""
+    try:
+        with open(log_path, encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if "Epoch: [" in line:
+                    latest = line
+    except OSError:
+        return ""
+    return latest
+
+
+def probe_training_output(save_dir: str, total_epochs: int) -> tuple[int, dict[str, float]]:
+    """Derive ``(current_epoch, scalar_metrics)`` from PaddleX output files.
+
+    The epoch is 1-based to match the torch trainer's UI contract even though
+    PaddleDetection logs a 0-based index. The train.log line is authoritative;
+    when it is not readable yet (job start, log rotated away), the count of
+    numeric checkpoint directories gives the number of completed epochs. The
+    result is clamped to *total_epochs* because the worker assigns 100% only
+    after the run actually completes.
+    """
+    line = _latest_paddlex_log_line(os.path.join(save_dir, "train.log"))
+    metrics: dict[str, float] = {}
+    epoch = 0
+    if line:
+        match = _PPDET_EPOCH_LINE.search(line)
+        if match:
+            epoch = int(match.group(1)) + 1
+            for key, raw in _PPDET_SCALAR.findall(line):
+                if key in _PROGRESS_SCALARS:
+                    try:
+                        metrics[key] = float(raw)
+                    except ValueError:
+                        continue
+    if epoch == 0:
+        try:
+            epoch = sum(
+                1 for name in os.listdir(save_dir) if name.isdigit() and os.path.isdir(os.path.join(save_dir, name))
+            )
+        except OSError:
+            epoch = 0
+    return min(epoch, max(1, int(total_epochs))), metrics
 
 
 # ---------------------------------------------------------------------------
@@ -99,6 +166,13 @@ def _run_result(result: Any) -> tuple[int, str]:
 # Training
 # ---------------------------------------------------------------------------
 def main() -> int:
+    # PaddlePaddle consumes OMP_NUM_THREADS once at `import paddle` and treats
+    # an unset variable as one thread (paddle/base/__init__.py). Size the
+    # native pool from this container's cgroup quota BEFORE the lazy paddlex
+    # import below; an explicit operator env value still takes precedence.
+    threads = configure_native_threads()
+    print(f"[train] native thread pool: OMP_NUM_THREADS={threads}", flush=True)
+
     cfg = load_config()
     input_uri = os.environ.get("INPUT_URI", "")
     output_uri = os.environ.get("OUTPUT_DIR", "")
@@ -143,20 +217,36 @@ def main() -> int:
     os.makedirs(save_dir, exist_ok=True)
 
     progress = Progress(output_uri, epochs)
-    training_started = time.monotonic()
-    result = model.train(
-        epochs_iters=epochs,
-        batch_size=batch,
-        learning_rate=learning_rate,
-        device=device,
-        save_dir=save_dir,
-        use_vdl=False,
-        # Paddle 3.x: the legacy-IR dy2static export crashes on PicoDet
-        # (InvalidType in lcnet.py). The official PaddleX module trainer
-        # defaults to the new PIR serializer (FLAGS_json_format_model); pass
-        # it explicitly on the repo-API call.
-        export_with_pir=True,
+    # Match the torch trainer contract: a fresh run is observable at 0% from
+    # the first worker poll instead of looking frozen until the first epoch.
+    progress.write(0, {"stage": "preparing"})
+    # PaddleX train() blocks inside a subprocess with no callback, so a daemon
+    # watchdog turns its local output files into throttled progress.json
+    # uploads (one history row per observed epoch boundary).
+    watchdog = ProgressWatchdog(
+        progress,
+        lambda: probe_training_output(save_dir, epochs),
     )
+    watchdog.start()
+    training_started = time.monotonic()
+    try:
+        result = model.train(
+            epochs_iters=epochs,
+            batch_size=batch,
+            learning_rate=learning_rate,
+            device=device,
+            save_dir=save_dir,
+            use_vdl=False,
+            # Paddle 3.x: the legacy-IR dy2static export crashes on PicoDet
+            # (InvalidType in lcnet.py). The official PaddleX module trainer
+            # defaults to the new PIR serializer (FLAGS_json_format_model);
+            # pass it explicitly on the repo-API call.
+            export_with_pir=True,
+        )
+    finally:
+        # Stop pumping before the final progress.log() so the two writers
+        # cannot interleave; the stop call also flushes the last probe.
+        watchdog.stop()
     train_time = time.monotonic() - training_started
     code, log = _run_result(result)
     if code != 0:

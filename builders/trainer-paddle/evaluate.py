@@ -21,7 +21,15 @@ from dataset import load_coco_labels, prepare_coco_dataset
 from models import resolve_model_name
 from trainer_metrics import parse_metrics
 
-from common import download_dataset, parse_uri, publish_file, read_config, s3_client, write_json
+from common import (
+    configure_native_threads,
+    download_dataset,
+    parse_uri,
+    publish_file,
+    read_config,
+    s3_client,
+    write_json,
+)
 
 
 def _weights_local(cfg: dict) -> str:
@@ -39,6 +47,11 @@ def _weights_local(cfg: dict) -> str:
 
 
 def main() -> int:
+    # Size the OMP/MKL pools from the cgroup quota before the lazy paddlex
+    # import below; PaddlePaddle reads OMP_NUM_THREADS only at import time.
+    threads = configure_native_threads()
+    print(f"[eval] native thread pool: OMP_NUM_THREADS={threads}", flush=True)
+
     cfg = read_config()
     input_uri = os.environ.get("INPUT_URI", "")
     output_uri = os.environ.get("OUTPUT_DIR", "")

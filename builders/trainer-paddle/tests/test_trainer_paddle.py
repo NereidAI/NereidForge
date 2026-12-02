@@ -23,6 +23,7 @@ import catalog as paddle_catalog  # noqa: E402
 import dataset as paddle_dataset  # noqa: E402
 import models as paddle_models  # noqa: E402
 import nf_profile as paddle_profile  # noqa: E402
+import train as paddle_train  # noqa: E402
 import trainer_metrics  # noqa: E402
 from nereidforge_trainer import validate_profile  # noqa: E402
 
@@ -209,3 +210,81 @@ def test_train_entrypoint_logs_are_syntax_and_import_clean():
     for name in ("train.py", "evaluate.py", "export.py", "nf_profile.py", "catalog.py",
                  "common.py", "dataset.py", "models.py", "trainer_metrics.py"):
         py_compile.compile(os.path.join(root, name), doraise=True)
+
+
+# ---------------------------------------------------------------------------
+# Live progress probe (PaddleX train() blocks without a Python callback)
+# ---------------------------------------------------------------------------
+_PPDET_LOG_LINE = (
+    "[12/02 07:36:37] ppdet.engine.callbacks INFO: Epoch: [3] [0/7] "
+    "learning_rate: 0.000211 loss: 36.277439 eta: 1:57:18 "
+    "batch_cost: 16.7601 data_cost: 0.0952 ips: 0.2387"
+)
+
+
+def test_training_probe_reads_1_based_epoch_and_numeric_scalars(tmp_path):
+    save_dir = tmp_path / "output"
+    save_dir.mkdir()
+    (save_dir / "train.log").write_text(_PPDET_LOG_LINE + "\n", encoding="utf-8")
+
+    epoch, metrics = paddle_train.probe_training_output(str(save_dir), 60)
+
+    assert epoch == 4  # PPDet logs a 0-based epoch index; the UI contract is 1-based
+    assert metrics["loss"] == pytest.approx(36.277439)
+    assert metrics["learning_rate"] == pytest.approx(0.000211)
+    assert metrics["ips"] == pytest.approx(0.2387)
+    assert "eta" not in metrics  # clock strings would break the numeric curves
+
+
+def test_training_probe_falls_back_to_checkpoint_directories(tmp_path):
+    save_dir = tmp_path / "output"
+    save_dir.mkdir()
+    for name in ("0", "1", "2", "best_model", "config.yaml"):
+        (save_dir / name).mkdir() if name != "config.yaml" else (save_dir / name).write_text("x")
+
+    epoch, metrics = paddle_train.probe_training_output(str(save_dir), 60)
+
+    assert epoch == 3  # three numeric checkpoint dirs = three completed epochs
+    assert metrics == {}
+
+
+def test_training_probe_tolerates_junk_log_and_missing_directory(tmp_path):
+    save_dir = tmp_path / "output"
+    save_dir.mkdir()
+    (save_dir / "train.log").write_text("no epochs here\n@@@\n", encoding="utf-8")
+    assert paddle_train.probe_training_output(str(save_dir), 60) == (0, {})
+    assert paddle_train.probe_training_output(str(tmp_path / "missing"), 60) == (0, {})
+
+
+def test_training_probe_clamps_epoch_to_total_epochs(tmp_path):
+    save_dir = tmp_path / "output"
+    save_dir.mkdir()
+    (save_dir / "train.log").write_text("Epoch: [59] [0/7] loss: 1.0\n", encoding="utf-8")
+    assert paddle_train.probe_training_output(str(save_dir), 60)[0] == 60
+    (save_dir / "train.log").write_text("Epoch: [99] [0/7] loss: 1.0\n", encoding="utf-8")
+    assert paddle_train.probe_training_output(str(save_dir), 60)[0] == 60
+
+
+def test_native_threads_are_configured_before_paddlex_import():
+    """The OMP default must be set first: PaddlePaddle reads it once at import."""
+    import ast
+
+    root = os.path.dirname(HERE)
+    for name in ("train.py", "evaluate.py", "export.py"):
+        tree = ast.parse(open(os.path.join(root, name), encoding="utf-8").read())
+        main_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        configure_lines = [
+            node.lineno
+            for node in ast.walk(main_fn)
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "configure_native_threads"
+        ]
+        paddlex_lines = [
+            node.lineno
+            for node in ast.walk(main_fn)
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("paddlex")
+        ]
+        all_call_lines = [node.lineno for node in ast.walk(main_fn) if isinstance(node, ast.Call)]
+        assert configure_lines, f"{name} never calls configure_native_threads"
+        assert min(configure_lines) == min(all_call_lines), f"{name} must configure threads first"
+        if paddlex_lines:
+            assert min(configure_lines) < min(paddlex_lines), f"{name} configures threads too late"
