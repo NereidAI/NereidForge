@@ -11,8 +11,10 @@ trainers share one contract.
 from nereidforge_trainer import (  # noqa: F401
     MANIFEST_SCHEMA_VERSION,
     Progress,
+    ProgressWatchdog,
     build_manifest,
     build_training_metrics,
+    configure_native_threads,
     download_dataset,
     list_objects,
     parse_uri,
@@ -27,8 +29,10 @@ from nereidforge_trainer import (  # noqa: F401
 __all__ = [
     "MANIFEST_SCHEMA_VERSION",
     "Progress",
+    "ProgressWatchdog",
     "build_manifest",
     "build_training_metrics",
+    "configure_native_threads",
     "download_dataset",
     "list_objects",
     "parse_uri",

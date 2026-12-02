@@ -88,6 +88,27 @@ Augmentation presets are resolved through `resolve_augmentation()`. Nothing
 outside this contract is guaranteed: the platform never imports trainer code,
 and trainer code never imports the platform.
 
+### CPU thread sizing and blocking engines
+
+Two runtime helpers keep a containerised trainer observable and efficient
+without coupling it to the platform:
+
+- `configure_native_threads()` derives the native thread-pool size from the
+  container's cgroup quota, cpuset affinity and host CPU count (the tightest
+  bound wins, floored at one) and exports `OMP_NUM_THREADS` /
+  `MKL_NUM_THREADS`. Call it at the very first line of the entrypoint, BEFORE
+  importing the ML framework: PaddlePaddle reads the variable once at
+  `import paddle` and treats an unset variable as a single thread. An explicit
+  operator-provided `OMP_NUM_THREADS` always takes precedence.
+- `ProgressWatchdog` serves engines whose training call blocks in a
+  subprocess without Python callbacks (for example the PaddleX repo API).
+  Pass a `Progress` instance and a zero-argument probe returning
+  `(current_epoch, scalar_metrics)` from the engine's local output files; a
+  daemon thread then uploads throttled `progress.json` updates, appends one
+  `history` row per observed epoch boundary, clamps the live epoch to the
+  announced total, and contains every probe failure so an observability
+  defect can never interrupt training.
+
 ## License boundary
 
 The SDK is Apache-2.0. Customer code written against it remains customer code

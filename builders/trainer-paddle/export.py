@@ -22,6 +22,7 @@ from train import _export_onnx
 
 from common import (
     build_manifest,
+    configure_native_threads,
     download_dataset,
     parse_uri,
     publish_file,
@@ -46,6 +47,11 @@ def _weights_local(cfg: dict) -> str:
 
 
 def main() -> int:
+    # Size the OMP/MKL pools from the cgroup quota before the lazy paddlex
+    # import below; PaddlePaddle reads OMP_NUM_THREADS only at import time.
+    threads = configure_native_threads()
+    print(f"[export] native thread pool: OMP_NUM_THREADS={threads}", flush=True)
+
     cfg = read_config()
     input_uri = os.environ.get("INPUT_URI", "")
     output_uri = os.environ.get("OUTPUT_DIR", "")
