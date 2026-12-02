@@ -174,23 +174,34 @@
       "trainer-torch-xpu",
       "trainer-xpu-base"
     ],
-    "cpu-xpu": [
-      "inference-model-server-openvino-xpu",
+    "core": [
       "ml-backend",
       "ml-backend-custom",
       "nf-runtime",
       "prediction-jupyter-base",
       "train-evaluator",
-      "train-evaluator-xpu",
       "train-optimizer",
       "trainer-convert",
       "trainer-convert-pp",
       "trainer-convert-tf",
-      "trainer-llm-xpu",
       "trainer-paddle-cpu",
-      "trainer-torch-cpu",
+      "trainer-torch-cpu"
+    ],
+    "xpu": [
+      "inference-model-server-openvino-xpu",
+      "train-evaluator-xpu",
+      "trainer-llm-xpu",
       "trainer-torch-xpu",
       "trainer-xpu-base"
+    ],
+    "cu": [
+      "trainer-llm-cu",
+      "trainer-paddle-cu",
+      "trainer-torch-cu"
+    ],
+    "rocm": [
+      "trainer-llm-rocm",
+      "trainer-torch-rocm"
     ]
   }
 }

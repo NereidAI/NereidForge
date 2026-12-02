@@ -89,9 +89,9 @@ class DevelopmentPublicationTest(unittest.TestCase):
         self.assertIn("  workflow_dispatch:\n", trigger.group(1))
         self.assertIn("      image_profile:\n", trigger.group(1))
         self.assertIn("        default: full\n", trigger.group(1))
-        self.assertIn("          - full\n", trigger.group(1))
-        self.assertIn("          - cpu-xpu\n", trigger.group(1))
-        self.assertIn("          - backend-frontend\n", trigger.group(1))
+        for option in ("full", "core", "xpu", "cu", "rocm", "backend-frontend"):
+            self.assertIn(f"          - {option}\n", trigger.group(1))
+        self.assertNotIn("          - cpu-xpu\n", trigger.group(1))
         self.assertNotIn("  path-scope:\n", self.text)
         self.assertNotIn("github.event.before", self.text)
 
@@ -120,16 +120,21 @@ class DevelopmentPublicationTest(unittest.TestCase):
             },
         )
 
-    def test_cpu_xpu_profile_selects_16_builder_images_and_excludes_apps_and_amd_nvidia_variants(self):
-        expected_selected = HARDWARE_IMAGES - AMD_NVIDIA_IMAGES
-        self.assertEqual(len(expected_selected), 16)
+    def test_hardware_profiles_partition_builder_images_through_the_inventory(self):
         preflight = job_block(self.text, "preflight")
         self.assertIn('case "$IMAGE_PROFILE" in', preflight)
-        self.assertIn('full) expected_count=21', preflight)
-        self.assertIn('cpu-xpu) expected_count=16', preflight)
-        self.assertIn('if [[ "$IMAGE_PROFILE" == full ]]; then', preflight)
-        for name in AMD_NVIDIA_IMAGES:
-            self.assertIn(name, preflight)
+        for profile_name, size in (
+            ("full", 21),
+            ("core", 11),
+            ("xpu", 5),
+            ("cu", 3),
+            ("rocm", 2),
+        ):
+            self.assertIn(f"{profile_name}) expected_count={size}", preflight)
+        # Profile membership is single-sourced in the builder inventory; the
+        # workflow must not re-hardcode image-name lists for any profile.
+        self.assertIn('open("builders/image-inventory.json"', preflight)
+        self.assertNotIn("images+=(", preflight)
         self.assertIn('test "${#images[@]}" -eq "$EXPECTED_COUNT"', preflight)
         self.assertIn('echo "selected=$selected_json" >> "$GITHUB_OUTPUT"', preflight)
         self.assertIn('echo "expected_count=$expected_count" >> "$GITHUB_OUTPUT"', preflight)
@@ -143,34 +148,18 @@ class DevelopmentPublicationTest(unittest.TestCase):
 
         alias = job_block(self.text, "alias-images")
         self.assertIn('profile = os.environ["IMAGE_PROFILE"]', alias)
-        self.assertIn('if profile == "full":', alias)
+        self.assertIn('Path("builders/image-inventory.json")', alias)
         self.assertIn('expected_count = int(os.environ["EXPECTED_COUNT"])', alias)
         self.assertIn('assert len(images) == expected_count', alias)
         self.assertIn('assert len(digests) == int(os.environ["EXPECTED_COUNT"])', alias)
         self.assertNotIn("assert len(images) == 21", alias)
         self.assertNotIn("assert len(digests) == 21", alias)
         self.assertNotIn("All 21 immutable images", alias)
-
-        shell_base = re.search(r"(?ms)^          images=\(\n(.*?)^          \)", preflight)
-        shell_extra = re.search(r"(?ms)^            images\+=\(\n(.*?)^            \)", preflight)
-        python_base = re.search(r"(?ms)^          images = \[\n(.*?)^          \]", alias)
-        python_extra = re.search(r"(?ms)^              images \+= \[\n(.*?)^              \]", alias)
-        for match in (shell_base, shell_extra, python_base, python_extra):
-            self.assertIsNotNone(match)
-        shell_names = lambda match: set(re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+", match.group(1)))
-        python_names = lambda match: set(re.findall(r'"([a-z0-9-]+)"', match.group(1)))
-        self.assertEqual(shell_names(shell_base), expected_selected)
-        self.assertEqual(python_names(python_base), expected_selected)
-        self.assertEqual(shell_names(shell_extra), AMD_NVIDIA_IMAGES)
-        self.assertEqual(python_names(python_extra), AMD_NVIDIA_IMAGES)
-        # Hardware profiles must never reference the application images.
-        for names in (
-            shell_names(shell_base),
-            shell_names(shell_extra),
-            python_names(python_base),
-            python_names(python_extra),
-        ):
-            self.assertTrue(names.isdisjoint(APPLICATION_IMAGES))
+        # The retired aggregate profile must be fully gone; hardware profiles
+        # never hardcode application image names either.
+        self.assertNotIn("cpu-xpu", self.text)
+        self.assertNotIn("nereidforge-backend", job_block(self.text, "publish-base"))
+        self.assertNotIn("nereidforge-frontend", job_block(self.text, "publish-dependent"))
 
     def test_backend_frontend_profile_runs_only_two_application_image_builds(self):
         """The narrow profile skips builder/dependent matrices but still
@@ -207,6 +196,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
         self.assertIn("needs.publish-applications.result == 'success'", alias)
         self.assertIn(
             'if profile == "backend-frontend":\n'
+            '              # Application-only dispatch never reads the builder inventory.\n'
             '              images = ["nereidforge-backend", "nereidforge-frontend"]',
             alias,
         )

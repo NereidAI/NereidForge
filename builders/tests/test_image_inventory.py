@@ -63,6 +63,36 @@ EXPECTED_DEPENDENCIES = {
     "trainer-llm-xpu": {"trainer-xpu-base"},
 }
 APPLICATION_IMAGES = frozenset({"nereidforge-backend", "nereidforge-frontend"})
+# Hardware dev profiles partition the 21 builder images. Each partition is
+# independently publishable: it contains every NF base its images depend on.
+EXPECTED_PARTITIONS = {
+    "core": frozenset(
+        {
+            "ml-backend",
+            "ml-backend-custom",
+            "nf-runtime",
+            "prediction-jupyter-base",
+            "train-evaluator",
+            "train-optimizer",
+            "trainer-convert",
+            "trainer-convert-pp",
+            "trainer-convert-tf",
+            "trainer-paddle-cpu",
+            "trainer-torch-cpu",
+        }
+    ),
+    "xpu": frozenset(
+        {
+            "inference-model-server-openvino-xpu",
+            "train-evaluator-xpu",
+            "trainer-llm-xpu",
+            "trainer-torch-xpu",
+            "trainer-xpu-base",
+        }
+    ),
+    "cu": frozenset({"trainer-llm-cu", "trainer-paddle-cu", "trainer-torch-cu"}),
+    "rocm": frozenset({"trainer-llm-rocm", "trainer-torch-rocm"}),
+}
 DEPENDENCY_PATTERN = re.compile(
     r"ghcr\.io/nereidai/(nf-runtime|trainer-xpu-base):"
 )
@@ -137,20 +167,45 @@ def _assert_build_definition(image: dict, definition: dict) -> None:
     assert _platforms(definition) == image["platforms"], image["name"]
 
 
-def test_inventory_has_exact_release_and_profile_counts(inventory: dict) -> None:
+def test_inventory_has_exact_release_and_partition_profile_counts(inventory: dict) -> None:
     assert inventory["schema"] == "nf.builder-image-inventory/1"
     names = [image["name"] for image in inventory["images"]]
     assert len(names) == 21
     assert len(set(names)) == 21
     assert set(names) == EXPECTED_IMAGES
-    assert set(inventory["profiles"]) == {"full", "cpu-xpu"}
-    assert len(inventory["profiles"]["full"]) == 21
-    assert set(inventory["profiles"]["full"]) == EXPECTED_IMAGES
-    assert len(inventory["profiles"]["cpu-xpu"]) == 16
-    assert set(inventory["profiles"]["cpu-xpu"]) == EXPECTED_IMAGES - AMD_NVIDIA_IMAGES
-    assert EXPECTED_IMAGES - set(inventory["profiles"]["cpu-xpu"]) == AMD_NVIDIA_IMAGES
+    profiles = inventory["profiles"]
+    assert set(profiles) == {"full", "core", "xpu", "cu", "rocm"}
+    assert len(profiles["full"]) == 21
+    assert set(profiles["full"]) == EXPECTED_IMAGES
+    expected_sizes = {"core": 11, "xpu": 5, "cu": 3, "rocm": 2}
+    for profile_name, expected in EXPECTED_PARTITIONS.items():
+        members = profiles[profile_name]
+        assert len(members) == expected_sizes[profile_name], profile_name
+        assert len(members) == len(set(members)), profile_name
+        assert set(members) == expected, profile_name
+    # The cu and rocm partitions together are exactly the vendor images that
+    # never had an arm64 or Intel/CPU publication path.
+    assert EXPECTED_PARTITIONS["cu"] | EXPECTED_PARTITIONS["rocm"] == AMD_NVIDIA_IMAGES
     assert "opt-tensorrt" not in names
-    assert all("opt-tensorrt" not in profile for profile in inventory["profiles"].values())
+    assert all("opt-tensorrt" not in profile for profile in profiles.values())
+
+
+def test_hardware_partitions_are_disjoint_self_contained_and_compose_full(
+    inventory: dict,
+    images: dict[str, dict],
+) -> None:
+    """A narrow dispatch must work against an empty registry, so every NF base
+    an image depends on has to ship inside the same hardware partition."""
+    profiles = inventory["profiles"]
+    seen: set[str] = set()
+    for profile_name in ("core", "xpu", "cu", "rocm"):
+        members = set(profiles[profile_name])
+        assert members.isdisjoint(seen), profile_name
+        seen |= members
+        for name in members:
+            assert set(images[name]["dependencies"]) <= members, (profile_name, name)
+    assert seen == EXPECTED_IMAGES
+    assert set(profiles["full"]) == seen
 
 
 def test_inventory_declares_17_builder_and_four_kfp_dockerfiles(images: dict) -> None:

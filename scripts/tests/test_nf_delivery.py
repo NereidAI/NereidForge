@@ -57,11 +57,39 @@ BUILDER_IMAGES = {
     "trainer-xpu-base",
 }
 FULL_IMAGES = BUILDER_IMAGES | APPLICATION_IMAGES
-CPU_XPU_IMAGES = FULL_IMAGES - AMD_NVIDIA_IMAGES
-# Hardware dev profiles publish builder images only: the two application
-# images are exclusive to the backend-frontend profile (16 and 21 images).
-DEV_HARDWARE_IMAGES = BUILDER_IMAGES - AMD_NVIDIA_IMAGES
-DEV_FULL_IMAGES = BUILDER_IMAGES
+# Hardware dev profiles partition the 21 builder images. Each partition is
+# self-contained (its NF base dependencies ship inside the same partition),
+# so any single profile can be published against an empty registry. The two
+# application images stay exclusive to the backend-frontend profile.
+CORE_IMAGES = {
+    "ml-backend",
+    "ml-backend-custom",
+    "nf-runtime",
+    "prediction-jupyter-base",
+    "train-evaluator",
+    "train-optimizer",
+    "trainer-convert",
+    "trainer-convert-pp",
+    "trainer-convert-tf",
+    "trainer-paddle-cpu",
+    "trainer-torch-cpu",
+}
+XPU_IMAGES = {
+    "inference-model-server-openvino-xpu",
+    "train-evaluator-xpu",
+    "trainer-llm-xpu",
+    "trainer-torch-xpu",
+    "trainer-xpu-base",
+}
+CU_IMAGES = {"trainer-llm-cu", "trainer-paddle-cu", "trainer-torch-cu"}
+ROCM_IMAGES = {"trainer-llm-rocm", "trainer-torch-rocm"}
+HARDWARE_PARTITIONS = {
+    "core": CORE_IMAGES,
+    "xpu": XPU_IMAGES,
+    "cu": CU_IMAGES,
+    "rocm": ROCM_IMAGES,
+}
+PROFILE_SIZES = {"core": 11, "xpu": 5, "cu": 3, "rocm": 2, "full": 21}
 NF_CHARTS = {
     "nereidforge": "charts/nereidforge",
     "nereidforge-ml-backend": "charts/ml-backend",
@@ -150,29 +178,6 @@ def run_block(text, marker):
             break
         content.append(line[10:] if len(line) >= 10 else "")
     return "\n".join(content) + "\n"
-
-
-def workflow_image_lists(text):
-    """Extract the four literal profile lists embedded in publish-dev."""
-    preflight = job_block(text, "preflight")
-    alias = job_block(text, "alias-images")
-    matches = (
-        re.search(r"(?ms)^          images=\(\n(.*?)^          \)", preflight),
-        re.search(r"(?ms)^            images\+=\(\n(.*?)^            \)", preflight),
-        re.search(r"(?ms)^          images = \[\n(.*?)^          \]", alias),
-        re.search(r"(?ms)^              images \+= \[\n(.*?)^              \]", alias),
-    )
-    if not all(matches):
-        raise AssertionError("publish-dev profile lists are incomplete")
-    shell_base, shell_extra, python_base, python_extra = matches
-    shell_names = lambda match: set(re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+", match.group(1)))
-    python_names = lambda match: set(re.findall(r'"([a-z0-9-]+)"', match.group(1)))
-    return (
-        shell_names(shell_base),
-        shell_names(shell_extra),
-        python_names(python_base),
-        python_names(python_extra),
-    )
 
 
 class ApplicationInventoryTests(unittest.TestCase):
@@ -290,27 +295,32 @@ class ImageCompositionTests(unittest.TestCase):
         cls.application_entries = inventory_entries(APPLICATION_INVENTORY)
         cls.dev = PUBLISH_DEV.read_text(encoding="utf-8")
 
-    def test_inventories_compose_full_23_and_cpu_xpu_18_without_duplicates(self):
+    def test_inventories_compose_full_23_and_four_hardware_partitions_without_duplicates(self):
         self.assertEqual(self.builder_entries.keys(), BUILDER_IMAGES)
         self.assertEqual(self.application_entries.keys(), APPLICATION_IMAGES)
         self.assertTrue(self.builder_entries.keys().isdisjoint(self.application_entries.keys()))
         profiles = self.builder_document["profiles"]
+        self.assertEqual(set(profiles), {"full", "core", "xpu", "cu", "rocm"})
         self.assertEqual(len(profiles["full"]), len(set(profiles["full"])))
-        self.assertEqual(len(profiles["cpu-xpu"]), len(set(profiles["cpu-xpu"])))
         self.assertEqual(set(profiles["full"]), BUILDER_IMAGES)
-        self.assertEqual(set(profiles["cpu-xpu"]), BUILDER_IMAGES - AMD_NVIDIA_IMAGES)
-        self.assertEqual(len(profiles["cpu-xpu"]), 16)
+        partition_union = set()
+        for profile_name, expected in HARDWARE_PARTITIONS.items():
+            members = profiles[profile_name]
+            self.assertEqual(len(members), len(set(members)), profile_name)
+            self.assertEqual(len(members), PROFILE_SIZES[profile_name], profile_name)
+            self.assertEqual(set(members), expected, profile_name)
+            self.assertTrue(set(members).isdisjoint(partition_union), profile_name)
+            partition_union |= set(members)
+            # Hardware partitions never carry the application images.
+            self.assertTrue(set(members).isdisjoint(APPLICATION_IMAGES), profile_name)
+        self.assertEqual(partition_union, BUILDER_IMAGES)
+        self.assertEqual(CU_IMAGES | ROCM_IMAGES, AMD_NVIDIA_IMAGES)
         full = set(profiles["full"]) | self.application_entries.keys()
-        cpu_xpu = set(profiles["cpu-xpu"]) | self.application_entries.keys()
         self.assertEqual(len(BUILDER_IMAGES), 21)
         self.assertEqual(len(full), 23)
         self.assertEqual(full, FULL_IMAGES)
-        self.assertEqual(len(cpu_xpu), 18)
-        self.assertEqual(cpu_xpu, CPU_XPU_IMAGES)
-        self.assertEqual(FULL_IMAGES - cpu_xpu, AMD_NVIDIA_IMAGES)
-        self.assertEqual(len(AMD_NVIDIA_IMAGES), 5)
         self.assertNotIn("opt-tensorrt", full)
-        self.assertNotIn("opt-tensorrt", cpu_xpu)
+        self.assertNotIn("opt-tensorrt", partition_union)
         version_exceptions = {
             name: entry["version"]
             for name, entry in self.builder_entries.items()
@@ -318,23 +328,30 @@ class ImageCompositionTests(unittest.TestCase):
         }
         self.assertEqual(version_exceptions, {"prediction-jupyter-base": "py3.12"})
 
-    def test_development_profile_lists_match_the_composed_inventories(self):
-        shell_base, shell_extra, python_base, python_extra = workflow_image_lists(self.dev)
-        for base in (shell_base, python_base):
-            self.assertEqual(base, DEV_HARDWARE_IMAGES)
-            self.assertEqual(len(base), 16)
-            self.assertTrue(base.isdisjoint(APPLICATION_IMAGES))
-        for extra in (shell_extra, python_extra):
-            self.assertEqual(extra, AMD_NVIDIA_IMAGES)
-            self.assertEqual(len(extra), 5)
-        self.assertEqual(shell_base | shell_extra, DEV_FULL_IMAGES)
-        self.assertEqual(python_base | python_extra, DEV_FULL_IMAGES)
+    def test_publish_dev_derives_profile_membership_from_the_inventory(self):
+        # The workflow keeps only build contexts/arguments in its static
+        # matrices; profile membership is single-sourced in the inventory and
+        # read by both preflight (bash) and alias verification (python).
         preflight = job_block(self.dev, "preflight")
-        self.assertIn("full) expected_count=21", preflight)
-        self.assertIn("cpu-xpu) expected_count=16", preflight)
+        alias = job_block(self.dev, "alias-images")
+        self.assertIn('open("builders/image-inventory.json"', preflight)
+        self.assertIn('Path("builders/image-inventory.json")', alias)
+        self.assertIn("actions/checkout@v7", alias)
+        for profile_name, size in PROFILE_SIZES.items():
+            self.assertIn(f"{profile_name}) expected_count={size}", preflight)
         self.assertIn("backend-frontend) expected_count=2", preflight)
         self.assertIn('test "${#images[@]}" -eq "$EXPECTED_COUNT"', preflight)
+        # The retired cpu-xpu profile and duplicated literal lists are gone.
+        self.assertNotIn("cpu-xpu", self.dev)
+        self.assertNotIn("images+=(", preflight)
+        self.assertNotIn("images += [", alias)
         self.assertNotIn("opt-tensorrt", self.dev)
+        # Static matrices still cover every builder image exactly once across
+        # the two hardware jobs, so matrix/profile drift cannot pass silently.
+        matrix = set(matrix_names(self.dev, "publish-base")) | set(
+            matrix_names(self.dev, "publish-dependent")
+        )
+        self.assertEqual(matrix, BUILDER_IMAGES)
 
     def test_formal_release_still_requires_all_23_composed_images(self):
         release = job_block(PUBLISH_IMAGES.read_text(encoding="utf-8"), "release-assets")
@@ -427,8 +444,9 @@ class DevelopmentGateTests(unittest.TestCase):
         self.assertIn("  workflow_dispatch:\n", trigger.group(1))
         self.assertIn("      image_profile:\n", trigger.group(1))
         self.assertIn("        default: full\n", trigger.group(1))
-        self.assertIn("          - cpu-xpu\n", trigger.group(1))
-        self.assertIn("          - backend-frontend\n", trigger.group(1))
+        for option in ("full", "core", "xpu", "cu", "rocm", "backend-frontend"):
+            self.assertIn(f"          - {option}\n", trigger.group(1))
+        self.assertNotIn("          - cpu-xpu\n", trigger.group(1))
         for forbidden in ("  push:\n", "  pull_request:\n", "  merge_group:\n"):
             self.assertNotIn(forbidden, trigger.group(1))
         self.assertNotIn("path-scope:", self.text)
@@ -466,15 +484,21 @@ class DevelopmentGateTests(unittest.TestCase):
             self.assertEqual(values["image_profile"], "full")
             self.assertEqual(values["expected_count"], "21")
 
-            cpu_output = Path(directory) / "cpu-output"
-            env.update(IMAGE_PROFILE="cpu-xpu", GITHUB_OUTPUT=str(cpu_output))
-            result = subprocess.run(
-                ["bash", "-c", script], env=env, text=True, capture_output=True, check=False,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            cpu_values = dict(line.split("=", 1) for line in cpu_output.read_text().splitlines())
-            self.assertEqual(cpu_values["image_profile"], "cpu-xpu")
-            self.assertEqual(cpu_values["expected_count"], "16")
+            # Every hardware partition resolves to its pinned image count.
+            for profile_name, size in PROFILE_SIZES.items():
+                if profile_name == "full":
+                    continue
+                profile_output = Path(directory) / f"{profile_name}-output"
+                env.update(IMAGE_PROFILE=profile_name, GITHUB_OUTPUT=str(profile_output))
+                result = subprocess.run(
+                    ["bash", "-c", script], env=env, text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                profile_values = dict(
+                    line.split("=", 1) for line in profile_output.read_text().splitlines()
+                )
+                self.assertEqual(profile_values["image_profile"], profile_name)
+                self.assertEqual(profile_values["expected_count"], str(size))
 
             application_output = Path(directory) / "application-output"
             env.update(IMAGE_PROFILE="backend-frontend", GITHUB_OUTPUT=str(application_output))
