@@ -51,6 +51,27 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class PackageTaskError(RuntimeError):
+    """A packager-domain failure carrying its machine-readable result code.
+
+    Raised when the packager container itself rejected the package
+    (``NUMERIC_MISMATCH``, ``BAD_REQUEST``, ``UNSUPPORTED_ONNX``,
+    ``INTERNAL_ERROR`` in the ``package-result/1`` document). The worker must
+    persist this code verbatim instead of wrapping it under the generic
+    ``INFRASTRUCTURE_ERROR`` prefix reserved for timeouts, image pulls and
+    container crashes (pit 328).
+
+    :param code: machine-readable packager error code from the result document.
+    :param message: human-readable detail without the ``"CODE: "`` prefix;
+        ``str(exc)`` still renders the full ``"CODE: message"`` form for logs.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
 class ModelPackageService:
     """Create package tasks and consume package-result documents."""
 
@@ -372,6 +393,9 @@ class ModelPackageService:
             str(params.get("precision") or ""),
             {
                 "status": "failed",
+                # Structured code mirrors the record_result failure path so
+                # clients can branch on the machine-readable value (pit 328).
+                "error_code": code,
                 "error": f"{code}: {message}"[:2000],
                 "updated_at": _now(),
             },
@@ -403,9 +427,14 @@ class ModelPackageService:
         ) else {}
         if parsed["status"] == "failed":
             error = parsed["error"]
+            # Keep the machine-readable code separate from the display string
+            # so the worker can raise PackageTaskError without string parsing
+            # (pit 328: domain codes must not be re-labelled as infrastructure).
+            error_code = str(error.get("code") or "FAILED")
             record = {
                 "status": "failed",
-                "error": f"{error.get('code') or 'FAILED'}: {error.get('message') or ''}"[:2000],
+                "error_code": error_code,
+                "error": f"{error_code}: {error.get('message') or ''}"[:2000],
                 "detection_count": verification.get("detection_count"),
                 "devices": devices,
                 "updated_at": _now(),
