@@ -53,12 +53,18 @@ RUN if [ -n "$APT_MIRROR" ]; then \
 # Query the compiled CUDA_ARCH_FLAGS directly so this build-time assertion
 # works on a GPU-free CI runner; the torch/torchvision pair must be the uniform
 # 2.14.1 / 0.29.1 line carried by the base.
+# PEP 668: the CUDA 13 base is Ubuntu 24.04 / Python 3.12 and ships the
+# EXTERNALLY-MANAGED marker, so system pip refuses plain installs. This is a
+# single-purpose training container whose system Python IS the application
+# environment (the base itself installs torch system-wide), so every pip
+# install passes --break-system-packages rather than adding a venv layer that
+# would have to re-expose the base's CUDA-enabled torch.
 RUN python -c "import torch, torchvision; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'tv', torchvision.__version__); \
     assert torch.__version__.startswith('2.14.1'), torch.__version__; \
     assert torchvision.__version__.startswith('0.29.1'), torchvision.__version__; \
     arches=torch._C._cuda_getArchFlags().split(); print('arch list:', arches); \
     assert any('sm_120' in a for a in arches), 'Blackwell sm_120 cubin missing from the torch build'" \
-    && pip install --no-cache-dir --timeout 120 --retries 10 \
+    && pip install --break-system-packages --no-cache-dir --timeout 120 --retries 10 \
         "timm>=1.0" "segmentation-models-pytorch>=0.3" \
         "numpy<2.3" "pillow>=10.0" "pyyaml>=6.0" "boto3>=1.34" \
         "onnx>=1.14,<2" "onnxruntime>=1.17"
@@ -67,7 +73,7 @@ ENV NF_DEVICE=cuda
 # The SDK is the only shared contract (ADR-016); the build context is
 # builders so the package and the trainer sources ship together.
 COPY sdk /opt/nf-trainer-sdk
-RUN pip install --no-cache-dir /opt/nf-trainer-sdk && rm -rf /opt/nf-trainer-sdk
+RUN pip install --break-system-packages --no-cache-dir /opt/nf-trainer-sdk && rm -rf /opt/nf-trainer-sdk
 COPY trainer-torch/common.py trainer-torch/dataset.py trainer-torch/models.py \
      trainer-torch/metrics.py trainer-torch/train.py trainer-torch/evaluate.py \
      trainer-torch/export.py trainer-torch/catalog.py trainer-torch/nf_profile.py \
