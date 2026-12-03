@@ -51,13 +51,18 @@ ARG PIP_TRUSTED_HOST=""
 # Injected at build time for regional networks; empty uses pip's default index.
 ENV PIP_INDEX_URL=${PIP_INDEX_URL}
 ENV PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST}
-# Fail the build if the base ever loses RDNA4 coverage. get_arch_list() is the
-# wheel's statically compiled HIP arch list and needs no GPU at build time.
+# Fail the build if the base ever loses RDNA4 coverage. This scans the fat
+# binary instead of calling the get_arch_list() API: on the AMD base image's
+# torch build that API returns [] when no GPU device is present, while
+# libtorch_hip.so always embeds the compiled gfx code-object identifiers as
+# static strings, so the check stays GPU-free in CI (pit 329).
 RUN python -c "import torch; \
         assert '+rocm7.2' in torch.__version__, torch.__version__; \
-        arches = torch.cuda.get_arch_list(); \
-        assert any('gfx1200' in a for a in arches), 'RDNA4 gfx1200 cubin missing: ' + ' '.join(arches); \
-        print('ROCm base verified:', torch.__version__, 'arches:', arches)"
+        print('ROCm base torch:', torch.__version__, 'hip', torch.version.hip)" \
+    && LIB="$(python -c 'import torch, os; print(os.path.join(os.path.dirname(torch.__file__), "lib", "libtorch_hip.so"))')" \
+    && grep -a -oE 'gfx[0-9]{3,4}' "$LIB" | sort -u > /tmp/rocm-arches \
+    && { echo 'ROCm fat-binary arches:'; tr '\n' ' ' < /tmp/rocm-arches; echo; } \
+    && grep -qx 'gfx1200' /tmp/rocm-arches
 COPY sdk /opt/nf-trainer-sdk
 RUN pip install --no-cache-dir "llamafactory[torch,metrics]==0.9.5" \
     && pip install --no-cache-dir \
