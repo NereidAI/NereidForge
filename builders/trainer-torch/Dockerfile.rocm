@@ -55,9 +55,12 @@ RUN if [ -n "$APT_MIRROR" ]; then \
     apt-get update && apt-get install -y --no-install-recommends \
         libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
 
-# get_arch_list() returns the wheel's statically compiled HIP arch list, so
-# the gfx1200 assertion is GPU-free and catches a non-RDNA4 wheel at build
-# time (unlike CUDA 2.8, whose get_arch_list() is empty without a device).
+# RDNA4 coverage is read from the fat binary rather than the get_arch_list()
+# API: the latter returns [] without a device on some ROCm torch builds
+# (observed on the AMD rocm/pytorch base image's torch 2.10), so such a gate
+# would reject correct images in GPU-free CI. libtorch_hip.so always embeds
+# the compiled gfx code-object identifiers as static strings, making this
+# check device-independent (pit 329).
 RUN if [ -z "$TORCH_ROCM_INDEX" ]; then \
         echo "ERROR: TORCH_ROCM_INDEX is required for +rocm7.2 wheels" >&2; exit 1; \
     fi; \
@@ -68,9 +71,11 @@ RUN if [ -z "$TORCH_ROCM_INDEX" ]; then \
         assert '+rocm7.2' in torch.__version__, torch.__version__; \
         assert '+rocm7.2' in torchvision.__version__, torchvision.__version__; \
         assert torch.version.hip is not None; \
-        arches = torch.cuda.get_arch_list(); \
-        assert any('gfx1200' in a for a in arches), 'RDNA4 gfx1200 cubin missing: ' + ' '.join(arches); \
-        print('ROCm torch verified:', torch.__version__, torchvision.__version__, 'arches:', arches)" \
+        print('ROCm torch verified:', torch.__version__, torchvision.__version__)" \
+    && LIB="$(python -c 'import torch, os; print(os.path.join(os.path.dirname(torch.__file__), "lib", "libtorch_hip.so"))')" \
+    && grep -a -oE 'gfx[0-9]{3,4}' "$LIB" | sort -u > /tmp/rocm-arches \
+    && { echo 'ROCm fat-binary arches:'; tr '\n' ' ' < /tmp/rocm-arches; echo; } \
+    && grep -qx 'gfx1200' /tmp/rocm-arches \
     && pip install --no-cache-dir --timeout 120 --retries 10 \
         "timm>=1.0" "segmentation-models-pytorch>=0.3" \
         "numpy<2.3" "pillow>=10.0" "pyyaml>=6.0" "boto3>=1.34" \

@@ -159,13 +159,14 @@ class BuilderDockerfileContractTest(unittest.TestCase):
         """ROCm 7.2 is the first release with gfx1200 userspace (pit 329).
 
         Both ROCm Dockerfiles must fail the build when their torch wheel or
-        base image no longer carries an RDNA4 gfx1200 cubin. HIP's
-        torch.cuda.get_arch_list() returns the statically compiled arch list
-        without touching a device, so the assertion stays runner-safe (the
-        CUDA build cannot rely on that, see the CUDA arch-flags contract).
-        The same upstream base coordinate must appear in every single-source
-        copy: inventory dev_build args, both publication workflows and the
-        shell resolver config.
+        base image no longer carries an RDNA4 gfx1200 code object. The
+        coverage gate is a static libtorch_hip.so fat-binary scan, not
+        torch.cuda.get_arch_list(): the AMD base image's torch build returns
+        an empty arch list without a GPU and would make a correct image fail
+        in GPU-free CI, whereas the fat binary always embeds the compiled gfx
+        identifiers. The same upstream base coordinate must appear in every
+        single-source copy: inventory dev_build args, both publication
+        workflows and the shell resolver config.
         """
         base_tag = (
             "rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0"
@@ -179,8 +180,13 @@ class BuilderDockerfileContractTest(unittest.TestCase):
         for text, name in ((vision, "trainer-torch-rocm"), (llm, "trainer-llm-rocm")):
             with self.subTest(image=name):
                 self.assertIn(f"ARG BASE_IMAGE={base_tag}", text)
-                self.assertIn("torch.cuda.get_arch_list()", text)
-                self.assertIn("'gfx1200'", text)
+                # Static, device-independent RDNA4 coverage gate.
+                self.assertIn("libtorch_hip.so", text)
+                self.assertIn(r"grep -a -oE 'gfx[0-9]{3,4}'", text)
+                self.assertIn("grep -qx 'gfx1200'", text)
+                # The get_arch_list() API is empty without a GPU on the AMD
+                # base build and must never gate a GPU-free image build again.
+                self.assertNotIn("torch.cuda.get_arch_list", text)
                 self.assertNotIn("rocm6.3", text)
         # The vision image force-reinstalls a matched +rocm7.2 wheel pair.
         self.assertIn("ARG TORCH_VERSION=2.14.1", vision)
