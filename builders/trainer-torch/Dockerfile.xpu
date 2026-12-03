@@ -32,7 +32,7 @@ COPY LICENSE NOTICE /licenses/
 ARG PIP_INDEX_URL=""
 ARG PIP_TRUSTED_HOST=""
 ARG TORCH_XPU_INDEX=""
-ARG TORCHVISION_VERSION=0.29.0+xpu
+ARG TORCHVISION_VERSION=0.29.1+xpu
 ENV PIP_INDEX_URL=${PIP_INDEX_URL}
 ENV PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST}
 ENV PYTHONUNBUFFERED=1
@@ -40,7 +40,9 @@ ENV PYTHONUNBUFFERED=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
 
-ARG TORCH_VERSION=2.14.0
+# Keep in lockstep with builders/trainer-xpu/Dockerfile; the contract test
+# test_xpu_base_torch_version_pin_and_metadata_match_trainer fails otherwise.
+ARG TORCH_VERSION=2.14.1
 # Pin the +xpu torch/torchvision in a constraints file: without it, pip's
 # resolver happily REPLACES torch+xpu (pulled by timm/smp deps) with the
 # plain CUDA manylinux wheel from the default index (pit 49 class); the

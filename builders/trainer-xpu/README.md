@@ -13,7 +13,7 @@ Contents:
   `libze1` / `libze-intel-gpu1`, `intel-ocloc`, `xpu-smi`, `clinfo` from the
   Intel graphics `unified` apt channel (Battlemage needs NEO >= 24.13, newer
   than noble universe).
-- Python 3.12 venv at `/opt/xpu` with `torch==2.14.0+xpu` and oneAPI runtime
+- Python 3.12 venv at `/opt/xpu` with `torch==2.14.1+xpu` and oneAPI runtime
   (oneCCL / oneMKL / triton-xpu) from the PyTorch XPU wheel index injected
   through the `TORCH_XPU_INDEX` build arg.
 
@@ -56,7 +56,7 @@ the noble `unified` repo (NEO 25.18) aborts inside the Level-Zero command
 encoder (`command_encoder_xehp_and_later.inl`) on first XPU compute — do not
 use it for Battlemage.
 
-- `torch==2.14.0+xpu`, `torch.xpu.is_available()=True`, device_count=2, both
+- `torch==2.14.1+xpu`, `torch.xpu.is_available()=True`, device_count=2, both
   reported as `Intel(R) Arc(TM) B580 Graphics`. FP32 and BF16 matmul pass.
 - **Ultralytics 8.4.147 trains on XPU**: `yolo detect train device=xpu:0 ...`
   completes, reports `XPU:0 (Intel(R) Arc(TM) B580 Graphics)`, AMP check

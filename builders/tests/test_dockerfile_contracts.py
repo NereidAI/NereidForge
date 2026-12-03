@@ -120,6 +120,15 @@ class BuilderDockerfileContractTest(unittest.TestCase):
         self.assertIsNotNone(base_version, "the base must pin its torch version")
         self.assertIsNotNone(trainer_version, "the trainer must constrain the same torch")
         self.assertEqual(base_version.group(1), trainer_version.group(1))
+        # Uniform trainer-torch convergence: all four vendor variants pin
+        # torch 2.14.1 (the rocm7.2 wheel index ceiling); an accidental
+        # downgrade in either XPU Dockerfile must fail this offline gate.
+        self.assertEqual("2.14.1", base_version.group(1))
+        tv_match = re.search(
+            r"(?m)^ARG TORCHVISION_VERSION=([0-9.]+\+xpu)$", trainer
+        )
+        self.assertIsNotNone(tv_match, "the XPU trainer must pin torchvision+xpu")
+        self.assertEqual("0.29.1+xpu", tv_match.group(1))
         self.assertIn("torch==${TORCH_VERSION}+xpu", base)
         self.assertIn("torch==${TORCH_VERSION}+xpu", trainer)
         self.assertIn("importlib.metadata.version('torch')", base)
