@@ -36,7 +36,7 @@ from app.services import kfp_config_fn
 from app.services.admin import AdminService
 from app.services.dataset import AsyncTaskCancelled, DatasetService
 from app.services.jobs import JobService, normalize_target_device
-from app.services.model_packages import ModelPackageService
+from app.services.model_packages import ModelPackageService, PackageTaskError
 from app.services.models import ModelService
 from app.services.project import ProjectService
 
@@ -1070,7 +1070,7 @@ class Worker:
                 elif task.type == "model_undeploy":
                     self._undeploy_model_failure(task, task.params or {}, e)
                 elif task.type == "model_package":
-                    self.packages.mark_failed(task, str(e))
+                    self._record_package_failure(task, e)
                 self.dataset.fail_async_task(task.id, str(e))
 
     def sync_ml_backend_status(self) -> None:
@@ -1122,6 +1122,33 @@ class Worker:
         else:
             self.dataset.fail_async_task(task.id, f"unknown task type: {task.type}")
 
+    @staticmethod
+    def _package_task_error(record: dict) -> PackageTaskError:
+        """Build a domain PackageTaskError from a failed package result record.
+
+        The record carries both the machine-readable ``error_code`` and a
+        display string of the form ``"CODE: message"``; strip the known prefix
+        so mark_failed can re-compose the canonical string without duplicating
+        the code or re-labelling the rejection as infrastructure (pit 328).
+        """
+        code = str(record.get("error_code") or "FAILED")
+        text = str(record.get("error") or "")
+        prefix = f"{code}: "
+        message = text[len(prefix):] if text.startswith(prefix) else text
+        return PackageTaskError(code, message or "package verification failed")
+
+    def _record_package_failure(self, task: AsyncTask, exc: Exception) -> None:
+        """Persist a package-task failure with the correct error class.
+
+        Packager-domain rejections keep their machine-readable code; only
+        genuine worker-side faults (timeouts, image pulls, missing result
+        documents) take the INFRASTRUCTURE_ERROR default in mark_failed.
+        """
+        if isinstance(exc, PackageTaskError):
+            self.packages.mark_failed(task, exc.message, code=exc.code)
+        else:
+            self.packages.mark_failed(task, str(exc))
+
     def _package_model(self, task: AsyncTask, params: dict) -> None:
         """Submit and watch the single-container package Batch Job.
 
@@ -1154,7 +1181,7 @@ class Worker:
                 self.dataset.set_async_task_progress(task.id, 90, "processing")
                 record = self.packages.record_result(task)
                 if record.get("status") == "failed":
-                    raise RuntimeError(record.get("error") or "package verification failed")
+                    raise self._package_task_error(record)
                 logger.info(
                     "model_package %s ready: %s (%s detections, devices=%s)",
                     task.id, record.get("package_uri", params.get("package_uri")),
@@ -1174,7 +1201,7 @@ class Worker:
                         detail = f"{detail}\n{state.log_tail}"
                     raise RuntimeError(detail) from None
                 if record.get("status") == "failed":
-                    raise RuntimeError(record.get("error") or "package verification failed")
+                    raise self._package_task_error(record)
                 raise RuntimeError("package job exited without a successful result")
             last_progress = min(85, last_progress + 1)
             self.dataset.set_async_task_progress(task.id, last_progress, "processing")
