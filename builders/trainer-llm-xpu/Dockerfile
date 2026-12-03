@@ -7,7 +7,7 @@
 # does not support torch.xpu, so this vendor uses its own entrypoint
 # (llm_train.py here), NOT the LLaMA-Factory one used by cu/rocm.
 #
-# xpu-base already provides torch==2.14.0+xpu (the specialized XPU wheel
+# xpu-base already provides torch==2.14.1+xpu (the specialized XPU wheel
 # installed from the injected wheel index), torchvision-xpu is not needed for
 # LLM, plus the gcc/g++/Level Zero headers for triton XPU JIT and NEO >= 26
 # userspace. All pip packages below use the injected pip index (empty = PyPI).

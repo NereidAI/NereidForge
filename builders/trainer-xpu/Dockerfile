@@ -33,7 +33,10 @@ ENV DEBIAN_FRONTEND=noninteractive
 # specialized XPU index is mandatory because generic PyPI torch is not an XPU
 # build; callers inject its official or mirrored endpoint at build time.
 ARG TORCH_XPU_INDEX=""
-ARG TORCH_VERSION=2.14.0
+# 2.14.1 is the uniform trainer-torch pin across cpu/cu/rocm/xpu (rocm7.2's
+# wheel index caps at 2.14.1); the cp312 +xpu wheel is published on the
+# specialized XPU index.
+ARG TORCH_VERSION=2.14.1
 ARG PYPI_INDEX=""
 ARG PIP_TRUSTED_HOST=""
 
