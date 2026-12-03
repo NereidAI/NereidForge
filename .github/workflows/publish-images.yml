@@ -759,6 +759,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and publish CUDA torch trainer
         uses: docker/build-push-action@v6
+        # torch 2.14.1 + CUDA 13.0 devel base (Ubuntu 24.04, py3.12); the
+        # paddle/llm CUDA trainers stay on the 2.8.0-cuda12.8 base below.
         with:
           context: builders
           file: builders/trainer-torch/Dockerfile.cu
@@ -767,7 +769,7 @@ jobs:
             VERSION=${{ steps.ver.outputs.version }}
             GIT_SHA=${{ github.sha }}
             BUILD_DATE=${{ steps.stamp.outputs.build_date }}
-            BASE_IMAGE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel
+            BASE_IMAGE=pytorch/pytorch:2.14.1-cuda13.0-cudnn9-devel
           push: true
           provenance: false
           sbom: false

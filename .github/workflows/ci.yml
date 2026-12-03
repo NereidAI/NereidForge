@@ -460,7 +460,7 @@ jobs:
           file: builders/trainer-torch/Dockerfile.cu
           platforms: linux/amd64
           build-args: |
-            BASE_IMAGE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel
+            BASE_IMAGE=pytorch/pytorch:2.14.1-cuda13.0-cudnn9-devel
           push: false
           provenance: false
           sbom: false

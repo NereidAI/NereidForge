@@ -74,7 +74,13 @@ IMG_PYTHON_314_BASE="python:3.14-slim"
 # image carries sm_120 Blackwell cubins (RTX 50-series) plus sm_80/86/89/90.
 # It replaced hiyouga/llamafactory:0.9.4, whose torch 2.6+cu124 build stops at
 # sm_90. LLaMA-Factory itself is pip-pinned inside the trainer Dockerfiles.
+# The paddle/llm CUDA trainers stay on this 2.8.0 base: PaddlePaddle GPU wheels
+# track CUDA 12.x and the LLM stack is validated on it.
 IMG_PYTORCH_CUDA="pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel"
+# Vision torch trainer only: the uniform torch 2.14.1 line (CUDA 13.0 devel,
+# Ubuntu 24.04 / Python 3.12), converged with cpu/rocm/xpu; sm_120 coverage is
+# asserted at build time. Host driver gate: NVIDIA >= R580 (CUDA 13.0 minimum).
+IMG_PYTORCH_CUDA_TORCH="pytorch/pytorch:2.14.1-cuda13.0-cudnn9-devel"
 # Upstream has no short "rocm7.2" tag; use the full py3.12/ubuntu24.04 tag.
 # ROCm 7.2 is the first production release with RDNA4/gfx1200 userspace (pit 329).
 IMG_ROCM_PYTORCH="rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0"
@@ -94,12 +100,12 @@ IMG_KUBECTL="alpine/k8s:1.36.2"
 : "${IMG_OPENVINO:?}"; : "${IMG_TRITONSERVER:?}"; : "${IMG_PYTORCH:?}"; : "${IMG_TGI:?}"
 : "${IMG_CVAT_SERVER:?}"; : "${IMG_CVAT_UI:?}"; : "${IMG_LABEL_STUDIO:?}"
 : "${IMG_LABEL_STUDIO_ML_BACKEND:?}"; : "${IMG_OPA:?}"
-: "${IMG_PYTHON_BASE:?}"; : "${IMG_PYTHON_314_BASE:?}"; : "${IMG_PYTORCH_CUDA:?}"; : "${IMG_ROCM_PYTORCH:?}"; : "${IMG_JUPYTER_BASE:?}"
+: "${IMG_PYTHON_BASE:?}"; : "${IMG_PYTHON_314_BASE:?}"; : "${IMG_PYTORCH_CUDA:?}"; : "${IMG_PYTORCH_CUDA_TORCH:?}"; : "${IMG_ROCM_PYTORCH:?}"; : "${IMG_JUPYTER_BASE:?}"
 : "${IMG_BUSYBOX:?}"; : "${IMG_ALPINE:?}"; : "${IMG_CURL:?}"; : "${IMG_KUBECTL:?}"
 export IMG_POSTGRESQL IMG_POSTGRESQL_INSTANCE_MGR IMG_VALKEY IMG_SEAWEEDFS
 export IMG_OPENVINO IMG_TRITONSERVER IMG_PYTORCH IMG_TGI
 export IMG_CVAT_SERVER IMG_CVAT_UI IMG_LABEL_STUDIO IMG_LABEL_STUDIO_ML_BACKEND IMG_OPA
-export IMG_PYTHON_BASE IMG_PYTHON_314_BASE IMG_PYTORCH_CUDA IMG_ROCM_PYTORCH IMG_JUPYTER_BASE
+export IMG_PYTHON_BASE IMG_PYTHON_314_BASE IMG_PYTORCH_CUDA IMG_PYTORCH_CUDA_TORCH IMG_ROCM_PYTORCH IMG_JUPYTER_BASE
 export IMG_BUSYBOX IMG_ALPINE IMG_CURL IMG_KUBECTL
 
 # Build network endpoints for self-built images. Generic empty values select
@@ -213,7 +219,7 @@ export_all() {
     export IMG_VALKEY IMG_SEAWEEDFS
     export IMG_OPENVINO IMG_TRITONSERVER IMG_PYTORCH IMG_TGI
     export IMG_CVAT_SERVER IMG_CVAT_UI IMG_LABEL_STUDIO IMG_LABEL_STUDIO_ML_BACKEND IMG_OPA
-    export IMG_PYTHON_BASE IMG_PYTHON_314_BASE IMG_PYTORCH_CUDA IMG_ROCM_PYTORCH IMG_JUPYTER_BASE
+    export IMG_PYTHON_BASE IMG_PYTHON_314_BASE IMG_PYTORCH_CUDA IMG_PYTORCH_CUDA_TORCH IMG_ROCM_PYTORCH IMG_JUPYTER_BASE
     export IMG_BUSYBOX IMG_ALPINE IMG_CURL IMG_KUBECTL
     export PIP_INDEX_URL PIP_TRUSTED_HOST APT_MIRROR
     export TORCH_CPU_INDEX TORCH_XPU_INDEX TORCH_ROCM_INDEX HF_ENDPOINT PADDLE_GPU_INDEX

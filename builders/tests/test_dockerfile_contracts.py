@@ -164,6 +164,47 @@ class BuilderDockerfileContractTest(unittest.TestCase):
             self.assertIn("'sm_120'", text)
             self.assertNotIn("arches=torch.cuda.get_arch_list()", text)
 
+    def test_trainer_torch_variants_share_the_uniform_torch_2_14_1_pin(self):
+        """Convergence gate: cpu/cu/rocm/xpu all ship torch 2.14.1.
+
+        2.14.1 is the highest uniform pin because the rocm7.2 wheel index
+        tops out there; an accidental downgrade of any vendor variant must
+        fail this offline gate before a runner starts. ROCm and XPU exact
+        pins have their own dedicated tests above/below.
+        """
+        cpu = (BUILDERS / "trainer-torch" / "Dockerfile").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("ARG TORCH_VERSION=2.14.1", cpu)
+        self.assertIn("ARG TORCHVISION_VERSION=0.29.1", cpu)
+        cu = (BUILDERS / "trainer-torch" / "Dockerfile.cu").read_text(
+            encoding="utf-8"
+        )
+        # The CUDA vision trainer keeps base-carried torch on purpose (a pip
+        # reinstall could swap in a CPU build), so the pin is the base tag.
+        cu13_base = "pytorch/pytorch:2.14.1-cuda13.0-cudnn9-devel"
+        self.assertIn(f"ARG BASE_IMAGE={cu13_base}", cu)
+        self.assertIn("torch.__version__.startswith('2.14.1')", cu)
+        self.assertIn("torchvision.__version__.startswith('0.29.1')", cu)
+        # The paddle and LLM CUDA trainers deliberately keep the shared CUDA
+        # 12.8 / torch 2.8 base: PaddlePaddle GPU wheels track CUDA 12.x and
+        # the LLM stack is validated there. Moving them is a separate
+        # decision that must fail this test.
+        legacy_base = "pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel"
+        for relative_path in (
+            "trainer-paddle/Dockerfile.cu",
+            "trainer-llm-cu/Dockerfile",
+        ):
+            text = (BUILDERS / relative_path).read_text(encoding="utf-8")
+            self.assertIn(f"ARG BASE_IMAGE={legacy_base}", text)
+        # The shell resolver must carry both coordinates: the shared legacy
+        # base and the torch-trainer-only CUDA 13 base.
+        config = (ROOT / "scripts" / "lib" / "config.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(f'IMG_PYTORCH_CUDA="{legacy_base}"', config)
+        self.assertIn(f'IMG_PYTORCH_CUDA_TORCH="{cu13_base}"', config)
+
     def test_rocm_trainers_pin_an_rdna4_capable_stack_without_a_gpu(self):
         """ROCm 7.2 is the first release with gfx1200 userspace (pit 329).
 

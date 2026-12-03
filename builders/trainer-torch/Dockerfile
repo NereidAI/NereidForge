@@ -35,8 +35,11 @@ ARG PIP_INDEX_URL=""
 ARG PIP_TRUSTED_HOST=""
 ARG APT_MIRROR=""
 ARG TORCH_CPU_INDEX=""
-ARG TORCH_VERSION=2.9.1
-ARG TORCHVISION_VERSION=0.24.1
+# Uniform trainer-torch pin: 2.14.1 / torchvision 0.29.1 across cpu/cu/rocm/xpu
+# (the rocm7.2 wheel index caps at 2.14.1). cp314 wheels exist on PyPI and the
+# dedicated CPU index, matching this python:3.14-slim base.
+ARG TORCH_VERSION=2.14.1
+ARG TORCHVISION_VERSION=0.29.1
 
 ENV PIP_INDEX_URL=${PIP_INDEX_URL}
 ENV PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST}
