@@ -607,6 +607,30 @@ def benchmark_ort(model_path, shape, warmup, measure):
     }
 
 
+def apply_gate1_metrics(metrics: dict, quantizer_info: dict) -> dict:
+    """Attach NNCF accuracy-aware PTQ gate details to the metrics document.
+
+    Only the OpenVINO INT8 static path populates ``quantizer_info``; the CPU,
+    ROCm, Ascend and TensorRT paths pass an empty dict, in which case the
+    metrics document is returned untouched. Routing the enrichment through an
+    explicit argument (instead of reading a variable initialized inside one
+    device branch) makes the previous UnboundLocalError on non-OpenVINO
+    targets impossible. The packager later reads these keys when authoring
+    ``descriptor.verification.quality_gate``.
+
+    :param metrics: metrics document being assembled for the run.
+    :param quantizer_info: NNCF run details; ``gate1`` and
+        ``quantizer_accuracy_aware`` are copied verbatim (including ``None``).
+    :return: the same ``metrics`` dict, mutated in place when info exists.
+    """
+    if quantizer_info:
+        metrics["gate1"] = quantizer_info.get("gate1")
+        metrics["quantizer_accuracy_aware"] = quantizer_info.get(
+            "quantizer_accuracy_aware"
+        )
+    return metrics
+
+
 def main():
     """Run one optimization: convert/quantize, benchmark, upload artifacts.
 
@@ -637,6 +661,10 @@ def main():
     # --- Quantize / convert --------------------------------------------------
     ext, extra_files = ".onnx", []
     optimized = "/tmp/optimized.onnx"
+    # Only the OpenVINO NNCF INT8 branch populates this. Initialize at function
+    # scope so the metrics tail (apply_gate1_metrics) stays valid for every
+    # target device; cpu/rocm/ascend/tensorrt never assign it themselves.
+    quantizer_info: dict = {}
     if device == "openvino":
         # Intel edge profile (solution D2/D3): ONNX FP32 canonical -> OV IR ->
         # static [1,3,S,S] for ALL precisions (NPU hard requirement + NI
@@ -669,7 +697,6 @@ def main():
             except Exception as e:  # noqa: BLE001
                 print(f"[opt] warn: could not embed names in IR: {e}", flush=True)
 
-        quantizer_info: dict = {}
         if method == "fp16":
             ov.save_model(ov_model, "/tmp/optimized.xml", compress_to_fp16=True)
             precision = "FP16"
@@ -770,10 +797,9 @@ def main():
         "environment": env_block(),
     }
     # Gate-1 (NNCF accuracy-aware PTQ) details; consumed by the packager when
-    # authoring descriptor.verification.quality_gate.
-    if quantizer_info:
-        metrics["gate1"] = quantizer_info.get("gate1")
-        metrics["quantizer_accuracy_aware"] = quantizer_info.get("quantizer_accuracy_aware")
+    # authoring descriptor.verification.quality_gate. No-op for non-OpenVINO
+    # devices, where quantizer_info stays the function-scope empty dict.
+    apply_gate1_metrics(metrics, quantizer_info)
     if output_uri:
         main_uri = f"{out_base}{ext}"
         upload(s3, optimized, main_uri)
