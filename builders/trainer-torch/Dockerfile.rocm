@@ -6,12 +6,15 @@
 # torch.cuda is HIP on ROCm, so the trainer's `cuda` device path is unchanged.
 # The ROCm userspace base is the only input not served by the regional
 # mirror: mirror it first (upstream tag
-# rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0, retagged to
-# hub.../rocm/pytorch:rocm6.3). torch/torchvision are force-reinstalled from
-# the injected ROCm 6.3 wheel index (TORCH_ROCM_INDEX) to track torch 2.9.1
-# (wheels ship their own userspace and stay ABI-compatible with the 6.3
-# base/kernel driver).
-ARG BASE_IMAGE=rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0
+# rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0, retagged
+# to hub.../rocm/pytorch:rocm7.2). ROCm 7.2 is the first production ROCm
+# release shipping RDNA4/gfx1200 userspace (RX 9060 XT family); the previous
+# ROCm 6.3 base had no gfx1200 libraries and every HIP workload failed at
+# runtime (pit 329). torch/torchvision are force-reinstalled from the injected
+# ROCm 7.2 wheel index (TORCH_ROCM_INDEX) to track torch 2.14.1 (wheels ship
+# their own userspace and stay ABI-compatible with the 7.2 base/kernel
+# driver).
+ARG BASE_IMAGE=rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
 FROM ${BASE_IMAGE}
 ARG VERSION=0.0.0-dev
 ARG GIT_SHA=unknown
@@ -39,8 +42,8 @@ ARG PIP_INDEX_URL=""
 ARG PIP_TRUSTED_HOST=""
 ARG APT_MIRROR=""
 ARG TORCH_ROCM_INDEX=""
-ARG TORCH_VERSION=2.9.1
-ARG TORCHVISION_VERSION=0.24.1
+ARG TORCH_VERSION=2.14.1
+ARG TORCHVISION_VERSION=0.29.1
 ENV PIP_INDEX_URL=${PIP_INDEX_URL}
 ENV PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST}
 ENV PYTHONUNBUFFERED=1
@@ -52,17 +55,22 @@ RUN if [ -n "$APT_MIRROR" ]; then \
     apt-get update && apt-get install -y --no-install-recommends \
         libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
 
+# get_arch_list() returns the wheel's statically compiled HIP arch list, so
+# the gfx1200 assertion is GPU-free and catches a non-RDNA4 wheel at build
+# time (unlike CUDA 2.8, whose get_arch_list() is empty without a device).
 RUN if [ -z "$TORCH_ROCM_INDEX" ]; then \
-        echo "ERROR: TORCH_ROCM_INDEX is required for +rocm6.3 wheels" >&2; exit 1; \
+        echo "ERROR: TORCH_ROCM_INDEX is required for +rocm7.2 wheels" >&2; exit 1; \
     fi; \
     pip install --no-cache-dir --force-reinstall --timeout 120 --retries 10 \
         --index-url "${TORCH_ROCM_INDEX}" \
-        "torch==${TORCH_VERSION}+rocm6.3" "torchvision==${TORCHVISION_VERSION}+rocm6.3" \
+        "torch==${TORCH_VERSION}+rocm7.2" "torchvision==${TORCHVISION_VERSION}+rocm7.2" \
     && python -c "import torch, torchvision; \
-        assert '+rocm6.3' in torch.__version__, torch.__version__; \
-        assert '+rocm6.3' in torchvision.__version__, torchvision.__version__; \
+        assert '+rocm7.2' in torch.__version__, torch.__version__; \
+        assert '+rocm7.2' in torchvision.__version__, torchvision.__version__; \
         assert torch.version.hip is not None; \
-        print('ROCm torch verified:', torch.__version__, torchvision.__version__)" \
+        arches = torch.cuda.get_arch_list(); \
+        assert any('gfx1200' in a for a in arches), 'RDNA4 gfx1200 cubin missing: ' + ' '.join(arches); \
+        print('ROCm torch verified:', torch.__version__, torchvision.__version__, 'arches:', arches)" \
     && pip install --no-cache-dir --timeout 120 --retries 10 \
         "timm>=1.0" "segmentation-models-pytorch>=0.3" \
         "numpy<2.3" "pillow>=10.0" "pyyaml>=6.0" "boto3>=1.34" \

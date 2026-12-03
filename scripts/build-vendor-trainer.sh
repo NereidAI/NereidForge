@@ -38,7 +38,7 @@ case "$KIND-$VENDOR" in
     torch-xpu)
         : "${TORCH_XPU_INDEX:?set TORCH_XPU_INDEX for +xpu wheels}" ;;
     torch-rocm)
-        : "${TORCH_ROCM_INDEX:?set TORCH_ROCM_INDEX for +rocm6.3 wheels}" ;;
+        : "${TORCH_ROCM_INDEX:?set TORCH_ROCM_INDEX for +rocm7.2 wheels}" ;;
     paddle-cu)
         : "${PADDLE_GPU_INDEX:?set PADDLE_GPU_INDEX for the CUDA Paddle wheel}" ;;
 esac

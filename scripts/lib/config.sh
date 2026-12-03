@@ -75,8 +75,9 @@ IMG_PYTHON_314_BASE="python:3.14-slim"
 # It replaced hiyouga/llamafactory:0.9.4, whose torch 2.6+cu124 build stops at
 # sm_90. LLaMA-Factory itself is pip-pinned inside the trainer Dockerfiles.
 IMG_PYTORCH_CUDA="pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel"
-# Upstream has no short "rocm6.3" tag; use the full py3.12/ubuntu24.04 tag.
-IMG_ROCM_PYTORCH="rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0"
+# Upstream has no short "rocm7.2" tag; use the full py3.12/ubuntu24.04 tag.
+# ROCm 7.2 is the first production release with RDNA4/gfx1200 userspace (pit 329).
+IMG_ROCM_PYTORCH="rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0"
 IMG_JUPYTER_BASE="quay.io/jupyter/base-notebook:python-3.12.9"
 IMG_BUSYBOX="busybox:1.36"
 # NF-owned utility containers follow the suite Alpine baseline. Vendored
