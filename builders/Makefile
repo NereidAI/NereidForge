@@ -27,6 +27,8 @@ verify:
 	cd ml-backend && $(PYTEST) tests -v
 	@echo "=== Shared builder tests ==="
 	$(PYTEST) tests/test_s3_credentials.py -v
+	@echo "=== Optimizer entrypoint tests ==="
+	$(PYTEST) tests/test_optimizer_metrics.py -v
 	@echo "=== Optimizer plugin tests ==="
 	cd ../optimizer-plugins/tensorrt && $(PYTEST) tests -v
 	@echo "=== Builder image inventory tests ==="
