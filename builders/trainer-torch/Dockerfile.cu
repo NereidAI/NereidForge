@@ -4,16 +4,18 @@
 # NereidForge vision trainer — NVIDIA CUDA (per-vendor image, ADR-012/014;
 # Blackwell sm_120 baseline per ADR-023).
 #
-# Base: the official PyTorch devel image carrying torch 2.8.0 + CUDA 12.8 on
-# Ubuntu 22.04 / Python 3.11. Its prebuilt cubins cover sm_120 (RTX 50-series
-# Blackwell such as the RTX 5060 Ti) while retaining sm_80/86/89/90, so Ampere
-# and Ada cards keep working from the same image. The previous
-# hiyouga/llamafactory:0.9.4 base shipped torch 2.6+cu124, whose arch list ends
-# at sm_90 and fails on Blackwell with "no kernel image is available".
-# torch/torchvision come FROM the base on purpose — reinstalling would let pip
-# swap in a CPU build. Host requirement: NVIDIA driver >= 570 (R580 recommended
-# once the CUDA 12.9 Paddle stack runs on the same node).
-ARG BASE_IMAGE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel
+# Base: the official PyTorch devel image carrying torch 2.14.1 + CUDA 13.0 on
+# Ubuntu 24.04 / Python 3.12. Its prebuilt cubins cover sm_120 (RTX 50-series
+# Blackwell such as the RTX 5060 Ti) while retaining the earlier Ampere/Ada
+# targets, so those cards keep working from the same image; the build-time
+# assertion below prints the authoritative arch list on every CI run.
+# The previous 2.8.0-cuda12.8 base stopped the uniform torch line at 2.8;
+# 2.14.1 is the shared trainer-torch pin across cpu/cu/rocm/xpu (the rocm7.2
+# wheel index caps there). torch/torchvision come FROM the base on purpose —
+# reinstalling would let pip swap in a CPU build. Host requirement: NVIDIA
+# driver >= R580 (CUDA 13.0 minimum); the lab cluster has no NVIDIA node, so
+# the build-time sm_120 assertion below is the automatic coverage gate.
+ARG BASE_IMAGE=pytorch/pytorch:2.14.1-cuda13.0-cudnn9-devel
 FROM ${BASE_IMAGE}
 ARG VERSION=0.0.0-dev
 ARG GIT_SHA=unknown
@@ -47,9 +49,13 @@ RUN if [ -n "$APT_MIRROR" ]; then \
     apt-get update && apt-get install -y --no-install-recommends \
         libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
 
-# torch.cuda.get_arch_list() returns [] without a GPU in torch 2.8. Query the
-# compiled CUDA_ARCH_FLAGS directly so this build-time assertion works on CI.
-RUN python -c "import torch, torchvision; print('torch', torch.__version__, 'cuda', torch.version.cuda); \
+# torch.cuda.get_arch_list() returns [] without a GPU on recent torch builds.
+# Query the compiled CUDA_ARCH_FLAGS directly so this build-time assertion
+# works on a GPU-free CI runner; the torch/torchvision pair must be the uniform
+# 2.14.1 / 0.29.1 line carried by the base.
+RUN python -c "import torch, torchvision; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'tv', torchvision.__version__); \
+    assert torch.__version__.startswith('2.14.1'), torch.__version__; \
+    assert torchvision.__version__.startswith('0.29.1'), torchvision.__version__; \
     arches=torch._C._cuda_getArchFlags().split(); print('arch list:', arches); \
     assert any('sm_120' in a for a in arches), 'Blackwell sm_120 cubin missing from the torch build'" \
     && pip install --no-cache-dir --timeout 120 --retries 10 \

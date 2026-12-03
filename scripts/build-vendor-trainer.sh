@@ -56,7 +56,15 @@ GIT_SHA="${GIT_SHA:-$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || e
 BUILD_DATE="${BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 
 case "$VENDOR" in
-    cu)   base="$IMG_PYTORCH_CUDA" ;;
+    cu)
+        # The vision torch trainer converges on torch 2.14.1/CUDA 13.0; the
+        # paddle and LLM CUDA trainers keep the shared 2.8.0/CUDA 12.8 base.
+        if [ "$KIND" = "torch" ]; then
+            base="$IMG_PYTORCH_CUDA_TORCH"
+        else
+            base="$IMG_PYTORCH_CUDA"
+        fi
+        ;;
     rocm) base="$IMG_ROCM_PYTORCH" ;;
     xpu)  base="$IMG_XPU_BASE" ;;
     *) echo "unknown vendor: $VENDOR" >&2; exit 2 ;;

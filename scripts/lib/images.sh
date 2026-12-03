@@ -34,6 +34,7 @@ docker.io/library/python:3.12-slim
 docker.io/library/python:3.14-slim
 docker.io/library/python:3.14
 $IMG_PYTORCH_CUDA
+$IMG_PYTORCH_CUDA_TORCH
 $IMG_ROCM_PYTORCH
 $IMG_JUPYTER_BASE
 docker.io/library/ubuntu:24.04
