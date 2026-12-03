@@ -463,6 +463,34 @@ def test_cache_warm_builds_match_inventory_and_local_base_handoff(images: dict) 
         assert definition["push"] is False, name
 
 
+def test_cache_warm_cu_torch_step_is_not_gated_by_the_paddle_index_var() -> None:
+    """torch-cu/llm-cu need no specialized index; only paddle-cu waits for it.
+
+    A job-level PADDLE_GPU_INDEX gate skipped the whole CUDA cache-warm job
+    in repositories without the Actions variable, so the CUDA 13 / torch
+    2.14.1 vision trainer never got a real pre-release build. The variable
+    gate now lives on the paddle step alone; the release workflow keeps its
+    own fail-fast behavior.
+    """
+    document = _workflow("ci.yml")
+    cu_job = document["jobs"]["vendor-cu"]
+    assert "PADDLE_GPU_INDEX" not in cu_job["if"]
+    assert "needs.path-scope.outputs.vendor == 'true'" in cu_job["if"]
+    by_name = {step["name"]: step for step in cu_job["steps"] if "name" in step}
+    paddle_step = by_name["Warm CUDA paddle trainer"]
+    assert paddle_step.get("if") == "vars.PADDLE_GPU_INDEX != ''"
+    # The index-free CUDA builders run whenever the job runs.
+    for step_name in ("Warm CUDA torch trainer", "Warm CUDA LLM trainer"):
+        assert "if" not in by_name[step_name], step_name
+    # ROCm/XPU jobs keep their specialized-index job-level gates.
+    for job_name, var_name in (
+        ("vendor-rocm", "TORCH_ROCM_INDEX"),
+        ("vendor-xpu", "TORCH_XPU_INDEX"),
+    ):
+        gated_if = document["jobs"][job_name]["if"]
+        assert f"vars.{var_name} != ''" in gated_if, job_name
+
+
 def test_builder_verification_workflow_is_pr_only_and_non_publishing() -> None:
     path = WORKFLOWS / "builders-verify.yml"
     text = path.read_text(encoding="utf-8")

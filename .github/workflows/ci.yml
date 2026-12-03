@@ -437,11 +437,11 @@ jobs:
   vendor-cu:
     name: vendor trainers - NVIDIA CUDA cache warm (single-arch, treaty §19.2.1)
     needs: path-scope
-    # Skip contexts without the Paddle GPU wheel index and changes outside
-    # the trainer builder tree.
-    if: >-
-      ${{ needs.path-scope.outputs.vendor == 'true' &&
-           vars.PADDLE_GPU_INDEX != '' }}
+    # Run whenever trainer builder inputs change. Only the Paddle step needs
+    # the specialized wheel index: torch-cu (base-carried torch, no reinstall)
+    # and llm-cu take plain PyPI, so they must not be blocked by a missing
+    # PADDLE_GPU_INDEX variable. The release workflow hard-fails instead.
+    if: needs.path-scope.outputs.vendor == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -467,6 +467,11 @@ jobs:
           cache-from: type=gha,scope=trainer-torch-cu
           cache-to: type=gha,mode=max,scope=trainer-torch-cu
       - name: Warm CUDA paddle trainer
+        # PaddlePaddle GPU wheels live on a specialized index that no tracked
+        # file may name (treaty §17); skip just this step when the operator
+        # has not configured the Actions variable. The torch/LLM steps above
+        # still warm. The tag-time publish job fail-fast guards releases.
+        if: vars.PADDLE_GPU_INDEX != ''
         uses: docker/build-push-action@v6
         with:
           context: builders
