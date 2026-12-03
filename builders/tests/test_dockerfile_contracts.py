@@ -205,6 +205,35 @@ class BuilderDockerfileContractTest(unittest.TestCase):
         self.assertIn(f'IMG_PYTORCH_CUDA="{legacy_base}"', config)
         self.assertIn(f'IMG_PYTORCH_CUDA_TORCH="{cu13_base}"', config)
 
+    def test_cu13_base_pip_installs_opt_out_of_pep668_externally_managed(self):
+        """The Ubuntu 24.04 / py3.12 CUDA 13 base carries EXTERNALLY-MANAGED.
+
+        A plain system pip install fails with
+        'error: externally-managed-environment' (PEP 668), observed on the
+        first real cache-warm build after the torch 2.14.1 convergence.
+        Every system-wide pip install in the CUDA trainer must therefore
+        pass --break-system-packages. The legacy cu12.8 base is Ubuntu
+        22.04 and needs no flag.
+        """
+        cu = (BUILDERS / "trainer-torch" / "Dockerfile.cu").read_text(
+            encoding="utf-8"
+        )
+        # Join backslash continuations so each shell instruction is one line,
+        # then keep the logical lines that invoke pip install.
+        logical_lines = cu.replace("\\\n", " ").splitlines()
+        pip_installs = [
+            line
+            for line in logical_lines
+            if "pip install" in line and not line.lstrip().startswith("#")
+        ]
+        self.assertTrue(pip_installs, "the CUDA trainer must contain pip installs")
+        for install in pip_installs:
+            self.assertIn(
+                "--break-system-packages",
+                install,
+                f"PEP 668: every pip install needs --break-system-packages: {install[:80]}",
+            )
+
     def test_rocm_trainers_pin_an_rdna4_capable_stack_without_a_gpu(self):
         """ROCm 7.2 is the first release with gfx1200 userspace (pit 329).
 
