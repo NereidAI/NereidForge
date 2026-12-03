@@ -12,18 +12,21 @@
 # an air-gapped site the node containerd mirror resolves the upstream ref, or
 # the operator can pre-stage it under a site registry and override BASE_IMAGE
 # at build time (root treaty section 18; no internal host is committed here):
-#   docker pull rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0
-#   docker tag  rocm/pytorch:rocm6.3_..._2.4.0 <registry>/rocm/pytorch:rocm6.3
-#   docker push <registry>/rocm/pytorch:rocm6.3
-# That base ships torch 2.4.0 + ROCm 6.3 (py3.12, ubuntu24.04). LLaMA-Factory
-# 0.9.5 runs on that torch (its floor is torch>=2.4); torch is NOT reinstalled
-# here. All other pip packages use the injected pip index (empty = default
-# PyPI).
-# Cards without prebuilt gfx kernels may need HSA_OVERRIDE_GFX_VERSION=11.0.0
-# (set it in the AMD accelerator profile env).
-# The full upstream tag is the only public default (no short rocm6.3 tag
+#   docker pull rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
+#   docker tag  rocm/pytorch:rocm7.2.4_..._2.10.0 <registry>/rocm/pytorch:rocm7.2
+#   docker push <registry>/rocm/pytorch:rocm7.2
+# That base ships torch 2.10.0 + ROCm 7.2.4 (py3.12, ubuntu24.04). ROCm 7.2 is
+# the first production release with RDNA4/gfx1200 userspace (RX 9060 XT);
+# ROCm 6.3 shipped no gfx1200 libraries and every HIP workload failed at
+# runtime (pit 329). LLaMA-Factory 0.9.5 requires torch>=2.4 with no upper
+# bound, so the base torch satisfies it and is NOT reinstalled here (a
+# generic-index wheel would swap the HIP build for a CPU/CUDA one). All other
+# pip packages use the injected pip index (empty = default PyPI).
+# HSA_OVERRIDE_GFX_VERSION is only needed for cards without prebuilt gfx
+# kernels; gfx1200 is native in 7.2, so no override is required for RDNA4.
+# The full upstream tag is the only public default (no short rocm7.2 tag
 # exists upstream); site builds may override BASE_IMAGE with a staged copy.
-ARG BASE_IMAGE=rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0
+ARG BASE_IMAGE=rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
 FROM ${BASE_IMAGE}
 ARG VERSION=0.0.0-dev
 ARG GIT_SHA=unknown
@@ -48,6 +51,13 @@ ARG PIP_TRUSTED_HOST=""
 # Injected at build time for regional networks; empty uses pip's default index.
 ENV PIP_INDEX_URL=${PIP_INDEX_URL}
 ENV PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST}
+# Fail the build if the base ever loses RDNA4 coverage. get_arch_list() is the
+# wheel's statically compiled HIP arch list and needs no GPU at build time.
+RUN python -c "import torch; \
+        assert '+rocm7.2' in torch.__version__, torch.__version__; \
+        arches = torch.cuda.get_arch_list(); \
+        assert any('gfx1200' in a for a in arches), 'RDNA4 gfx1200 cubin missing: ' + ' '.join(arches); \
+        print('ROCm base verified:', torch.__version__, 'arches:', arches)"
 COPY sdk /opt/nf-trainer-sdk
 RUN pip install --no-cache-dir "llamafactory[torch,metrics]==0.9.5" \
     && pip install --no-cache-dir \

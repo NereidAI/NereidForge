@@ -155,6 +155,66 @@ class BuilderDockerfileContractTest(unittest.TestCase):
             self.assertIn("'sm_120'", text)
             self.assertNotIn("arches=torch.cuda.get_arch_list()", text)
 
+    def test_rocm_trainers_pin_an_rdna4_capable_stack_without_a_gpu(self):
+        """ROCm 7.2 is the first release with gfx1200 userspace (pit 329).
+
+        Both ROCm Dockerfiles must fail the build when their torch wheel or
+        base image no longer carries an RDNA4 gfx1200 cubin. HIP's
+        torch.cuda.get_arch_list() returns the statically compiled arch list
+        without touching a device, so the assertion stays runner-safe (the
+        CUDA build cannot rely on that, see the CUDA arch-flags contract).
+        The same upstream base coordinate must appear in every single-source
+        copy: inventory dev_build args, both publication workflows and the
+        shell resolver config.
+        """
+        base_tag = (
+            "rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0"
+        )
+        vision = (
+            BUILDERS / "trainer-torch" / "Dockerfile.rocm"
+        ).read_text(encoding="utf-8")
+        llm = (BUILDERS / "trainer-llm-rocm" / "Dockerfile").read_text(
+            encoding="utf-8"
+        )
+        for text, name in ((vision, "trainer-torch-rocm"), (llm, "trainer-llm-rocm")):
+            with self.subTest(image=name):
+                self.assertIn(f"ARG BASE_IMAGE={base_tag}", text)
+                self.assertIn("torch.cuda.get_arch_list()", text)
+                self.assertIn("'gfx1200'", text)
+                self.assertNotIn("rocm6.3", text)
+        # The vision image force-reinstalls a matched +rocm7.2 wheel pair.
+        self.assertIn("ARG TORCH_VERSION=2.14.1", vision)
+        self.assertIn("ARG TORCHVISION_VERSION=0.29.1", vision)
+        self.assertIn('"torch==${TORCH_VERSION}+rocm7.2"', vision)
+        self.assertIn(
+            '"torchvision==${TORCHVISION_VERSION}+rocm7.2"', vision
+        )
+        inventory = json.loads(
+            (BUILDERS / "image-inventory.json").read_text(encoding="utf-8")
+        )
+        for image in inventory["images"]:
+            if image["name"] in ("trainer-torch-rocm", "trainer-llm-rocm"):
+                with self.subTest(inventory=image["name"]):
+                    self.assertIn(
+                        f"BASE_IMAGE={base_tag}",
+                        image.get("dev_build", {}).get("args", []),
+                    )
+        for workflow in ("ci.yml", "publish-images.yml"):
+            text = (
+                ROOT / ".github" / "workflows" / workflow
+            ).read_text(encoding="utf-8")
+            self.assertIn(base_tag, text)
+            self.assertNotIn("rocm6.3", text)
+        dev_workflow = DEVELOPMENT_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn(
+            "https://download.pytorch.org/whl/rocm7.2", dev_workflow
+        )
+        self.assertNotIn("rocm6.3", dev_workflow)
+        config_sh = (ROOT / "scripts" / "lib" / "config.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(f'IMG_ROCM_PYTORCH="{base_tag}"', config_sh)
+
     def test_paddle_cuda_uses_the_official_package_index_not_a_file_url(self):
         text = (BUILDERS / "trainer-paddle" / "Dockerfile.cu").read_text(
             encoding="utf-8"

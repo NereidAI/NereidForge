@@ -321,7 +321,7 @@ jobs:
       TORCH_CPU_INDEX: ${{ vars.TORCH_CPU_INDEX }}
       TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX || 'https://download.pytorch.org/whl/xpu' }}
       PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX || 'https://www.paddlepaddle.org.cn/packages/stable/cu129' }}
-      TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm6.3' }}
+      TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm7.2' }}
       HF_ENDPOINT: ${{ vars.HF_ENDPOINT }}
     strategy:
       fail-fast: false
@@ -385,7 +385,7 @@ jobs:
       TORCH_CPU_INDEX: ${{ vars.TORCH_CPU_INDEX }}
       TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX || 'https://download.pytorch.org/whl/xpu' }}
       PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX || 'https://www.paddlepaddle.org.cn/packages/stable/cu129' }}
-      TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm6.3' }}
+      TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm7.2' }}
       HF_ENDPOINT: ${{ vars.HF_ENDPOINT }}
     strategy:
       fail-fast: false

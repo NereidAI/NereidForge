@@ -881,9 +881,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       # Cost note: tag-triggered publication means the roughly 30 GB ROCm
-      # base (rocm/pytorch:rocm6.3_ubuntu24.04_...) is pulled on every release
-      # tag now that manual dispatch no longer gates this job. Revisit the
-      # trigger matrix if release frequency makes this too expensive.
+      # base (rocm/pytorch:rocm7.2.4_ubuntu24.04_...) is pulled on every
+      # release tag now that manual dispatch no longer gates this job. Revisit
+      # the trigger matrix if release frequency makes this too expensive.
       - name: Build and publish ROCm torch trainer
         uses: docker/build-push-action@v6
         with:
@@ -894,7 +894,7 @@ jobs:
             VERSION=${{ steps.ver.outputs.version }}
             GIT_SHA=${{ github.sha }}
             BUILD_DATE=${{ steps.stamp.outputs.build_date }}
-            BASE_IMAGE=rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0
+            BASE_IMAGE=rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
             TORCH_ROCM_INDEX=${{ env.TORCH_ROCM_INDEX }}
           push: true
           provenance: false
@@ -919,7 +919,7 @@ jobs:
             VERSION=${{ steps.ver.outputs.version }}
             GIT_SHA=${{ github.sha }}
             BUILD_DATE=${{ steps.stamp.outputs.build_date }}
-            BASE_IMAGE=rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0
+            BASE_IMAGE=rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
           push: true
           provenance: false
           sbom: false

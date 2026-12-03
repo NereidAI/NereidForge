@@ -514,8 +514,9 @@ jobs:
                       /opt/hostedtoolcache/CodeQL /usr/local/.ghcup || true
           df -h /
       # Cost note: this pulls the roughly 30 GB ROCm base
-      # (rocm/pytorch:rocm6.3_ubuntu24.04_...) on every warmed commit, mirroring
-      # the tag workflow. Revisit the trigger matrix if this proves too costly.
+      # (rocm/pytorch:rocm7.2.4_ubuntu24.04_...) on every warmed commit,
+      # mirroring the tag workflow. Revisit the trigger matrix if this proves
+      # too costly.
       - name: Warm ROCm torch trainer
         uses: docker/build-push-action@v6
         with:
@@ -523,7 +524,7 @@ jobs:
           file: builders/trainer-torch/Dockerfile.rocm
           platforms: linux/amd64
           build-args: |
-            BASE_IMAGE=rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0
+            BASE_IMAGE=rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
             TORCH_ROCM_INDEX=${{ env.TORCH_ROCM_INDEX }}
           push: false
           provenance: false
@@ -537,7 +538,7 @@ jobs:
           file: builders/trainer-llm-rocm/Dockerfile
           platforms: linux/amd64
           build-args: |
-            BASE_IMAGE=rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.4.0
+            BASE_IMAGE=rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
           push: false
           provenance: false
           sbom: false
