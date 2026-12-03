@@ -230,7 +230,10 @@ jobs:
           else
             # The module validates the inventory and the build-arg vocabulary,
             # then emits exactly the images the selected profile owns. An empty
-            # dependent tier (cu/rocm) makes the dependent job skip cleanly.
+            # dependent tier (cu/rocm) is emitted as [] and the dependent job's
+            # own length guard turns it into a real skipped result; relying on
+            # matrix emptiness alone would make GitHub report the uncreated job
+            # as failure inside the needs context and mark the whole run red.
             for tier in base dependent; do
               {
                 echo "${tier}_matrix<<MATRIX_EOF"
@@ -376,7 +379,16 @@ jobs:
   publish-dependent:
     name: Publish ${{ matrix.name }} immutable dev image
     needs: [preflight, publish-base]
-    if: inputs.image_profile != 'backend-frontend'
+    # The length guard is mandatory: a zero-entry dynamic matrix creates no
+    # job at all, and GitHub then surfaces result=='failure' (not 'skipped')
+    # in the needs context, which fails the whole run even though nothing
+    # actually failed (observed on the first rocm dispatch, run 47035917733).
+    # Skipping through this job-level condition yields result=='skipped',
+    # which the alias-images job accepts. Every hardware profile owns base
+    # images, so publish-base needs no equivalent guard.
+    if: >-
+      inputs.image_profile != 'backend-frontend' &&
+      fromJSON(needs.preflight.outputs.dependent_matrix).length > 0
     runs-on: ubuntu-latest
     timeout-minutes: 180
     # Same vars passthrough as publish-base: dependent XPU images request
@@ -390,9 +402,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Empty for cu/rocm (their partitions have no NF-dependent images),
-        # which makes GitHub skip this job instead of running excluded
-        # matrix entries. The needs edge still serializes after publish-base.
+        # Empty for cu/rocm (their partitions have no NF-dependent images);
+        # the job-level if length guard above then skips the whole job.
+        # Never rely on the empty matrix alone: an uncreated matrix job
+        # reports as failure in needs, not as skipped. The needs edge still
+        # serializes after publish-base.
         include: ${{ fromJSON(needs.preflight.outputs.dependent_matrix) }}
     steps:
       - uses: actions/checkout@v7
@@ -435,11 +449,13 @@ jobs:
   alias-images:
     name: Anonymously verify selected images and move floating aliases
     needs: [preflight, publish-applications, publish-base, publish-dependent]
-    # A deliberately unselected matrix is skipped, not failed. Check only the
-    # selected publication path so every other result still fails closed. The
-    # dependent job is legitimately skipped (empty matrix) for cu/rocm, whose
-    # partitions contain no NF-dependent images, so 'skipped' is accepted
-    # there; a failure still fails closed through the explicit success check.
+    # A deliberately unselected job is skipped by its own if, not failed.
+    # Check only the selected publication path so every other result still
+    # fails closed. The dependent job is legitimately skipped for cu/rocm,
+    # whose partitions contain no NF-dependent images, so 'skipped' is
+    # accepted there; a failure (including an uncreated empty-matrix job)
+    # still fails closed through the explicit success check and must never
+    # be widened to accept result=='failure'.
     if: >-
       ${{ always() && needs.preflight.result == 'success' &&
           ((inputs.image_profile == 'backend-frontend' &&

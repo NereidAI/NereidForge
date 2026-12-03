@@ -317,7 +317,9 @@ def test_dev_matrix_composition_is_profile_exact_and_partition_pure(
     Each composed profile equals the inventory membership exactly (no image
     from another vendor partition leaks in), the base/dependent split follows
     the declared NF dependencies, and the rocm/cu profiles have an empty
-    dependent tier so their dependent job skips rather than spinning.
+    dependent tier whose workflow job skips via its own length guard rather
+    than relying on matrix emptiness (an uncreated matrix job reports as
+    failure in the needs context, not skipped).
     """
     for profile in HARDWARE_PROFILES:
         matrices = _dev_matrices()[profile]
@@ -396,6 +398,23 @@ def test_publish_dev_workflow_uses_dynamic_profile_matrices() -> None:
         assert "fromJSON(needs.preflight.outputs.existing)" in condition
         assert "outputs.selected" not in condition
         assert "is excluded by the" not in str(job)
+
+    # An empty dynamic matrix creates no runner job and GitHub then reports
+    # result=='failure' (not 'skipped') in the needs context, which marks the
+    # whole run red even though nothing failed (first rocm dispatch, run
+    # 47035917733). The dependent tier is empty for cu/rocm, so
+    # publish-dependent must skip through its OWN job-level length guard.
+    dependent_if = jobs["publish-dependent"]["if"]
+    assert (
+        "fromJSON(needs.preflight.outputs.dependent_matrix).length > 0"
+        in dependent_if
+    )
+    assert "inputs.image_profile != 'backend-frontend'" in dependent_if
+    # publish-base needs no guard: every hardware profile owns base images
+    # and backend-frontend is already excluded by its profile condition.
+    assert ".length" not in jobs["publish-base"]["if"]
+    # Fail-closed: the alias job must never accept an empty-matrix failure.
+    assert "result == 'failure'" not in str(jobs["alias-images"]["if"])
 
     # ROCm storage preparation stays tied to actual rocm membership.
     rocm_step = next(
