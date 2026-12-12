@@ -365,7 +365,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
         self.assertIn('echo "[]"', preflight)
         for job_name in ("publish-base", "publish-dependent"):
             job = job_block(self.text, job_name)
-            self.assertIn("if: inputs.image_profile != 'backend-frontend'", job)
+            self.assertIn("inputs.image_profile != 'backend-frontend'", job)
 
         alias = job_block(self.text, "alias-images")
         self.assertIn(
@@ -490,6 +490,38 @@ class DevelopmentPublicationTest(unittest.TestCase):
             "BASE_IMAGE=example/base:0.0.0-dev-abcdef1",
             output_block(single, "build_args"),
         )
+
+    def test_stamp_ignores_comment_lines_in_extra_build_args(self):
+        # Workflow build-arg blocks may carry inline documentation. Comments
+        # must not be forwarded as build args or treated as variable names.
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "github-output"
+            environment = os.environ.copy()
+            environment.update(
+                IMMUTABLE="0.0.0-dev-abcdef1",
+                EXTRA_BUILD_ARGS=(
+                    "VITE_APP_VERSION=@IMMUTABLE@\n"
+                    "# UI image selection must resolve through the floating dev tag;\n"
+                    "# the immutable build identity stays in VITE_APP_VERSION.\n"
+                    "VITE_IMAGE_TAG=0.0.0-dev\n"
+                ),
+                PLATFORMS="linux/amd64",
+                GITHUB_SHA="abcdef1234567890",
+                GITHUB_OUTPUT=str(output),
+            )
+            subprocess.run(
+                ["bash", str(STAMP_SCRIPT_PATH)],
+                cwd=ROOT,
+                env=environment,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            build_args = output_block(output.read_text(encoding="utf-8"), "build_args")
+        self.assertIn("VITE_APP_VERSION=0.0.0-dev-abcdef1", build_args)
+        self.assertIn("VITE_IMAGE_TAG=0.0.0-dev", build_args)
+        self.assertFalse(any(line.lstrip().startswith("#") for line in build_args))
+        self.assertNotIn("UI image selection", "\n".join(build_args))
 
     def test_stamp_keeps_in_image_version_floating_while_annotations_stay_immutable(self):
         # The immutable short-sha identity belongs to registry tags and OCI

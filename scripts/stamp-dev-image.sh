@@ -30,6 +30,9 @@ fi
   if [[ -n "$extra" ]]; then
     while IFS= read -r line; do
       [[ -z "$line" ]] && continue
+      # Allow inline documentation in workflow build-arg blocks; comments are
+      # not build arguments and '#' is not a valid shell variable name.
+      [[ "$line" =~ ^[[:space:]]*# ]] && continue
       if [[ "$line" == *=* ]]; then
         # Literal KEY=VALUE spec (base images, versions, immutable refs).
         printf '%s\n' "$line"
