@@ -103,3 +103,27 @@ def test_omitted_workers_preserve_trainer_default():
     cfg = _train_config(_service(), {"accelerator": "cpu"})
 
     assert "workers" not in cfg
+
+
+def test_resolved_resources_are_stamped_onto_job_config():
+    """Persist effective requests/limits so the UI detail page needs no S3/CR read.
+
+    The stamp mirrors trainer_image: it lives in the free-form JSONB config,
+    carries the vendor extended-resource key, and is safe to rewrite on retry.
+    """
+    svc = _service()
+    job = types.SimpleNamespace(
+        id="j1", params={}, config={"accelerator": "nvidia", "gpu_count": 1}
+    )
+    svc.training_pipeline_params("default", {"dataset_id": "ds"}, job)
+
+    stamped = job.config["resources_per_node"]
+    assert stamped["limits"] == {
+        "cpu": "1",
+        "memory": "2Gi",
+        "nvidia.com/gpu": "1",
+    }
+    assert stamped["requests"]["memory"] == "1Gi"
+    assert stamped["requests"]["nvidia.com/gpu"] == "1"
+    # User-supplied config keys must survive the stamp (config is copied, not replaced).
+    assert job.config["accelerator"] == "nvidia"

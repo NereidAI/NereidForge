@@ -298,6 +298,13 @@ export interface TrainingConfig {
   workers?: number;
   trainer_image?: string;
   node?: string;
+  // Effective per-pod requests/limits stamped by the backend at job start,
+  // mirroring the TrainJob resourcesPerNode. Absent on jobs created before
+  // this field existed; the detail page falls back to '-' then.
+  resources_per_node?: {
+    requests?: Record<string, string>;
+    limits?: Record<string, string>;
+  };
   // GPU vendor selector (cpu | nvidia | amd | intel); drives the per-vendor
   // trainer image and scheduler extended resource, see backend accelerators.py.
   accelerator?: string;

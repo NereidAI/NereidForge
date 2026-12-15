@@ -129,6 +129,16 @@ const CLASSIFICATION_ARCHS = [
   'convnext_tiny', 'vit_base_patch16_224', 'vit_small_patch16_224',
 ];
 
+// Render a Kubernetes resource map (cpu, memory and vendor extended-resource
+// keys) as compact ``key=value`` text for the detail page. Empty/absent maps
+// render as '-' so legacy jobs without the stamped resources degrade cleanly.
+function formatResourceMap(values?: Record<string, string>): string {
+  if (!values) return '-';
+  const entries = Object.entries(values);
+  if (entries.length === 0) return '-';
+  return entries.map(([key, value]) => `${key}=${value}`).join(' · ');
+}
+
 // Per-task-type sensible defaults applied when switching the task selector,
 // so CV / classification / LLM / VLM never inherit each other's hyperparams.
 function applyTaskTypeDefaults(form: FormInstance, tt: string) {
@@ -1153,8 +1163,11 @@ export const Training: React.FC = () => {
               const showImageFields = tt !== 'llm' && tt !== 'vlm';
               return (
                 <>
+                  {/* Image tasks expose workers in this first row next to batch
+                      so the data-loading control sits where users look for it;
+                      LLM/VLM forms keep the two-column layout and hide workers. */}
                   <Row gutter={12}>
-                    <Col span={12}>
+                    <Col span={showImageFields ? 8 : 12}>
                       <Form.Item
                         name="epochs"
                         label={`${t('pages.training.epochs')} (${t('pages.training.recommended')}: ${recommendedEpochs})`}
@@ -1162,7 +1175,7 @@ export const Training: React.FC = () => {
                         <InputNumber min={1} max={1000} style={{ width: '100%' }} />
                       </Form.Item>
                     </Col>
-                    <Col span={12}>
+                    <Col span={showImageFields ? 8 : 12}>
                       <Form.Item
                         name="batch"
                         label={`${t('pages.training.batch')} (${t('pages.training.recommended')}: ${recommendedBatch})`}
@@ -1170,10 +1183,28 @@ export const Training: React.FC = () => {
                         <InputNumber min={1} max={256} style={{ width: '100%' }} />
                       </Form.Item>
                     </Col>
+                    {showImageFields && (
+                      <Col span={8}>
+                        <Form.Item
+                          name="workers"
+                          label={t('pages.training.workers')}
+                          extra={t('pages.training.workersHint')}
+                        >
+                          <InputNumber
+                            min={0}
+                            max={64}
+                            step={1}
+                            precision={0}
+                            placeholder={t('pages.training.workersPlaceholder')}
+                            style={{ width: '100%' }}
+                          />
+                        </Form.Item>
+                      </Col>
+                    )}
                   </Row>
                   {showImageFields && (
                     <Row gutter={12}>
-                      <Col span={8}>
+                      <Col span={12}>
                         <Form.Item
                           name="imgsz"
                           label={`${t('pages.training.imgsz')} (${t('pages.training.recommended')}: ${recommendedImgsz})`}
@@ -1181,22 +1212,13 @@ export const Training: React.FC = () => {
                           <InputNumber min={64} max={1920} step={32} style={{ width: '100%' }} />
                         </Form.Item>
                       </Col>
-                      <Col span={8}>
+                      <Col span={12}>
                         <Form.Item
                           name="split_ratio"
                           label={`${t('pages.training.splitRatio')} (${t('pages.training.recommended')}: 0.8)`}
                           extra={tt === 'classification' ? undefined : t('pages.training.splitRatioHint')}
                         >
                           <InputNumber min={0.5} max={0.95} step={0.05} style={{ width: '100%' }} />
-                        </Form.Item>
-                      </Col>
-                      <Col span={8}>
-                        <Form.Item
-                          name="workers"
-                          label={t('pages.training.workers')}
-                          extra={t('pages.training.workersHint')}
-                        >
-                          <InputNumber min={0} max={64} step={1} precision={0} style={{ width: '100%' }} />
                         </Form.Item>
                       </Col>
                     </Row>
@@ -1817,6 +1839,29 @@ export const TrainingDetail: React.FC = () => {
                 )}
                 <Descriptions.Item label={t('pages.training.batch')}>
                   {job.config?.batch || '-'}
+                </Descriptions.Item>
+                {/* Workers is a vision-only form field; LLM/VLM jobs never
+                    carry it and keep rendering their own hyperparam block. */}
+                {!job.config?.llm && (
+                  <Descriptions.Item label={t('pages.training.workers')}>
+                    {job.config?.workers ?? '-'}
+                  </Descriptions.Item>
+                )}
+                {/* Effective per-pod resources stamped by the backend at
+                    start; the tooltip reveals requests while the line shows
+                    limits (the values users actually hit at run time). */}
+                <Descriptions.Item label={t('pages.training.resources')} span={2}>
+                  {(() => {
+                    const rpn = job.config?.resources_per_node;
+                    if (!rpn?.limits) return '-';
+                    return (
+                      <Tooltip
+                        title={`${t('pages.training.resourcesRequests')}: ${formatResourceMap(rpn.requests)}`}
+                      >
+                        <span>{formatResourceMap(rpn.limits)}</span>
+                      </Tooltip>
+                    );
+                  })()}
                 </Descriptions.Item>
                 {/* Vision training parameters (preset + production controls).
                     Legacy jobs predate the block and show "defaults". */}

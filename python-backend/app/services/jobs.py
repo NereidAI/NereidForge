@@ -1054,6 +1054,18 @@ class JobService:
             "model": base_model,
             "split_ratio": job.config.get("split_ratio", 0.8),
         }
+        # Stamp the resolved per-pod resources onto the persisted job config so
+        # the UI detail page can display them without reading the S3
+        # train_config.json or the live TrainJob. This mirrors the
+        # trainer_image stamp-on-start pattern in start_job(); the JSONB config
+        # column is free-form, so no API schema/OpenAPI change is required, and
+        # re-stamping on a retry stays idempotent.
+        persisted_cfg = dict(job.config or {})
+        persisted_cfg["resources_per_node"] = {
+            "requests": res_req,
+            "limits": res_lim,
+        }
+        job.config = persisted_cfg
         # DataLoader defaults belong to each trainer (Torch=2, custom YOLO=0).
         # Emit the field only for an explicit request, preserving zero as a real
         # user choice instead of collapsing it into the trainer's default.
