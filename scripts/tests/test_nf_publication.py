@@ -224,13 +224,14 @@ class HelperOwnershipTests(unittest.TestCase):
         self.assertIn("application/vnd.cncf.helm.config.v1+json", helper)
         self.assertNotIn("--artifact-type", helper)
 
-    def test_publish_dev_imports_only_the_nf_helper(self):
+    def test_publish_dev_has_no_pre_publication_dependency(self):
         workflow = PUBLISH_DEV.read_text(encoding="utf-8")
-        # Only the image preflight still sources the NF helper; floating chart
-        # publication delegates to the shared reusable engine.
-        self.assertEqual(workflow.count("source scripts/lib/nf_publication.sh"), 1)
+        # Dev image planning and verification now use the stdlib ORAS planner;
+        # floating chart publication delegates to the shared reusable engine.
+        self.assertEqual(workflow.count("source scripts/lib/nf_publication.sh"), 0)
         self.assertNotIn("source deploy/pre-nereidforge/scripts/lib/publication.sh", workflow)
-        self.assertIn("pre_oras_resolve", workflow)
+        self.assertNotIn("pre_oras_resolve", workflow)
+        self.assertIn("dev_image_publication.py", workflow)
         self.assertNotIn("pre_publish_floating_chart", workflow)
         # The immutable helper stays reserved for release publication.
         self.assertNotIn("pre_publish_chart ", workflow)

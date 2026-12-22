@@ -16,16 +16,21 @@
 # Profile membership AND build specs are single-sourced in
 # builders/image-inventory.json ("profiles" and per-image "dev_build"). The
 # preflight job composes profile-filtered dynamic matrices through
-# scripts/lib/dev_build_matrix.py, so a rocm dispatch schedules exactly its
-# two rocm runner jobs instead of expanding every builder entry and
-# skipping all non-rocm jobs at the step level. The two application images
-# (nereidforge-backend/nereidforge-frontend) are unrelated to the hardware
-# builder matrices and are published exclusively by the backend-frontend
-# profile; no hardware profile builds or aliases them.
-# Every image uses an immutable 0.0.0-dev-<short-sha> identity. The floating
-# 0.0.0-dev tags are aliases of those verified manifests; no GitHub Release or
-# formal version is created. The independent pre-nereidforge-publish-dev
-# workflow owns the five supporting charts and the pre installer.
+# scripts/lib/dev_image_publication.py (which delegates membership/tiering to
+# scripts/lib/dev_build_matrix.py), so a rocm dispatch schedules exactly its
+# two rocm runner jobs instead of expanding every builder entry and skipping
+# all non-rocm jobs at the step level. Unchanged builder inputs reuse the
+# verified floating digest and promote it to the current publication tag.
+# The two application images (nereidforge-backend/nereidforge-frontend) keep
+# exact-SHA reuse because the frontend compiles VITE_APP_VERSION into its
+# bundle; they are published exclusively by backend-frontend.
+# Every image uses a protected 0.0.0-dev-<short-sha> identity. Forced refreshes
+# use an additional -r<run-id> source tag rather than moving the canonical SHA
+# tag. The floating 0.0.0-dev tags are aliases of the selected verified
+# manifests; no GitHub Release or formal version is created. Reused images
+# retain their actual source revision/version in OCI provenance. The
+# independent pre-nereidforge-publish-dev workflow owns the five supporting
+# charts and the pre installer.
 #
 # Development charts keep the rolling 0.0.0-dev identity inside Chart.yaml:
 # every profile publishes the same three floating NF charts through the shared
@@ -38,15 +43,15 @@
 # variable. Only a v* release tag pins the charts to an immutable bare SemVer
 # (publish-images.yml), where the revision stamp never runs.
 #
-# Image builds push only immutable tags. An existing immutable tag is reused,
-# never overwritten, and its source revision is checked before any build starts.
-# Final anonymous verification rechecks every image before any floating alias
-# moves. Dependent images start only after their base images exist. All selected
-# immutable images are anonymously verified before their floating aliases move,
-# and the chart gate runs only after that verification succeeds. Re-running an
-# interrupted publication therefore resumes missing artifacts without rewriting
-# existing ones. Registry errors and revision collisions fail closed. Pushes,
-# merges, and pull requests never trigger publication.
+# Image builds push only protected publication tags. Existing tags are never
+# overwritten; their fingerprints and source provenance are checked before any
+# build starts, and registry errors fail closed. Final anonymous verification
+# recomputes builder fingerprints, including NF dependency digests, before any
+# floating alias moves. Dependent images start only after their base images
+# exist. The chart gate runs only after every selected image and floating alias
+# passes verification. Re-running an interrupted publication resumes missing
+# artifacts without rewriting existing ones. Pushes, merges, and pull requests
+# never trigger publication.
 name: publish-dev
 
 on:
@@ -64,6 +69,11 @@ on:
           - cu
           - rocm
           - backend-frontend
+      force_rebuild:
+        description: Rebuild every selected image and refresh mutable upstream bases
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -78,15 +88,17 @@ concurrency:
 # them with trusted regional mirrors.
 jobs:
   preflight:
-    name: Derive identity and inventory existing immutable images
+    name: Derive identity and plan verified content reuse
     runs-on: ubuntu-latest
     outputs:
       immutable: ${{ steps.ver.outputs.immutable }}
+      publication_tag: ${{ steps.ver.outputs.publication_tag }}
       floating: ${{ steps.ver.outputs.floating }}
       image_profile: ${{ steps.ver.outputs.image_profile }}
       expected_count: ${{ steps.ver.outputs.expected_count }}
       selected: ${{ steps.inventory.outputs.selected }}
-      existing: ${{ steps.inventory.outputs.existing }}
+      existing: ${{ steps.matrix.outputs.existing }}
+      plan: ${{ steps.matrix.outputs.plan }}
       base_matrix: ${{ steps.matrix.outputs.base_matrix }}
       dependent_matrix: ${{ steps.matrix.outputs.dependent_matrix }}
     steps:
@@ -98,6 +110,7 @@ jobs:
         name: Derive immutable development identity
         env:
           IMAGE_PROFILE: ${{ inputs.image_profile }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
@@ -112,7 +125,16 @@ jobs:
             backend-frontend) expected_count=2 ;;
             *) echo "::error::Unsupported image profile: $IMAGE_PROFILE"; exit 2 ;;
           esac
-          echo "immutable=0.0.0-dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          immutable="0.0.0-dev-${GITHUB_SHA::7}"
+          publication_tag="$immutable"
+          if [[ "${FORCE_REBUILD:-false}" == true ]]; then
+            # The canonical SHA tag is immutable.  A forced refresh therefore
+            # gets a run-scoped source tag and leaves the old canonical digest
+            # available for rollback and for later provenance verification.
+            publication_tag="${immutable}-r${GITHUB_RUN_ID}"
+          fi
+          echo "immutable=$immutable" >> "$GITHUB_OUTPUT"
+          echo "publication_tag=$publication_tag" >> "$GITHUB_OUTPUT"
           echo "floating=0.0.0-dev" >> "$GITHUB_OUTPUT"
           echo "image_profile=$IMAGE_PROFILE" >> "$GITHUB_OUTPUT"
           echo "expected_count=$expected_count" >> "$GITHUB_OUTPUT"
@@ -128,16 +150,12 @@ jobs:
             --registry-config "$ORAS_REGISTRY_CONFIG" \
             --username "$GHCR_USERNAME" --password-stdin
       - id: inventory
-        name: Validate existing immutable tags before any image build
+        name: Select the requested image profile before content planning
         env:
-          IMMUTABLE: ${{ steps.ver.outputs.immutable }}
-          EXPECTED_REVISION: ${{ github.sha }}
           IMAGE_PROFILE: ${{ steps.ver.outputs.image_profile }}
           EXPECTED_COUNT: ${{ steps.ver.outputs.expected_count }}
-          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
         run: |
           set -euo pipefail
-          source scripts/lib/nf_publication.sh
           if [[ "$IMAGE_PROFILE" == backend-frontend ]]; then
             # Application-only publication must not even inventory builder tags.
             images=(nereidforge-backend nereidforge-frontend)
@@ -163,47 +181,6 @@ jobs:
             mapfile -t images <<< "$selected_images"
           fi
           test "${#images[@]}" -eq "$EXPECTED_COUNT"
-          existing=()
-          for name in "${images[@]}"; do
-            reference="ghcr.io/nereidai/${name}:${IMMUTABLE}"
-            if pre_oras_resolve "$reference"; then
-              manifest="${RUNNER_TEMP}/preflight-${name}.json"
-              _pre_oras manifest fetch "${reference}@${PRE_ORAS_DIGEST}" > "$manifest"
-              python3 - "$manifest" "$name" "$IMMUTABLE" "$EXPECTED_REVISION" <<'PY'
-          import json
-          import sys
-
-          with open(sys.argv[1], encoding="utf-8") as source:
-              annotations = json.load(source).get("annotations", {})
-          name, immutable, revision = sys.argv[2:]
-          actual_revision = annotations.get("org.opencontainers.image.revision")
-          actual_version = annotations.get("org.opencontainers.image.version")
-          if actual_revision != revision or actual_version != immutable:
-              raise SystemExit(
-                  f"immutable collision for {name}:{immutable}: "
-                  f"revision={actual_revision!r}, version={actual_version!r}; "
-                  f"expected revision={revision!r}, version={immutable!r}"
-              )
-          PY
-              echo "Reusing verified source without overwrite: $reference@$PRE_ORAS_DIGEST"
-              existing+=("$name")
-            else
-              status=$?
-              if [[ "$status" -eq 10 ]]; then
-                echo "Will publish missing immutable image: $reference"
-              else
-                echo "::error::Unable to inventory $reference; refusing to treat a registry error as absence"
-                exit 1
-              fi
-            fi
-          done
-          existing_json="$(python3 - "${existing[@]}" <<'PY'
-          import json
-          import sys
-          print(json.dumps(sys.argv[1:], separators=(",", ":")))
-          PY
-          )"
-          echo "existing=$existing_json" >> "$GITHUB_OUTPUT"
           selected_json="$(python3 - "${images[@]}" <<'PY'
           import json
           import sys
@@ -213,35 +190,28 @@ jobs:
           echo "selected=$selected_json" >> "$GITHUB_OUTPUT"
           echo "Selected $IMAGE_PROFILE image profile ($EXPECTED_COUNT images); the floating charts stay gated on the verified image aliases"
       - id: matrix
-        name: Compose profile-filtered base/dependent build matrices
+        name: Fingerprint inputs and plan verified digest reuse
         env:
+          IMMUTABLE: ${{ steps.ver.outputs.immutable }}
+          PUBLICATION_TAG: ${{ steps.ver.outputs.publication_tag }}
+          FLOATING: ${{ steps.ver.outputs.floating }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
           IMAGE_PROFILE: ${{ steps.ver.outputs.image_profile }}
+          EXPECTED_COUNT: ${{ steps.ver.outputs.expected_count }}
+          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
+          PLAN_FILE: ${{ runner.temp }}/dev-publication-plan.json
+          TORCH_CPU_INDEX: ${{ vars.TORCH_CPU_INDEX }}
+          TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX || 'https://download.pytorch.org/whl/xpu' }}
+          PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX || 'https://www.paddlepaddle.org.cn/packages/stable/cu129' }}
+          TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm7.2' }}
+          HF_ENDPOINT: ${{ vars.HF_ENDPOINT }}
         run: |
           set -euo pipefail
-          if [[ "$IMAGE_PROFILE" == backend-frontend ]]; then
-            # Application-only dispatch must not expand a single builder job.
-            for tier in base_matrix dependent_matrix; do
-              {
-                echo "${tier}<<MATRIX_EOF"
-                echo "[]"
-                echo "MATRIX_EOF"
-              } >> "$GITHUB_OUTPUT"
-            done
-          else
-            # The module validates the inventory and the build-arg vocabulary,
-            # then emits exactly the images the selected profile owns. An empty
-            # dependent tier (cu/rocm) is emitted as [] and the dependent job's
-            # own length guard turns it into a real skipped result; relying on
-            # matrix emptiness alone would make GitHub report the uncreated job
-            # as failure inside the needs context and mark the whole run red.
-            for tier in base dependent; do
-              {
-                echo "${tier}_matrix<<MATRIX_EOF"
-                python3 scripts/lib/dev_build_matrix.py "$IMAGE_PROFILE" "$tier"
-                echo "MATRIX_EOF"
-              } >> "$GITHUB_OUTPUT"
-            done
-          fi
+          # The planner hashes every context file, Dockerfile, platform and
+          # effective build arg, resolves mutable bases to digests, and only
+          # reuses a floating image carrying the matching fingerprint and a
+          # readable source immutable tag. Registry errors fail closed.
+          python3 scripts/lib/dev_image_publication.py plan "$IMAGE_PROFILE"
 
   publish-applications:
     # Keep application-only dispatch narrow: the full base/dependent matrices
@@ -275,7 +245,7 @@ jobs:
       - id: stamp
         name: Derive immutable build arguments and valid annotation levels
         env:
-          IMMUTABLE: ${{ needs.preflight.outputs.immutable }}
+          IMMUTABLE: ${{ needs.preflight.outputs.publication_tag }}
           EXTRA_BUILD_ARGS: ${{ matrix.build-args }}
           PLATFORMS: ${{ matrix.platforms }}
         run: bash scripts/stamp-dev-image.sh
@@ -306,12 +276,17 @@ jobs:
           sbom: false
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
-          tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.immutable }}
+          tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.publication_tag }}
 
   publish-base:
     name: Publish ${{ matrix.name }} immutable dev image
     needs: preflight
-    if: inputs.image_profile != 'backend-frontend'
+    # Content reuse can make every base entry disappear.  Treat an empty
+    # matrix as a deliberate skip instead of allowing GitHub to report an
+    # uncreated matrix job as failure.  The alias job accepts only this skip.
+    if: >-
+      inputs.image_profile != 'backend-frontend' &&
+      fromJSON(needs.preflight.outputs.base_matrix).length > 0
     runs-on: ubuntu-latest
     timeout-minutes: 240
     # Regional wheel-index variables are interpolated in this job-level env
@@ -338,9 +313,10 @@ jobs:
       - id: stamp
         name: Derive immutable build arguments and valid annotation levels
         env:
-          IMMUTABLE: ${{ needs.preflight.outputs.immutable }}
+          IMMUTABLE: ${{ needs.preflight.outputs.publication_tag }}
           EXTRA_BUILD_ARGS: ${{ matrix.build_args }}
           PLATFORMS: ${{ matrix.platforms }}
+          INPUT_FINGERPRINT: ${{ matrix.input_fingerprint || '' }}
         run: bash scripts/stamp-dev-image.sh
       - name: Free runner disk
         run: |
@@ -374,7 +350,7 @@ jobs:
           sbom: false
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
-          tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.immutable }}
+          tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.publication_tag }}
 
   publish-dependent:
     name: Publish ${{ matrix.name }} immutable dev image
@@ -384,11 +360,16 @@ jobs:
     # in the needs context, which fails the whole run even though nothing
     # actually failed (observed on the first rocm dispatch, run 47035917733).
     # Skipping through this job-level condition yields result=='skipped',
-    # which the alias-images job accepts. Every hardware profile owns base
-    # images, so publish-base needs no equivalent guard.
+    # which the alias-images job accepts. The base tier can likewise become
+    # empty when every base is reused, so publish-base has its own guard.
     if: >-
-      inputs.image_profile != 'backend-frontend' &&
-      fromJSON(needs.preflight.outputs.dependent_matrix).length > 0
+      ${{ always() &&
+          needs.preflight.result == 'success' &&
+          inputs.image_profile != 'backend-frontend' &&
+          fromJSON(needs.preflight.outputs.dependent_matrix).length > 0 &&
+          (needs.publish-base.result == 'success' ||
+           (needs.publish-base.result == 'skipped' &&
+            fromJSON(needs.preflight.outputs.base_matrix).length == 0)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     # Same vars passthrough as publish-base: dependent XPU images request
@@ -410,12 +391,39 @@ jobs:
         include: ${{ fromJSON(needs.preflight.outputs.dependent_matrix) }}
     steps:
       - uses: actions/checkout@v7
+      - uses: oras-project/setup-oras@v2
+        with:
+          version: 1.4.0
+      - name: Log in to GHCR with isolated ORAS configuration
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$ORAS_REGISTRY_CONFIG")"
+          printf '%s' "$GHCR_TOKEN" | oras login ghcr.io \
+            --registry-config "$ORAS_REGISTRY_CONFIG" \
+            --username "$GHCR_USERNAME" --password-stdin
+      - id: finalize
+        name: Resolve new NF base digests and finalize dependent fingerprint
+        env:
+          IMMUTABLE: ${{ needs.preflight.outputs.publication_tag }}
+          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
+          RESOLVED_BUILD_ARGS: ${{ matrix.build_args }}
+          TORCH_CPU_INDEX: ${{ vars.TORCH_CPU_INDEX }}
+          TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX || 'https://download.pytorch.org/whl/xpu' }}
+          PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX || 'https://www.paddlepaddle.org.cn/packages/stable/cu129' }}
+          TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm7.2' }}
+          HF_ENDPOINT: ${{ vars.HF_ENDPOINT }}
+        run: python3 scripts/lib/dev_image_publication.py finalize "${{ matrix.name }}"
       - id: stamp
         name: Derive immutable build arguments and valid annotation levels
         env:
-          IMMUTABLE: ${{ needs.preflight.outputs.immutable }}
-          EXTRA_BUILD_ARGS: ${{ matrix.build_args }}
+          IMMUTABLE: ${{ needs.preflight.outputs.publication_tag }}
+          EXTRA_BUILD_ARGS: ${{ steps.finalize.outputs.build_args }}
           PLATFORMS: ${{ matrix.platforms }}
+          INPUT_FINGERPRINT: ${{ steps.finalize.outputs.fingerprint }}
         run: bash scripts/stamp-dev-image.sh
       - name: Free runner disk
         run: |
@@ -444,7 +452,7 @@ jobs:
           sbom: false
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
-          tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.immutable }}
+          tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.publication_tag }}
 
   alias-images:
     name: Anonymously verify selected images and move floating aliases
@@ -461,9 +469,12 @@ jobs:
           ((inputs.image_profile == 'backend-frontend' &&
             needs.publish-applications.result == 'success') ||
            (inputs.image_profile != 'backend-frontend' &&
-            needs.publish-base.result == 'success' &&
+            (needs.publish-base.result == 'success' ||
+             (needs.publish-base.result == 'skipped' &&
+              fromJSON(needs.preflight.outputs.base_matrix).length == 0)) &&
             (needs.publish-dependent.result == 'success' ||
-             needs.publish-dependent.result == 'skipped'))) }}
+             (needs.publish-dependent.result == 'skipped' &&
+              fromJSON(needs.preflight.outputs.dependent_matrix).length == 0)))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
@@ -474,78 +485,21 @@ jobs:
       - uses: oras-project/setup-oras@v2
         with:
           version: 1.4.0
-      - name: Anonymously verify every immutable image and record its digest
+      - name: Anonymously verify publication and original source provenance
         env:
-          IMMUTABLE: ${{ needs.preflight.outputs.immutable }}
           EXPECTED_REVISION: ${{ github.sha }}
-          IMAGE_PROFILE: ${{ needs.preflight.outputs.image_profile }}
-          EXPECTED_COUNT: ${{ needs.preflight.outputs.expected_count }}
+          PLAN_JSON: ${{ needs.preflight.outputs.plan }}
           ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/anonymous/oras-config.json
+          PLAN_FILE: ${{ runner.temp }}/dev-publication-plan.json
           DIGEST_FILE: ${{ runner.temp }}/dev-image-digests.json
         run: |
           set -euo pipefail
           mkdir -p "$(dirname "$ORAS_REGISTRY_CONFIG")"
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          import subprocess
-
-          profile = os.environ["IMAGE_PROFILE"]
-          expected_count = int(os.environ["EXPECTED_COUNT"])
-          if profile == "backend-frontend":
-              # Application-only dispatch never reads the builder inventory.
-              images = ["nereidforge-backend", "nereidforge-frontend"]
-          else:
-              document = json.loads(
-                  Path("builders/image-inventory.json").read_text(encoding="utf-8")
-              )
-              profiles = document["profiles"]
-              if profile not in profiles:
-                  raise SystemExit(f"unsupported builder image profile: {profile!r}")
-              images = profiles[profile]
-          multi_arch = {
-              "nereidforge-backend", "nereidforge-frontend", "nf-runtime",
-              "trainer-torch-cpu", "trainer-convert", "trainer-convert-tf",
-              "train-optimizer", "train-evaluator",
-          }
-          assert len(images) == expected_count and len(set(images)) == expected_count
-          immutable = os.environ["IMMUTABLE"]
-          revision = os.environ["EXPECTED_REVISION"]
-          config = os.environ["ORAS_REGISTRY_CONFIG"]
-
-          def oras(arguments, reference):
-              result = subprocess.run(
-                  ["oras", *arguments, "--registry-config", config, reference],
-                  check=True, capture_output=True, text=True,
-              )
-              return result.stdout.strip()
-
-          digests = {}
-          for name in images:
-              repository = f"ghcr.io/nereidai/{name}"
-              reference = f"{repository}:{immutable}"
-              digest = oras(["resolve"], reference)
-              manifest = json.loads(oras(["manifest", "fetch"], reference))
-              annotations = manifest.get("annotations", {})
-              assert annotations.get("org.opencontainers.image.revision") == revision, (
-                  name, annotations.get("org.opencontainers.image.revision"), revision,
-              )
-              assert annotations.get("org.opencontainers.image.version") == immutable, (
-                  name, annotations.get("org.opencontainers.image.version"), immutable,
-              )
-              if name in multi_arch:
-                  platforms = {
-                      (item.get("platform", {}).get("os"), item.get("platform", {}).get("architecture"))
-                      for item in manifest.get("manifests", [])
-                  }
-                  assert ("linux", "amd64") in platforms and ("linux", "arm64") in platforms, (
-                      name, platforms,
-                  )
-              digests[name] = digest
-              print(f"anonymous immutable verified: {repository}:{immutable}@{digest}")
-          Path(os.environ["DIGEST_FILE"]).write_text(json.dumps(digests, indent=2) + "\n")
-          PY
+          printf '%s' "$PLAN_JSON" > "$PLAN_FILE"
+          # Reused digests intentionally retain their original revision and
+          # version.  The plan records and checks both the publication tag and
+          # the actual source tag instead of rewriting OCI provenance.
+          python3 scripts/lib/dev_image_publication.py verify
       - name: Log in to GHCR with isolated alias-publisher configuration
         env:
           GHCR_USERNAME: ${{ github.actor }}
@@ -571,10 +525,11 @@ jobs:
           done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' "$DIGEST_FILE")
       - name: Anonymously verify selected floating aliases against immutable digests
         env:
-          IMMUTABLE: ${{ needs.preflight.outputs.immutable }}
+          IMMUTABLE: ${{ needs.preflight.outputs.publication_tag }}
           FLOATING: ${{ needs.preflight.outputs.floating }}
           IMAGE_PROFILE: ${{ needs.preflight.outputs.image_profile }}
           EXPECTED_COUNT: ${{ needs.preflight.outputs.expected_count }}
+          PLAN_JSON: ${{ needs.preflight.outputs.plan }}
           ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/anonymous/oras-config.json
           DIGEST_FILE: ${{ runner.temp }}/dev-image-digests.json
         run: |
@@ -586,32 +541,35 @@ jobs:
           import subprocess
 
           digests = json.loads(Path(os.environ["DIGEST_FILE"]).read_text())
+          plan = json.loads(os.environ["PLAN_JSON"])
           assert len(digests) == int(os.environ["EXPECTED_COUNT"])
+          assert set(digests) == set(plan["selected"])
           config = os.environ["ORAS_REGISTRY_CONFIG"]
-          immutable = os.environ["IMMUTABLE"]
+          immutable = plan["publication_tag"]
           floating = os.environ["FLOATING"]
           profile = os.environ["IMAGE_PROFILE"]
           lines = [
               "# Copyright (C) 2026 NereidAI",
               "# SPDX-License-Identifier: Apache-2.0",
               f"# Image profile: {profile}",
-              "# Immutable image | floating image | shared OCI manifest digest",
+              "# Verified source tag | floating image | shared OCI manifest digest",
           ]
           for name, immutable_digest in sorted(digests.items()):
               repository = f"ghcr.io/nereidai/{name}"
+              source_tag = plan["images"][name]["source_tag"]
               result = subprocess.run(
                   ["oras", "resolve", "--registry-config", config, f"{repository}:{floating}"],
                   check=True, capture_output=True, text=True,
               )
               floating_digest = result.stdout.strip()
               assert floating_digest == immutable_digest, (name, floating_digest, immutable_digest)
-              lines.append(f"{repository}:{immutable} {repository}:{floating} {immutable_digest}")
+              lines.append(f"{repository}:{source_tag} {repository}:{floating} {immutable_digest}")
               print(f"anonymous floating verified: {repository}:{floating}@{floating_digest}")
           manifest = "\n".join(lines) + "\n"
           Path(os.environ["RUNNER_TEMP"], f"nereidforge-dev-images-{immutable}.txt").write_text(manifest)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               summary.write(f"## NF development images {immutable} ({profile})\n\n")
-              summary.write(f"All {len(digests)} selected immutable images and floating aliases passed anonymous digest verification.\n\n")
+              summary.write(f"All {len(digests)} selected source tags and floating aliases passed anonymous digest verification. Reused images keep their original OCI revision.\n\n")
               summary.write("```text\n" + manifest + "```\n")
           PY
 

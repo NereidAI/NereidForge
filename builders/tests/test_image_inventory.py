@@ -368,9 +368,10 @@ def test_publish_dev_workflow_uses_dynamic_profile_matrices() -> None:
 
     Static include lists made a narrow rocm dispatch schedule every builder
     job and skip almost all of them at the step level. Both hardware jobs now
-    consume the preflight dynamic matrices, and the only build-step gate is
-    the existing-image check; profile exclusion happens before any runner is
-    scheduled.
+    consume the preflight content-plan matrices, and the only build-step gate
+    is the verified-existing-image check; profile exclusion happens before any
+    runner is scheduled.  The planner still delegates inventory membership and
+    tiering to ``dev_build_matrix.py``.
     """
     document = _workflow("publish-dev.yml")
     jobs = document["jobs"]
@@ -379,7 +380,11 @@ def test_publish_dev_workflow_uses_dynamic_profile_matrices() -> None:
     matrix_step = next(
         step for step in jobs["preflight"]["steps"] if step.get("id") == "matrix"
     )
-    assert "scripts/lib/dev_build_matrix.py" in matrix_step["run"]
+    assert "scripts/lib/dev_image_publication.py plan" in matrix_step["run"]
+    planner_source = (ROOT / "scripts/lib/dev_image_publication.py").read_text(
+        encoding="utf-8"
+    )
+    assert "compose_matrices(document, profile)" in planner_source
 
     for job_name, output_name in (
         ("publish-base", "base_matrix"),
@@ -413,9 +418,13 @@ def test_publish_dev_workflow_uses_dynamic_profile_matrices() -> None:
         in dependent_if
     )
     assert "inputs.image_profile != 'backend-frontend'" in dependent_if
-    # publish-base needs no guard: every hardware profile owns base images
-    # and backend-frontend is already excluded by its profile condition.
-    assert ".length" not in jobs["publish-base"]["if"]
+    # Content reuse can empty the base tier too, so publish-base must skip
+    # explicitly rather than allowing GitHub to report an uncreated matrix as
+    # failure.  The dependent job accepts that skip only for an empty tier.
+    base_if = jobs["publish-base"]["if"]
+    assert "fromJSON(needs.preflight.outputs.base_matrix).length > 0" in base_if
+    assert "needs.publish-base.result == 'skipped'" in dependent_if
+    assert "fromJSON(needs.preflight.outputs.base_matrix).length == 0" in dependent_if
     # Fail-closed: the alias job must never accept an empty-matrix failure.
     assert "result == 'failure'" not in str(jobs["alias-images"]["if"])
 
