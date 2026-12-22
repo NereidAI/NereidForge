@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 """Self-contained regression tests for pre-NereidForge SeaweedFS S3 wiring."""

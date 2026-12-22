@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Per-component install hook: kustomize build the upstream target(s) keeping

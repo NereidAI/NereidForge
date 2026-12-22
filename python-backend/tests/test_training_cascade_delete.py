@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for training-job delete/stop cascading to the cluster.

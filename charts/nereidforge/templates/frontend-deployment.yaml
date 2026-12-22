@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 # Frontend Deployment for the consolidated NereidForge chart. The nginx SPA
 # image is distinct from the backend image, so it carries its own image block

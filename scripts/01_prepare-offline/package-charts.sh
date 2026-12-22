@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Preserve the legacy full-stack offline compatibility bundle by composing the

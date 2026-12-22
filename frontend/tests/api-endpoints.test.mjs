@@ -1,4 +1,4 @@
-// Copyright (C) 2026 YIQISOFT
+// Copyright (C) 2026 NereidAI
 // SPDX-License-Identifier: Apache-2.0
 
 // Verify browser API routes and the write-only import token handling contract.

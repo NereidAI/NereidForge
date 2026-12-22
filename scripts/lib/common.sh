@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # common.sh - Shared function library for all deployment scripts.

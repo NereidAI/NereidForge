@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # The PaddlePaddle dependency ceiling requires Python 3.11; callers may inject
@@ -9,10 +9,10 @@ ARG VERSION=0.0.0-dev
 ARG GIT_SHA=unknown
 ARG BUILD_DATE=""
 LABEL license='SPDX-License-Identifier: Apache-2.0' \
-      copyright='Copyright (c) 2026: YIQISOFT' \
+      copyright='Copyright (c) 2026: NereidAI' \
       org.opencontainers.image.title='ml-backend-custom' \
       org.opencontainers.image.description='Custom Label Studio ML backend runtime for NereidForge annotation workflows.' \
-      org.opencontainers.image.vendor='YIQISOFT' \
+      org.opencontainers.image.vendor='NereidAI' \
       org.opencontainers.image.licenses='Apache-2.0' \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${GIT_SHA}" \

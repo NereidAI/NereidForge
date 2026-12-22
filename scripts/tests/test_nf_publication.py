@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 """Offline tests for the application-owned OCI chart publication helper."""

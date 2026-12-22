@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # build-evaluator.sh builds the legacy evaluator from its tracked Dockerfile.

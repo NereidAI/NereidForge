@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 [build-system]
@@ -11,7 +11,7 @@ description = "NereidForge trainer SDK: job env, S3 artifacts, manifests and cap
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
-authors = [{ name = "YIQISOFT" }]
+authors = [{ name = "NereidAI" }]
 dynamic = ["version"]
 dependencies = ["boto3>=1.34"]
 

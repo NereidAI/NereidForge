@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Delegate individual builder-directory requests to the canonical Make targets.
