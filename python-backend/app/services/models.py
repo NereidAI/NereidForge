@@ -503,6 +503,9 @@ class ModelService:
         is not live and therefore does not prevent registry cleanup.
         """
         live_states = {"ready", "deploying", "terminating", "undeploy_failed"}
+        uncertain_presence_states = {
+            "present_ready", "present_not_ready", "unknown",
+        }
         blocking = []
         for version in versions:
             metadata = version.metadata_ or {}
@@ -510,6 +513,7 @@ class ModelService:
                 version.status in {"deployed", "deploying"}
                 or metadata.get("deployed") is True
                 or metadata.get("deploy_status") in live_states
+                or metadata.get("deploy_live_state") in uncertain_presence_states
             ):
                 blocking.append(version.version)
         if blocking:
@@ -759,7 +763,7 @@ class ModelService:
         return items, total
 
     def list_deployed(self, tenant_id: str) -> list[dict]:
-        """List deployed/deploying/failed inference services.
+        """List deployed, transitioning, failed and cancelled inference services.
 
         Base rows come from the local DB; live readiness, scheduler node,
         predictor image and rollout errors are enriched from the cluster via
@@ -774,7 +778,9 @@ class ModelService:
             .where(
                 and_(
                     ModelVersionORM.tenant_id == tenant_id,
-                    ModelVersionORM.status.in_(("deployed", "deploying", "deploy_failed")),
+                    ModelVersionORM.status.in_((
+                        "deployed", "deploying", "deploy_failed", "deploy_cancelled",
+                    )),
                 )
             )
             .order_by(ModelVersionORM.created_at.desc())
@@ -802,21 +808,43 @@ class ModelService:
             deploy_state = str(
                 meta.get("deploy_status") or ("ready" if meta.get("deployed") else "deploying")
             )
-            # Best-effort live view; when the cluster is unreachable trust the
-            # DB state instead of marking every service not-ready.
-            live = (
-                serving_reader.describe(service_name, ns)
-                if service_name and serving_reader.available
-                else {}
-            )
+            # Failed/cancelled rows need a confirmed 404: describe() alone
+            # collapses "absent" and "API unavailable" into the same empty
+            # readiness bundle. Other states keep the cheaper describe path.
+            observe_presence = deploy_state in {"cancelled", "failed"}
+            if service_name and serving_reader.available:
+                live = (
+                    serving_reader.observe(service_name, ns)
+                    if observe_presence
+                    else serving_reader.describe(service_name, ns)
+                )
+            else:
+                live = {}
             db_error = str(meta.get("deploy_error", "") or "")
             error = db_error or str(live.get("error", "") or "")
-            ready = deploy_state == "ready" and (not live or live.get("ready"))
+            ready = bool(live.get("ready")) or (deploy_state == "ready" and not live)
+            observed_state = str(live.get("state", "") or "")
+            if observed_state in {"absent", "present_ready", "present_not_ready", "unknown"}:
+                live_state = observed_state
+            elif live.get("presence") is False:
+                live_state = "absent"
+            elif live.get("presence") is None and live:
+                live_state = "unknown"
+            elif live.get("presence") is True:
+                live_state = "present_ready" if live.get("ready") else "present_not_ready"
+            elif observe_presence:
+                live_state = "unknown"
+            else:
+                live_state = ""
+            if observe_presence and live_state == "unknown":
+                # An unreadable object has no current readiness conclusion.
+                ready = None
             services.append({
                 "name": service_name,
                 "namespace": ns,
                 "state": deploy_state,
                 "ready": ready,
+                "live_state": live_state or None,
                 "url": f"http://{domain}".rstrip("/") if domain else "",
                 "domain": domain,
                 "runtime": runtime,
@@ -1112,25 +1140,36 @@ class ModelService:
     # Deployed Model Services list.
 
     def _get_version_row(
-        self, tenant_id: str, model_id: str, version: str
+        self, tenant_id: str, model_id: str, version: str, *, for_update: bool = False,
     ) -> Optional[ModelVersionORM]:
-        """Fetch a model version row (model_id + tenant + version)."""
-        return self.db.scalar(
-            select(ModelVersionORM).where(
-                and_(
-                    ModelVersionORM.model_id == model_id,
-                    ModelVersionORM.tenant_id == tenant_id,
-                    ModelVersionORM.version == version,
-                )
+        """Fetch a model version row, optionally locking its lifecycle transition.
+
+        Deployment and undeploy mutations use ``for_update`` so PostgreSQL
+        serializes their task-owner checks with the metadata write. The
+        population refresh prevents this session's identity map from hiding a
+        concurrent transition after waiting for the row lock.
+        """
+        statement = select(ModelVersionORM).where(
+            and_(
+                ModelVersionORM.model_id == model_id,
+                ModelVersionORM.tenant_id == tenant_id,
+                ModelVersionORM.version == version,
             )
         )
+        if for_update:
+            statement = statement.with_for_update().execution_options(
+                populate_existing=True,
+            )
+        return self.db.scalar(statement)
 
     def mark_deploying(
         self, tenant_id: str, model_id: str, version: str,
         service: str, runtime: str, domain: str, task_id: str,
     ) -> None:
         """Record that an async deploy task was enqueued for a version."""
-        v = self._get_version_row(tenant_id, model_id, version)
+        v = self._get_version_row(
+            tenant_id, model_id, version, for_update=True,
+        )
         if not v:
             return
         md = dict(v.metadata_ or {})
@@ -1144,21 +1183,57 @@ class ModelService:
             "domain": domain,
         })
         md.pop("deployed_at", None)
+        md.pop("deploy_live_state", None)
+        md.pop("deploy_ready", None)
         v.metadata_ = md
         v.status = "deploying"
         self.db.commit()
 
+    def _deploy_task_status(self, task_id: str) -> str:
+        """Read the current task state without the session's stale identity map.
+
+        The caller already holds the version lifecycle lock. Cancellation paths
+        follow the same version-to-task order, so this read closes the race
+        between the worker's final cancellation check and its Ready write.
+        """
+        from app.models.orm import AsyncTask
+
+        status = self.db.scalar(
+            select(AsyncTask.status)
+            .where(AsyncTask.id == task_id)
+            .execution_options(populate_existing=True)
+        )
+        return str(status or "")
+
     def mark_deployed(
         self, tenant_id: str, model_id: str, version: str,
-        service: str, runtime: str, domain: str,
-    ) -> None:
-        """Mark a model version as deployed (store service/runtime/domain in metadata)."""
+        service: str, runtime: str, domain: str, *, task_id: str = "",
+    ) -> bool:
+        """Mark the owning task's deployment ready unless a newer lifecycle won.
+
+        ``task_id`` fences a late worker result against a redeploy or an
+        undeploy that already marked the version terminating. Returns False
+        when the row no longer belongs to this deployment attempt.
+        """
         from datetime import datetime, timezone
 
-        v = self._get_version_row(tenant_id, model_id, version)
+        v = self._get_version_row(
+            tenant_id, model_id, version, for_update=bool(task_id),
+        )
         if not v:
-            return
+            return False
         md = dict(v.metadata_ or {})
+        current_task = str(md.get("deploy_task_id", "") or "")
+        # Every worker completion carries its task id. Exact ownership plus
+        # the nonterminal state prevents a late result from restoring readiness
+        # after cancellation, lease recovery, redeploy or confirmed undeploy.
+        if (
+            not task_id
+            or current_task != task_id
+            or md.get("deploy_status") != "deploying"
+            or self._deploy_task_status(task_id) in {"cancelled", "failed"}
+        ):
+            return False
         md.update({
             "deployed": True,
             "deploy_status": "ready",
@@ -1168,39 +1243,134 @@ class ModelService:
             "domain": domain,
             "deployed_at": md.get("deployed_at") or datetime.now(timezone.utc).isoformat(),
         })
+        md.pop("deploy_live_state", None)
+        md.pop("deploy_ready", None)
         v.metadata_ = md
         v.status = "deployed"
         self.db.commit()
+        return True
 
     def mark_deploy_failed(
-        self, tenant_id: str, model_id: str, version: str, error: str
+        self,
+        tenant_id: str,
+        model_id: str,
+        version: str,
+        error: str,
+        *,
+        task_id: str = "",
+        deployed: Optional[bool] = None,
+        live_state: str = "",
+        ready: Optional[bool] = None,
     ) -> None:
-        """Record an async deploy failure with its human-readable reason."""
-        v = self._get_version_row(tenant_id, model_id, version)
+        """Record a deploy failure without erasing uncertain live presence.
+
+        ``deployed`` and ``live_state`` come from reconciliation after the
+        rollout may have started. ``None`` leaves the prior flag intact for
+        failures before cluster mutation; an unknown Kubernetes read must not
+        be converted into a false "rolled back/deleted" claim. ``task_id``
+        fences a late worker exception against a newer deployment attempt.
+        """
+        v = self._get_version_row(
+            tenant_id, model_id, version, for_update=bool(task_id),
+        )
         if not v:
             return
         md = dict(v.metadata_ or {})
-        md["deployed"] = False
+        current_task = str(md.get("deploy_task_id", "") or "")
+        if task_id:
+            if current_task != task_id:
+                return
+            # Duplicate failure reconciliation may enrich an already-failed
+            # row, but success, cancellation and undeploy are terminal fences.
+            if md.get("deploy_status") not in {"deploying", "failed"}:
+                return
+            if self._deploy_task_status(task_id) == "cancelled":
+                return
+        elif md.get("deploy_status") in {
+            "ready", "cancelled", "terminating", "undeploy_failed",
+        }:
+            return
+        if deployed is not None:
+            md["deployed"] = deployed
+        if live_state:
+            md["deploy_live_state"] = live_state
+        if ready is not None:
+            md["deploy_ready"] = ready
         md["deploy_status"] = "failed"
         md["deploy_error"] = (error or "")[:2000]
         v.metadata_ = md
         v.status = "deploy_failed"
         self.db.commit()
 
-    def mark_undeployed(self, tenant_id: str, model_id: str, version: str) -> None:
-        """Clear a version's deployed status."""
-        v = self._get_version_row(tenant_id, model_id, version)
+    def mark_deploy_cancelled(
+        self,
+        tenant_id: str,
+        model_id: str,
+        version: str,
+        task_id: str,
+        error: str,
+        *,
+        deployed: bool,
+        live_state: str,
+        ready: Optional[bool] = None,
+    ) -> bool:
+        """Record cancellation and the observed rollout without deleting it.
+
+        Returns False when the version belongs to a newer deploy or an
+        undeploy transition already superseded this cancellation. In that
+        case the caller must not overwrite the newer lifecycle state.
+        """
+        v = self._get_version_row(tenant_id, model_id, version, for_update=True)
         if not v:
-            return
+            return False
         md = dict(v.metadata_ or {})
+        current_task = str(md.get("deploy_task_id", "") or "")
+        if current_task != task_id or md.get("deploy_status") != "deploying":
+            return False
+        md["deployed"] = deployed
+        md["deploy_live_state"] = live_state
+        if ready is None:
+            md.pop("deploy_ready", None)
+        else:
+            md["deploy_ready"] = ready
+        md["deploy_status"] = "cancelled"
+        md["deploy_error"] = (error or "")[:2000]
+        v.metadata_ = md
+        v.status = "deploy_cancelled"
+        self.db.commit()
+        return True
+
+    def mark_undeployed(
+        self, tenant_id: str, model_id: str, version: str, *, task_id: str,
+    ) -> bool:
+        """Clear a version only for the undeploy task that currently owns it.
+
+        The exact ``undeploy_task_id`` plus ``terminating`` state fences a
+        duplicate or delayed undeploy worker after another attempt completed
+        or a newer deployment started. Returns False without changing state
+        when this task no longer owns the transition.
+        """
+        v = self._get_version_row(
+            tenant_id, model_id, version, for_update=True,
+        )
+        if not v:
+            return False
+        md = dict(v.metadata_ or {})
+        if (
+            md.get("deploy_status") != "terminating"
+            or str(md.get("undeploy_task_id", "") or "") != task_id
+        ):
+            return False
         for key in (
             "deployed", "service", "domain", "deploy_status", "deploy_error",
             "deploy_task_id", "undeploy_task_id", "deployed_at",
+            "deploy_live_state", "deploy_ready",
         ):
             md.pop(key, None)
         v.metadata_ = md
         v.status = "ready"
         self.db.commit()
+        return True
 
     def mark_terminating(
         self, tenant_id: str, model_id: str, version: str, undeploy_task_id: str
@@ -1211,7 +1381,9 @@ class ModelService:
         deploy_status="terminating" until the worker confirms the live object
         is gone; this prevents DB/cluster divergence if the deletion fails.
         """
-        v = self._get_version_row(tenant_id, model_id, version)
+        v = self._get_version_row(
+            tenant_id, model_id, version, for_update=True,
+        )
         if not v:
             return
         md = dict(v.metadata_ or {})
@@ -1222,13 +1394,25 @@ class ModelService:
         self.db.commit()
 
     def mark_undeploy_failed(
-        self, tenant_id: str, model_id: str, version: str, error: str
-    ) -> None:
-        """Record that an undeploy could not be verified (service still present)."""
-        v = self._get_version_row(tenant_id, model_id, version)
+        self, tenant_id: str, model_id: str, version: str, error: str, *, task_id: str,
+    ) -> bool:
+        """Record undeploy failure only for the current terminating attempt.
+
+        Returns False for a stale task after a retry, completed undeploy, or
+        newer deployment, preventing its late error from replacing the
+        current lifecycle state.
+        """
+        v = self._get_version_row(
+            tenant_id, model_id, version, for_update=True,
+        )
         if not v:
-            return
+            return False
         md = dict(v.metadata_ or {})
+        if (
+            md.get("deploy_status") != "terminating"
+            or str(md.get("undeploy_task_id", "") or "") != task_id
+        ):
+            return False
         md["deployed"] = True
         md["deploy_status"] = "undeploy_failed"
         md["deploy_error"] = (error or "")[:2000]
@@ -1236,22 +1420,30 @@ class ModelService:
         v.metadata_ = md
         v.status = "deployed"
         self.db.commit()
+        return True
 
     def cancel_deploy_task(
         self, tenant_id: str, model_id: str, version: str
     ) -> bool:
         """Cancel a still-running model_deploy task for a version.
 
-        The worker checks the task state at stage boundaries (before/after the
-        long ONNX conversion) and skips the cluster deploy when it sees
-        "cancelled". Returns True when a live task was cancelled.
+        The worker re-reads this state with a fresh database session during
+        conversion/KFP/KServe waits, requests termination of only the active
+        run created by that task, and then reconciles the live InferenceService.
+        No deployment objects or model artifacts are deleted by cancellation.
+        Returns True when a live task was cancelled.
         """
         from app.models.orm import AsyncTask
 
-        v = self._get_version_row(tenant_id, model_id, version)
+        v = self._get_version_row(
+            tenant_id, model_id, version, for_update=True,
+        )
         if not v:
             return False
-        task_id = str((v.metadata_ or {}).get("deploy_task_id", "") or "")
+        md = dict(v.metadata_ or {})
+        if md.get("deploy_status") != "deploying":
+            return False
+        task_id = str(md.get("deploy_task_id", "") or "")
         if not task_id:
             return False
         t = self.db.get(AsyncTask, task_id)

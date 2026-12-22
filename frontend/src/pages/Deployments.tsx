@@ -40,8 +40,10 @@ const Deployments: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState('');
   const [searchInput, setSearchInput] = useState('');
   // Derive a stable status key per row for filtering.
-  const rowStatus = (r: DeployedService): 'ready' | 'error' | 'deploying' =>
-    r.ready ? 'ready' : r.error ? 'error' : 'deploying';
+  const rowStatus = (r: DeployedService): 'ready' | 'error' | 'deploying' | 'cancelled' =>
+    r.state === 'cancelled'
+      ? 'cancelled'
+      : r.ready ? 'ready' : r.error ? 'error' : 'deploying';
   const filteredServices = React.useMemo(() => {
     const needle = searchInput.trim().toLowerCase();
     return services.filter((r) =>
@@ -131,7 +133,10 @@ const Deployments: React.FC = () => {
 
   // Auto-refresh only while at least one service is deploying or not yet
   // ready; stops once every row is steady (ready/failed).
-  const hasBusyService = services.some((s) => s.state === 'deploying' || (!s.ready && !s.error));
+  const hasBusyService = services.some((s) => (
+    s.state === 'deploying'
+    || (!s.ready && !s.error && s.state !== 'cancelled' && s.state !== 'failed')
+  ));
   useEffect(() => {
     if (!hasBusyService) return;
     const timer = setInterval(load, 10000);
@@ -203,13 +208,15 @@ const Deployments: React.FC = () => {
       key: 'status',
       width: 100,
       render: (_: unknown, r: DeployedService) => (
-        r.ready
-          ? <Tag color="green">{t('pages.models.deployedReady')}</Tag>
-          : r.state === 'terminating'
-            ? <Tag color="blue">{t('pages.models.undeploying')}</Tag>
-            : r.error
-              ? <Tag color="red" title={r.error}>{t('pages.deployments.error')}</Tag>
-              : <Tag color="orange">{t('pages.models.deploying')}</Tag>
+        r.state === 'cancelled'
+          ? <Tag title={r.error}>{t('pages.models.deployCancelled')}</Tag>
+          : r.ready
+            ? <Tag color="green">{t('pages.models.deployedReady')}</Tag>
+            : r.state === 'terminating'
+              ? <Tag color="blue">{t('pages.models.undeploying')}</Tag>
+              : r.error
+                ? <Tag color="red" title={r.error}>{t('pages.deployments.error')}</Tag>
+                : <Tag color="orange">{t('pages.models.deploying')}</Tag>
       ),
     },
     { title: t('pages.deployments.service'), dataIndex: 'name', key: 'name', ellipsis: true },
@@ -288,6 +295,7 @@ const Deployments: React.FC = () => {
         filterOptions={[
           { value: 'ready', label: t('pages.models.deployedReady') },
           { value: 'deploying', label: t('pages.models.deploying') },
+          { value: 'cancelled', label: t('pages.models.deployCancelled') },
           { value: 'error', label: t('pages.deployments.error') },
         ]}
         searchPlaceholder={t('pages.deployments.searchByName')}

@@ -112,7 +112,13 @@ const Models: React.FC = () => {
   // Keep re-polling only while a displayed version is still deploying or the
   // created predictor is not yet ready; stops as soon as every row is steady.
   const hasBusyServing = Object.values(servingMap).some(
-    (s: any) => s?.state === 'deploying' || (s?.deployed && s.ready === false),
+    (s) => s?.state === 'deploying' || (
+      s?.state !== 'failed'
+      && s?.state !== 'cancelled'
+      && s?.state !== 'undeploy_failed'
+      && s?.deployed
+      && s.ready === false
+    ),
   );
   useEffect(() => {
     if (!selectedModel || !hasBusyServing) return;
@@ -845,6 +851,13 @@ const Models: React.FC = () => {
                     </Tooltip>
                   );
                 }
+                if (st.state === 'cancelled') {
+                  return (
+                    <Tooltip title={st.error || t('pages.models.deployCancelled')}>
+                      <Tag>{t('pages.models.deployCancelled')}</Tag>
+                    </Tooltip>
+                  );
+                }
                 if (st.state === 'deploying') {
                   return <Tag color="orange">{t('pages.models.deploying')}</Tag>;
                 }
@@ -894,6 +907,11 @@ const Models: React.FC = () => {
                   stRow?.deployed
                   || stRow?.state === 'deploying'
                   || stRow?.state === 'undeploy_failed'
+                  || (
+                    (stRow?.state === 'cancelled' || stRow?.state === 'failed')
+                    && stRow.live_state !== 'absent'
+                  )
+                  || (!stRow && record.status === 'deploy_cancelled')
                   || record.status === 'deployed'
                   || record.status === 'deploying'
                 );

@@ -71,6 +71,7 @@
 ## Deleting Registry Entries
 - Only the enabled local built-in `admin` in the `default` tenant with the current `admin` role can delete a model or one version; tenant admins, operators, and federated namesake accounts cannot.
 - Deleting a model removes all of its registry versions. Hub records are archived and NF records are removed, while S3 artifact bytes are retained. Deleting or cancelling an NFS import/version never deletes the administrator-owned source files.
+- Undeploy also stops a still-running deployment task and asks KFP to terminate only that task's run. Cancellation does not delete an InferenceService, model record, or S3/NFS artifact; it reports the last confirmed live state. `unknown` means Kubernetes could not be read and is not proof of absence. Use undeploy to remove the live service after reviewing that state.
 - Deployed, deploying, terminating, or failed-undeploy versions whose service still exists must be undeployed successfully first; a 409 response means no partial deletion occurred.
 
 ## FAQ

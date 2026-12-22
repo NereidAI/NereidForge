@@ -1087,6 +1087,23 @@ class DatasetService:
             t.params = strip_sensitive_task_params(t.params)
             self.db.commit()
 
+    def finish_cancelled_async_task(self, id: str, message: str) -> None:
+        """Record terminal detail and completion time on a cancelled task.
+
+        Cancellation APIs intentionally set status=``cancelled`` before the
+        worker stops. This method only enriches that terminal row; it never
+        resurrects a task or overwrites a completed/failed transition. Sensitive
+        parameters and worker ownership are removed as on every terminal task.
+        """
+        t = self.db.get(AsyncTask, id)
+        if t and t.status == "cancelled":
+            finished_at = now_utc()
+            t.error_message = (message or "task cancelled by user")[:4000]
+            t.completed_at = finished_at
+            t.updated_at = finished_at
+            t.params = strip_sensitive_task_params(t.params)
+            self.db.commit()
+
     def complete_async_task(self, id: str) -> None:
         """Mark an async task as completed (progress 100)."""
         t = self.db.get(AsyncTask, id)

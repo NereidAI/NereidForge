@@ -779,6 +779,7 @@ const zh: Translation = {
       copyEndpoint: '复制端点',
       deployed: '已部署到 KFP',
       deployFailed: '部署失败',
+      deployCancelled: '部署已取消',
       targetDevice: '目标设备',
       speedup: '加速比',
       uploadVersion: '上传版本',

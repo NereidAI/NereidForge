@@ -363,6 +363,10 @@ class ServingStatusResponse(OpenAIEndpointFields):
     domain: str
     state: Optional[str] = None
     ready: Optional[bool] = None
+    live_state: Optional[str] = Field(
+        default=None,
+        description="Confirmed InferenceService presence/readiness after cancellation or failure",
+    )
     error: Optional[str] = None
 
 
@@ -373,10 +377,14 @@ class DeployedServiceResponse(OpenAIEndpointFields):
 
     name: str
     namespace: str
-    ready: bool
+    ready: Optional[bool] = None
     url: str = ""
     domain: str = ""
     state: Optional[str] = None
+    live_state: Optional[str] = Field(
+        default=None,
+        description="Observed rollout presence: absent, present_ready, present_not_ready, or unknown",
+    )
     runtime: Optional[str] = None
     image: Optional[str] = None
     model_uri: Optional[str] = None
@@ -1764,10 +1772,16 @@ async def serving_status(model_name: str, version: str, request: Request, svc: S
     """Return lifecycle state, live readiness, and LLM endpoint discovery fields.
 
     States (version.status + metadata.deploy_status):
-      deploying     -> {deployed:false, state:"deploying"} (UI shows spinner)
-      deployed      -> {deployed:true, ready:<live KServe readiness>}
-      deploy_failed -> {deployed:false, state:"failed", error}
-      anything else -> {deployed:false}
+      deploying       -> {deployed:false, state:"deploying"} (UI shows spinner)
+      deployed        -> {deployed:true, ready:<live KServe readiness>}
+      deploy_failed   -> {state:"failed", error, live_state}
+      deploy_cancelled-> {state:"cancelled", error, live_state}
+      anything else   -> {deployed:false}
+
+    For failed/cancelled attempts ``deployed`` means the object was confirmed
+    present during the latest reconciliation; ``live_state`` distinguishes a
+    confirmed 404, a ready/not-ready object, and an unknown Kubernetes read.
+    Unknown presence must not be interpreted as proof of deletion.
     """
     from app.clients.k8s import serving_isvc_name, serving_reader
     from app.services.models import is_llm_deployment, openai_endpoint_info
@@ -1795,11 +1809,39 @@ async def serving_status(model_name: str, version: str, request: Request, svc: S
         return {**base, "deployed": False, "state": "deploying"}
     if meta.get("deploy_status") == "terminating":
         return {**base, "deployed": True, "state": "terminating"}
-    if status == "deploy_failed" or meta.get("deploy_status") == "failed":
-        return {
-            **base, "deployed": False, "state": "failed",
-            "error": str(meta.get("deploy_error", "") or ""),
+    terminal_state = ""
+    if status == "deploy_cancelled" or meta.get("deploy_status") == "cancelled":
+        terminal_state = "cancelled"
+    elif status == "deploy_failed" or meta.get("deploy_status") == "failed":
+        terminal_state = "failed"
+    if terminal_state:
+        # Report the current read on every refresh. An unavailable API yields
+        # live_state=unknown and omits readiness rather than presenting a stale
+        # Ready observation as if it were current.
+        deployed = meta.get("deployed") is True
+        ready = None
+        live_error = ""
+        if serving_reader.available:
+            live = await asyncio.to_thread(serving_reader.observe, is_name, ns)
+            observed_state = str(live.get("state", "") or "unknown")
+            live_state = observed_state or "unknown"
+            if observed_state in {"absent", "present_ready", "present_not_ready"}:
+                deployed = live.get("presence") is True
+                ready = bool(live.get("ready"))
+            else:
+                live_error = str(live.get("error", "") or "")
+        else:
+            live_state = "unknown"
+        result = {
+            **base,
+            "deployed": deployed,
+            "state": terminal_state,
+            "live_state": live_state,
+            "error": str(meta.get("deploy_error", "") or "") or live_error,
         }
+        if ready is not None:
+            result["ready"] = bool(ready)
+        return result
     # undeploy_failed: the service was never actually removed, so it stays
     # "deployed" with the verification error visible for a retry.
     if meta.get("deploy_status") == "undeploy_failed":

@@ -525,7 +525,8 @@ def test_worker_deploy_passes_nfs_export_and_skips_s3_listing(
             set_async_task_progress=lambda *_args: None,
             complete_async_task=lambda *_args: None,
         ),
-        models=types.SimpleNamespace(mark_deployed=lambda *_args: None),
+        models=types.SimpleNamespace(mark_deployed=lambda *_args, **_kwargs: None),
+        _check_deploy_cancellation=lambda _task_id, _run_id="": None,
     )
     params = {
         "tenant": "default",
