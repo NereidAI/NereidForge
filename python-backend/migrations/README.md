@@ -29,8 +29,17 @@ code; otherwise its pool queries will reference dropped columns.
   index fail and roll back the whole migration; resolve duplicates first.
 - The matching `.down.sql` drops the index and both lineage columns; pool rows
   and artifact bytes are otherwise left untouched.
+- `003_rpc_worker_leases.up.sql` creates the durable exclusive llama.cpp RPC
+  lease table and its owner-task index. Apply it before deploying backend code
+  that reserves managed Workers. `scale_started` distinguishes an NF-issued
+  zero-to-one scale from a pre-existing external replica so failed acquisition
+  never scales down an unowned Deployment. The additive table has no
+  foreign-key or data migration dependency on `001`/`002`. The down script drops
+  only lease records and never scales or deletes an RPC Deployment; roll back
+  the backend first.
 
 Always back up the database and test the migration in a non-production
-environment first. Both `002` scripts use one explicit transaction, and each
-`001` type change is a single atomic PostgreSQL DDL statement. Run one script per
+environment first. The `002` and `003` scripts each use one explicit
+transaction, and each `001` type change is a single atomic PostgreSQL DDL
+statement. Run one script per
 `psql` invocation with `ON_ERROR_STOP=1`; do not continue after an error.

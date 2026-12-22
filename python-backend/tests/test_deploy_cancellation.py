@@ -157,6 +157,102 @@ def test_submit_pipeline_checks_cancellation_with_owned_run_id(monkeypatch) -> N
     assert sleeps == [2.0]
 
 
+def test_submit_pipeline_records_run_before_wait_and_cancel(monkeypatch) -> None:
+    """The owner records the accepted run id before waiting or checking cancel."""
+
+    class _Client:
+        """Return one task-owned run without contacting a cluster."""
+
+        @staticmethod
+        def create_run_from_pipeline_package(**_kwargs):
+            """Simulate KFP accepting the submitted pipeline."""
+            return SimpleNamespace(run_id="run-recorded")
+
+        @staticmethod
+        def get_run(_run_id):
+            """Reject polling because cancellation interrupts before the wait."""
+            raise AssertionError("unexpected poll before cancellation check")
+
+    monkeypatch.setattr(cluster_ops, "_kfp_client", lambda: _Client())
+    monkeypatch.setattr(cluster_ops, "_pipeline_package", lambda _name: "/tmp/fake.yaml")
+    events: list[tuple[str, str]] = []
+
+    def on_submitted(run_id: str) -> None:
+        """Record the durable ownership hook invocation."""
+        events.append(("submitted", run_id))
+
+    def cancel_check(run_id: str) -> None:
+        """Interrupt immediately after proving submission hook order."""
+        events.append(("cancel", run_id))
+        raise AsyncTaskCancelled("stop requested")
+
+    with pytest.raises(AsyncTaskCancelled, match="stop requested"):
+        cluster_ops.submit_pipeline(
+            "deploy", {}, "deploy-run", on_submitted=on_submitted,
+            cancel_check=cancel_check,
+        )
+
+    assert events == [("submitted", "run-recorded"), ("cancel", "run-recorded")]
+
+
+def test_submit_pipeline_cancels_run_when_owner_record_fails(monkeypatch) -> None:
+    """An unrecorded creation run is terminated instead of left unfenced."""
+    from app.clients import kfp as kfp_mod
+
+    class _Client:
+        """Return one task-owned run without contacting a cluster."""
+
+        @staticmethod
+        def create_run_from_pipeline_package(**_kwargs):
+            """Simulate KFP accepting the submitted pipeline."""
+            return SimpleNamespace(run_id="run-unrecorded")
+
+    cancelled: list[str] = []
+
+    class _KFPClient:
+        """Record the REST termination call for the unrecorded run."""
+
+        def __init__(self, _cfg) -> None:
+            """Accept the config callback used by KFPClient."""
+
+        def cancel_run(self, run_id: str) -> None:
+            """Record the requested termination."""
+            cancelled.append(run_id)
+
+    monkeypatch.setattr(cluster_ops, "_kfp_client", lambda: _Client())
+    monkeypatch.setattr(cluster_ops, "_pipeline_package", lambda _name: "/tmp/fake.yaml")
+    monkeypatch.setattr(kfp_mod, "KFPClient", _KFPClient)
+
+    def fail_record(_run_id: str) -> None:
+        """Emulate a database failure persisting the run id."""
+        raise RuntimeError("lease record unavailable")
+
+    with pytest.raises(RuntimeError, match="lease record unavailable"):
+        cluster_ops.submit_pipeline(
+            "deploy", {}, "deploy-run", on_submitted=fail_record,
+        )
+
+    assert cancelled == ["run-unrecorded"]
+
+
+def test_cancellation_awaits_terminal_kfp_run_state(monkeypatch) -> None:
+    """Cancellation polls until the task-owned run can no longer apply."""
+    worker = Worker.__new__(Worker)
+    worker._task_cancelled = lambda _task_id: True
+    worker.kfp = SimpleNamespace(cancel_run=lambda _run_id: None)
+    states = iter([("RUNNING", ""), ("SUCCEEDED", "")])
+    monkeypatch.setattr(
+        "app.clients.cluster_ops.get_run_state", lambda _run_id: next(states),
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr("time.sleep", sleeps.append)
+
+    with pytest.raises(AsyncTaskCancelled, match="reached a terminal state"):
+        worker._check_deploy_cancellation("task-1", "run-owned")
+
+    assert sleeps == [2.0]
+
+
 def test_wait_until_ready_checks_cancellation_between_live_reads(monkeypatch) -> None:
     """The five-second readiness sleep also yields within two seconds."""
     reader = _reader()

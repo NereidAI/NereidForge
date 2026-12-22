@@ -1466,9 +1466,21 @@ paths:
         HuggingFace bundles deploy only through the NVIDIA-oriented vLLM path;
         AMD, Intel, and CPU HuggingFace serving are rejected as unvalidated.
         GGUF bundles deploy through llama.cpp RPC: the main predictor is CPU-only,
-        gpu_count remains 1, tensor_parallel_size is rejected, and at least one
-        externally managed rpc_servers endpoint is required. NF never creates RPC
-        Workers and does not verify their memory or model fit. max_model_len maps
+        gpu_count remains 1, tensor_parallel_size is rejected, and manual mode
+        requires at least one rpc_servers endpoint. rpc_selection=auto selects one
+        currently unleased NF-managed Worker from the enabled administrator
+        directory (rpc_servers must be empty) so deployers can either choose
+        specific configured nodes/Workers or let NF choose; if none is free the
+        request fails with 409 before task enqueue. Directory entries bound to an
+        existing Deployment are exclusively leased before task commit, scaled from
+        zero to one, and readiness-gated through their pre-existing Service. Unbound
+        endpoints remain externally managed. NF never creates Worker Pod templates
+        or verifies GPU memory/model fit. Managed deployment requires a confirmed
+        absent prior ISVC and predictor Pods; a busy endpoint or overlapping service
+        fails with 409 before task enqueue, and an uncertain absence fails with 503.
+        Failed/cancelled/undeployed consumers release their Workers only after the
+        ISVC and nonterminal predictor Pods are gone; scale-down retries durably.
+        max_model_len maps
         to vLLM --max-model-len or llama.cpp --ctx-size. NF validates resource
         quantities and single-node tensor-parallel layout, but does not verify
         VRAM/model fit. A successful vLLM response therefore includes warnings
@@ -1502,7 +1514,14 @@ paths:
           description: >-
             Version has no deployable artifact, registration/download-only artifact,
             NFS root without a serving PVC mapping, incompatible runtime or vendor,
-            invalid domain/resource quantity, or impossible tensor-parallel layout
+            invalid domain/resource quantity, impossible tensor-parallel layout,
+            invalid rpc_selection, or automatic RPC selection with no enabled
+            NF-managed Worker binding
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+        '403':
+          description: X-Tenant-Id conflicts with the verified tenant claims
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ModelUploadError' }
@@ -1512,7 +1531,66 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ModelUploadError' }
         '409':
-          description: A deployment or undeployment transition is already in progress
+          description: >-
+            A deployment/undeployment transition is already in progress, a selected
+            or auto-selected managed RPC Worker is leased by another task (or no
+            enabled managed Worker is free), or the previous predictor still exists
+            and must be undeployed before managed RPC rollout
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+        '503':
+          description: >-
+            Kubernetes could not confirm prior ISVC/Pod absence, so managed RPC
+            admission was refused without creating a deployment task
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+
+  /models/{model_name}/versions/{version}/undeploy:
+    post:
+      tags: [models]
+      summary: Undeploy a model version and verify live InferenceService removal
+      description: >-
+        Submits the KFP InferenceService and IngressRoute deletion without waiting,
+        cancels any still-running deployment task for the version, marks the version
+        terminating, and enqueues an asynchronous verification task. The version is
+        cleared only after the live InferenceService is confirmed absent. Managed
+        RPC Worker release is requested by that current terminating undeploy task
+        and remains gated by predictor-Pod absence and any in-flight creation-run
+        drain. The route uses verified tenant claims; a conflicting X-Tenant-Id
+        returns 403.
+      operationId: undeployModelVersion
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/ModelRef'
+        - in: path
+          name: version
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Undeployment submitted and verification task enqueued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VersionUndeployResponse' }
+        '403':
+          description: X-Tenant-Id conflicts with the verified tenant claims
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+        '404':
+          description: Model not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+        '409':
+          description: An undeployment is already in progress for this model version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+        '500':
+          description: The KFP undeploy pipeline could not be submitted
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ModelUploadError' }
@@ -2213,7 +2291,7 @@ components:
         GPU runtimes only; it must identify a ready, schedulable node with enough
         allocatable vendor devices, but free capacity and VRAM fit remain the
         scheduler/operator's responsibility. GGUF/llama.cpp RPC requires gpu=cpu,
-        gpu_count=1, no node or tensor_parallel_size, and one to 16 external
+        gpu_count=1, no node or tensor_parallel_size, and one to 16
         rpc_servers. vLLM and llama.cpp use CPU/memory defaults 8 and 32Gi; other
         runtimes retain gpu_count=1, reject node for CPU placement,
         tensor_parallel_size/max_model_len/rpc_servers, and use CPU/memory defaults
@@ -2271,12 +2349,28 @@ components:
           type: array
           maxItems: 16
           description: >-
-            Externally managed ggml-rpc Worker endpoints for GGUF/llama.cpp only.
-            Each item is literal DNS/IPv4 host:port or bracketed [IPv6]:port;
-            URLs, paths, shell syntax, duplicates, and empty values are rejected.
-            NF never creates or configures these Workers. The upstream RPC protocol
-            is unauthenticated and unencrypted, so use a trusted private network.
+            ggml-rpc Worker endpoints for GGUF/llama.cpp only. In manual mode
+            (default) at least one endpoint is required. Each item is literal
+            DNS/IPv4 host:port or bracketed [IPv6]:port; URLs, paths, shell syntax,
+            duplicates, and empty values are rejected. Must be empty when
+            rpc_selection is auto. An endpoint matching an administrator directory
+            entry with deployment_namespace/name is managed under an exclusive lease
+            and may only be acquired while its existing Deployment has zero desired
+            replicas. Other endpoints remain externally managed. NF never creates
+            Worker Pod templates. The upstream RPC protocol is unauthenticated and
+            unencrypted, so use a trusted private network.
           items: { type: string, example: worker-a.lan:50052 }
+        rpc_selection:
+          type: string
+          enum: [manual, auto]
+          default: manual
+          description: >-
+            GGUF/llama.cpp Worker selection mode. manual requires rpc_servers.
+            auto chooses one currently unleased NF-managed Worker from the enabled
+            administrator directory (deployment binding present and namespace in
+            serving.rpc_worker_namespaces), requires rpc_servers to be empty, and
+            returns 409 when no managed Worker is free. Ignored for non-GGUF
+            runtimes unless set to a non-manual value, which returns 400.
         domain:
           type: string
           description: >-
@@ -2312,6 +2406,15 @@ components:
             type: string
             enum: [vllm_vram_fit_not_verified]
         message: { type: string, example: deployment started }
+
+    VersionUndeployResponse:
+      type: object
+      required: [undeployed, service, run_id, task_id]
+      properties:
+        undeployed: { type: boolean, enum: [true] }
+        service: { type: string, description: Deterministic InferenceService name being removed }
+        run_id: { type: string, description: Task-owned KFP undeploy run id }
+        task_id: { type: string, description: Enqueued model_undeploy verification task id }
 
     OpenAIEndpointFields:
       type: object
@@ -2505,9 +2608,11 @@ components:
           type: array
           maxItems: 64
           description: >-
-            Administrator-maintained GGUF deployment suggestions. Replaces the
-            complete directory when supplied. Entries are not live discoveries,
-            health checks, or proof of GPU/model capacity.
+            Administrator-maintained GGUF endpoint directory. Replaces the complete
+            list when supplied. Entries are not live discoveries or proof of GPU/model
+            capacity. Optional Deployment bindings enable exclusive scale-only
+            lifecycle management and require the same namespace in the Helm
+            serving.rpc_worker_namespaces allowlist and RBAC.
           items: { $ref: '#/components/schemas/RpcWorkerDirectoryEntry' }
 
     RpcWorkerDirectoryEntry:
@@ -2529,6 +2634,28 @@ components:
           default: ''
           description: Optional descriptive node name; NF does not infer endpoint topology
           example: amd-9060xt
+        deployment_namespace:
+          type: string
+          maxLength: 63
+          default: ''
+          description: >-
+            Namespace of an existing administrator-owned Deployment. Must be set
+            together with deployment_name and listed in rpc_worker_namespaces.
+          example: llm-serving
+        deployment_name:
+          type: string
+          maxLength: 253
+          default: ''
+          description: >-
+            Existing Deployment whose replica count NF may scale. NF never creates
+            or modifies its Pod template. Empty means an unmanaged external Worker.
+          example: rpc-rx9060xt
+        service:
+          type: string
+          maxLength: 63
+          default: ''
+          description: Existing Service used for ready-Endpoint verification; defaults to deployment_name.
+          example: rpc-rx9060xt
 
     ComputeResourcesResponse:
       type: object

@@ -142,6 +142,7 @@ nereidforge:
       download_url_base: http://seaweedfs-s3.nereidforge.svc.cluster.local:8333
       ingress_class: traefik
       namespace: nereidforge
+      rpc_worker_namespaces: []
       model_s3_secret_name: seaweedfs-s3-credentials
       model_s3_access_key_key: accessKey
       model_s3_secret_key_key: secretKey

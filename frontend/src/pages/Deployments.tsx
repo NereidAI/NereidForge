@@ -111,6 +111,7 @@ const Deployments: React.FC = () => {
       tensor_parallel_size: undefined,
       max_model_len: undefined,
       rpc_servers: [],
+      rpc_selection: rpcWorkers.some(worker => !!worker.deployment_name) ? 'auto' : 'manual',
     });
   };
 
@@ -359,6 +360,7 @@ const Deployments: React.FC = () => {
                 tensor_parallel_size: undefined,
                 max_model_len: undefined,
                 rpc_servers: [],
+                rpc_selection: rpcWorkers.some(worker => !!worker.deployment_name) ? 'auto' : 'manual',
               })}
             />
           </Form.Item>

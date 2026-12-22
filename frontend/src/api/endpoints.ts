@@ -434,6 +434,7 @@ export const modelApi = {
     tensor_parallel_size?: number;
     max_model_len?: number;
     rpc_servers?: string[];
+    rpc_selection?: 'auto' | 'manual';
     domain?: string;
     model_uri?: string;
   }) => {
@@ -448,6 +449,7 @@ export const modelApi = {
       gpu_count: opts?.gpu_count ?? 1,
       ...(opts?.node ? { node: opts.node } : {}),
       rpc_servers: opts?.rpc_servers ?? [],
+      ...(opts?.rpc_selection ? { rpc_selection: opts.rpc_selection } : {}),
       ...(opts?.cpu_request ? { cpu_request: opts.cpu_request } : {}),
       ...(opts?.memory_request ? { memory_request: opts.memory_request } : {}),
       ...(opts?.tensor_parallel_size !== undefined
@@ -532,11 +534,14 @@ export interface ComputeResource {
   nodes?: ComputeNodeCapacity[];
 }
 
-/** RpcWorkerDirectoryEntry is an administrator-maintained GGUF endpoint suggestion. */
+/** RpcWorkerDirectoryEntry describes an optional endpoint and scale-only Deployment binding. */
 export interface RpcWorkerDirectoryEntry {
   endpoint: string;
   label?: string;
   node?: string;
+  deployment_namespace?: string;
+  deployment_name?: string;
+  service?: string;
 }
 
 /** GpuVendorCapacity reports the schedulable devices of one accelerator vendor. */

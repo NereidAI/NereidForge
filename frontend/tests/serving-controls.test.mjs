@@ -68,9 +68,17 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
     cpu_request: '8',
     memory_request: '32Gi',
     max_model_len: 8192,
+    rpc_selection: 'manual',
     rpc_servers: ['worker:50052'],
   });
   assert.equal(Object.hasOwn(gguf, 'tensor_parallel_size'), false);
+
+  const ggufAuto = buildServingDeployOptions({
+    rpc_selection: 'auto',
+    rpc_servers: ['stale:50052'],
+  }, 'llama-rpc');
+  assert.deepEqual(ggufAuto.rpc_servers, []);
+  assert.equal(ggufAuto.rpc_selection, 'auto');
 
   const vllm = buildServingDeployOptions({
     gpu: 'cpu', node: 'gpu-a', gpu_count: 2, tensor_parallel_size: 2,
@@ -80,6 +88,7 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
   assert.equal(vllm.gpu_count, 2);
   assert.equal(vllm.tensor_parallel_size, 2);
   assert.deepEqual(vllm.rpc_servers, []);
+  assert.equal(Object.hasOwn(vllm, 'rpc_selection'), false);
 
   const vision = buildServingDeployOptions({
     gpu: 'intel', gpu_count: 4, max_model_len: 1024,

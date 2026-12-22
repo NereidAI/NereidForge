@@ -22,6 +22,7 @@ from app.api.helpers import get_svc, require_platform_admin
 from app.api.routers.models import router
 from app.api.routers.system import router as system_router
 from app.clients.k8s import InferenceServiceSpec, K8sService
+from app.core.auth import Claims, require_auth
 from app.core.config import ModelNfsRootConfig, StorageConfig, config
 from app.services.model_import import (
     ModelImportError,
@@ -746,6 +747,36 @@ def test_nfs_kserve_deployment_requires_pvc_and_mounts_model_subpath(
             assert "/tmp/models/model/1/model.bin" in script
 
 
+def test_nfs_gguf_predictor_avoids_kserve_mms_agent_mount(nfs_library) -> None:
+    """llama.cpp uses custom containers so KServe cannot add a duplicate mount."""
+    spec = InferenceServiceSpec(
+        name="model-nfs-gguf",
+        namespace="nereidforge",
+        model_uri=_nfs_uri("qwen") + "/",
+        runtime_type="kserve-llama-cpp-rpc",
+        artifact_format="gguf",
+        gpu="cpu",
+        rpc_servers=["worker.lan:50052"],
+        model_files=["model-q4.gguf"],
+        model_primary_file="model-q4.gguf",
+        model_file_sizes={"model-q4.gguf": 7},
+        model_size_bytes=7,
+        nfs_server=nfs_library.root.server,
+        nfs_path="/srv/nfs/models/qwen",
+        nfs_pvc_claim="models-pvc",
+        nfs_sub_path="qwen",
+    )
+
+    predictor = K8sService("nereidforge")._isvc_manifest(spec)["spec"]["predictor"]
+
+    assert "model" not in predictor
+    container = predictor["containers"][0]
+    assert container["name"] == "kserve-container"
+    mounts = [item["mountPath"] for item in container["volumeMounts"]]
+    assert mounts.count("/mnt/models") == 1
+    assert _plain_env(container)["NF_MODEL_RELATIVE_PATH"] == "model-q4.gguf"
+
+
 class _NfsRouteModel:
     """Provide only the registry operations used by import and deploy routes."""
 
@@ -780,8 +811,10 @@ class _RouteDB:
         """Simulate a successful transaction commit."""
 
 
-def _route_client(model: _NfsRouteModel) -> tuple[TestClient, _RouteDB]:
-    """Mount the real model router with a minimal service dependency."""
+def _route_client(
+    model: _NfsRouteModel, tenant: str = "default",
+) -> tuple[TestClient, _RouteDB]:
+    """Mount the real model router with verified claims and minimal services."""
     app = FastAPI()
     app.include_router(router, prefix="/api/v1")
     db = _RouteDB()
@@ -790,6 +823,9 @@ def _route_client(model: _NfsRouteModel) -> tuple[TestClient, _RouteDB]:
         s3=types.SimpleNamespace(),
         db=db,
         admin=types.SimpleNamespace(get_system_config=lambda: {}),
+    )
+    app.dependency_overrides[require_auth] = lambda: Claims(
+        subject="tester", issuer="nereidforge", tenant_id=tenant, roles=["user"],
     )
     return TestClient(app), db
 
@@ -862,16 +898,17 @@ def test_nfs_deploy_route_requires_claim_mapping_then_enqueues(
         },
     }
     model = _NfsRouteModel(version)
-    client, db = _route_client(model)
+    other_client, other_db = _route_client(model, tenant="other")
 
-    denied = client.post(
+    denied = other_client.post(
         "/api/v1/models/demo/versions/nfs-onnx/deploy",
         json={"gpu": "cpu"},
         headers={"X-Tenant-Id": "other"},
     )
     assert denied.status_code == 400
-    assert db.tasks == []
+    assert other_db.tasks == []
 
+    client, db = _route_client(model)
     response = client.post(
         "/api/v1/models/demo/versions/nfs-onnx/deploy",
         json={"gpu": "cpu"},

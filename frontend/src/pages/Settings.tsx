@@ -23,11 +23,14 @@ interface NfsRootFormValues {
   mount_path: string;
 }
 
-/** External GGUF RPC Worker suggestion fields; no credentials are collected. */
+/** RPC endpoint suggestion and optional existing Deployment scale binding. */
 interface RpcWorkerFormValues {
   endpoint: string;
   label?: string;
   node?: string;
+  deployment_namespace?: string;
+  deployment_name?: string;
+  service?: string;
 }
 
 const Settings: React.FC = () => {
@@ -138,6 +141,9 @@ const Settings: React.FC = () => {
       endpoint: worker.endpoint.trim(),
       label: worker.label?.trim() || '',
       node: worker.node?.trim() || '',
+      deployment_namespace: worker.deployment_namespace?.trim() || '',
+      deployment_name: worker.deployment_name?.trim() || '',
+      service: worker.service?.trim() || '',
     }));
     saveSection({ model_rpc_workers: workers });
   };
@@ -317,12 +323,28 @@ const Settings: React.FC = () => {
                         <Form.Item name={[field.name, 'node']} label={t('pages.settings.rpcWorkers.node')}>
                           <Input placeholder="amd-9060xt" autoComplete="off" />
                         </Form.Item>
+                        <Form.Item
+                          name={[field.name, 'deployment_namespace']}
+                          label={t('pages.settings.rpcWorkers.deploymentNamespace')}
+                          extra={t('pages.settings.rpcWorkers.bindingHint')}
+                        >
+                          <Input placeholder="llm-serving" autoComplete="off" />
+                        </Form.Item>
+                        <Form.Item name={[field.name, 'deployment_name']} label={t('pages.settings.rpcWorkers.deploymentName')}>
+                          <Input placeholder="rpc-rx9060xt" autoComplete="off" />
+                        </Form.Item>
+                        <Form.Item name={[field.name, 'service']} label={t('pages.settings.rpcWorkers.service')}>
+                          <Input placeholder="rpc-rx9060xt" autoComplete="off" />
+                        </Form.Item>
                         <Button danger onClick={() => remove(field.name)}>
                           {t('pages.settings.rpcWorkers.remove')}
                         </Button>
                       </Card>
                     ))}
-                    <Button onClick={() => add({ endpoint: '', label: '', node: '' })}>
+                    <Button onClick={() => add({
+                      endpoint: '', label: '', node: '',
+                      deployment_namespace: '', deployment_name: '', service: '',
+                    })}>
                       {t('pages.settings.rpcWorkers.add')}
                     </Button>
                   </>

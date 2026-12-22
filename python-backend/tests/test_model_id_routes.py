@@ -27,6 +27,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.helpers import get_svc, require_platform_super_admin
 from app.api.routers.models import router
+from app.core.auth import Claims, require_auth
 from app.db.base import Base
 from app.models.orm import Model as ModelORM
 from app.services.models import ModelService
@@ -138,6 +139,9 @@ def _client(db: Session) -> tuple[TestClient, _SpyModels]:
         db=db,
     )
     app.dependency_overrides[require_platform_super_admin] = lambda: None
+    app.dependency_overrides[require_auth] = lambda: Claims(
+        subject="tester", issuer="nereidforge", tenant_id=TENANT, roles=["user"],
+    )
 
     @app.exception_handler(_Reached)
     async def _reached_handler(_request, exc: _Reached) -> JSONResponse:

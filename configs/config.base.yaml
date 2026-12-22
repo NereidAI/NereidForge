@@ -129,6 +129,9 @@ serving:
   # Deploy InferenceServices into the KF user namespace so they show up in
   # the KF UI KServe Endpoints page (models-web-app scopes by user ns).
   namespace: "nereidforge"
+  # Existing administrator-owned RPC Deployment namespaces allowed in the
+  # system-config directory. Empty keeps every RPC endpoint externally managed.
+  rpc_worker_namespaces: []
   download_url_base: "http://seaweedfs-s3.nereidforge.svc.cluster.local:8333"
   model_s3_secret_name: "seaweedfs-s3-credentials"
   model_s3_access_key_key: "accessKey"

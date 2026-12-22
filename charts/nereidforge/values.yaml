@@ -247,6 +247,12 @@ config:
 
   serving:
     namespace: "nereidforge"
+    # Namespaces containing existing administrator-owned RPC Deployments that
+    # model_rpc_workers may bind by endpoint. NF gets Deployment read plus scale
+    # update and Pod/Endpoint read in each namespace; it cannot edit Pod templates.
+    # Example: ["llm-serving"]. Tenant predictor namespaces still need the
+    # read-only ISVC/Pod Role/Binding supplied by their profile provisioning.
+    rpc_worker_namespaces: []
     download_url_base: "http://seaweedfs-s3.nereidforge.svc.cluster.local:8333"
     # Empty values inherit the shared s3.existingSecret and key names below.
     # Set these only when predictor pods must reference another existing

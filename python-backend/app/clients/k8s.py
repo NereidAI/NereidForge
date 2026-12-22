@@ -552,15 +552,20 @@ class K8sService:
         self,
         namespace: str = "nereidforge",
         cancel_check: Optional[Callable[[str], None]] = None,
+        on_creation_run: Optional[Callable[[str], None]] = None,
     ) -> None:
-        """Bind a namespace and an optional task-owned KFP cancellation hook.
+        """Bind a namespace and optional task-owned KFP run hooks.
 
-        The hook receives only the run id created by this service invocation.
-        Worker deployments use it to interrupt long waits and terminate that
-        exact conversion/rollout run; API-side services leave it unset.
+        The cancellation hook receives only the run id created by this service
+        invocation. Worker deployments use it to interrupt long waits and
+        terminate that exact conversion/rollout run. ``on_creation_run`` is
+        called right after the InferenceService apply run is accepted so the
+        Worker can persist its id as a durable lease fence. API-side services
+        leave both unset.
         """
         self.namespace = namespace
         self._cancel_check = cancel_check
+        self._on_creation_run = on_creation_run
 
     # -- manifest builders ---------------------------------------------------
 
@@ -986,16 +991,25 @@ class K8sService:
             **({"nodeSelector": node_selector} if node_selector else {}),
             **({"volumes": volumes} if volumes else {}),
         }
-        if is_llm:
+        if is_llama:
+            # KServe treats a non-HuggingFace ModelSpec without storageUri or
+            # storageSpec as a multi-model predictor and injects an agent plus
+            # an emptyDir mount at /mnt/models. That collides with our direct
+            # NFS/S3 model bundle mount, so llama.cpp uses an explicit custom
+            # predictor container to bypass ModelSpec detection.
+            predictor["containers"] = [{
+                "name": "kserve-container",
+                **container,
+            }]
+        elif is_vllm:
             # ModelSpec deliberately has no container name: KServe reserves the
             # runtime's "kserve-container" name and rejects it on model itself.
+            # HuggingFace ModelSpecs are exempt from MMS agent injection.
             predictor["model"] = {
                 "modelFormat": {
-                    "name": "gguf" if is_llama else "huggingface",
+                    "name": "huggingface",
                 },
-                "runtime": runtime_object_name(
-                    RUNTIME_LLAMA_CPP_RPC if is_llama else RUNTIME_VLLM
-                ),
+                "runtime": runtime_object_name(RUNTIME_VLLM),
                 "protocolVersion": "v1",
                 **container,
             }
@@ -1161,6 +1175,7 @@ class K8sService:
             timeout=timeout_minutes * 60 + 180,
             poll_interval=20,
             cancel_check=self._cancel_check,
+            on_submitted=self._on_creation_run,
         )
         return f"deployed via kfp run {run_id}"
 
@@ -1423,6 +1438,46 @@ class K8sServingReader:
         except Exception as e:  # noqa: BLE001 - reader must never raise
             log.warning("probe inferenceservice %s/%s failed: %s", ns, name, e)
         return None
+
+    def predictor_pods_present(self, name: str, ns: str) -> Optional[bool]:
+        """Return whether nonterminal predictor Pods still exist for an ISVC.
+
+        Succeeded and Failed Pods have no live RPC connection and do not block
+        release. Pending, Running, Unknown, and terminating Pods do block it:
+        in particular, a deleted ISVC can leave terminating Knative Pods whose
+        old predictor still owns a sequential RPC Worker. API failure returns
+        None, never False, so callers cannot release on uncertain absence.
+        """
+        if not self.available or self._core is None:
+            return None
+        try:
+            pods = self._core.list_namespaced_pod(
+                ns,
+                label_selector=(
+                    f"serving.kserve.io/inferenceservice={name},component=predictor"
+                ),
+                _request_timeout=30,
+            )
+        except Exception as e:  # noqa: BLE001 - tri-state read must degrade safely
+            log.warning("list predictor pods %s/%s failed: %s", ns, name, e)
+            return None
+        return any(
+            str(getattr(pod.status, "phase", "") or "") not in {"Succeeded", "Failed"}
+            for pod in (pods.items or [])
+        )
+
+    def predictor_consumer_presence(self, name: str, ns: str) -> Optional[bool]:
+        """Report whether an ISVC or any of its nonterminal Pods remains.
+
+        True means a consumer may still exist, False requires both a confirmed
+        ISVC 404 and a successful empty/terminal Pod list, and None means either
+        read was inconclusive. A scaled-to-zero ISVC still returns True because
+        Knative can create another predictor Pod on the next request.
+        """
+        presence = self.isvc_presence(name, ns)
+        if presence is not False:
+            return presence
+        return self.predictor_pods_present(name, ns)
 
     def namespace_exists(self, ns: str) -> Optional[bool]:
         """True/False for a namespace, None when the cluster API is unreachable."""

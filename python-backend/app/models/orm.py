@@ -1,7 +1,7 @@
 # Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
-"""ORM models mirroring the 13 tables defined in the Go schema (internal/store/schema.go)."""
+"""SQLAlchemy ORM models for NereidForge's PostgreSQL persistence schema."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -191,6 +191,55 @@ class ModelVersion(Base):
     artifacts: Mapped[list] = mapped_column(JSONB, default=list)
     created_by: Mapped[str] = mapped_column(String, default="")
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
+
+
+class RpcWorkerLease(Base):
+    """Exclusive ownership record for one serial llama.cpp RPC Deployment.
+
+    A row exists from API reservation until the owning predictor is gone and
+    the existing Deployment has been scaled to zero. Deployment coordinates
+    are copied from administrator configuration so later directory edits cannot
+    make reconciliation scale a different workload.
+    """
+
+    __tablename__ = "rpc_worker_leases"
+    __table_args__ = (
+        UniqueConstraint(
+            "deployment_namespace", "deployment_name",
+            name="uq_rpc_worker_lease_deployment",
+        ),
+        Index("idx_rpc_worker_leases_owner", "owner_task_id"),
+    )
+    endpoint: Mapped[str] = mapped_column(String, primary_key=True)
+    deployment_namespace: Mapped[str] = mapped_column(String, nullable=False)
+    deployment_name: Mapped[str] = mapped_column(String, nullable=False)
+    service_name: Mapped[str] = mapped_column(String, nullable=False)
+    owner_task_id: Mapped[str] = mapped_column(String, nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String, nullable=False)
+    model_id: Mapped[str] = mapped_column(String, nullable=False)
+    model_version: Mapped[str] = mapped_column(String, nullable=False)
+    isvc_namespace: Mapped[str] = mapped_column(String, nullable=False)
+    isvc_name: Mapped[str] = mapped_column(String, nullable=False)
+    state: Mapped[str] = mapped_column(String, default="reserved")
+    # True only after Kubernetes accepted NF's zero-to-one scale write. A false
+    # value makes release reconciliation read-only: a nonzero Deployment found
+    # during failed acquisition belongs to an external consumer, not this task.
+    scale_started: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, server_default=text("false"),
+    )
+    # Exact KFP run created for this task's InferenceService apply. Non-empty
+    # until the run is confirmed terminal, fencing release while an old Worker's
+    # apply could still create the predictor.
+    creation_run_id: Mapped[str] = mapped_column(
+        String, default="", nullable=False, server_default=text("''"),
+    )
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()"),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()"),
+    )
 
 
 class AsyncTask(Base):
