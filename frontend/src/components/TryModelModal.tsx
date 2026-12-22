@@ -42,7 +42,7 @@ const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, 
 /** TryModelModal configures and runs one artifact, then renders its normalized task result. */
 const TryModelModal: React.FC<Props> = ({ model, version, filePath, onClose }) => {
   const { t } = useTranslation();
-  const targetKey = `${model?.name || ''}/${version?.version || ''}/${filePath || ''}`;
+  const targetKey = `${model?.id || ''}/${version?.version || ''}/${filePath || ''}`;
   const [source, setSource] = useState<'dataset' | 'local'>('dataset');
   const [datasets, setDatasets] = useState<Dataset[]>([]);
   const [dsVersions, setDsVersions] = useState<DatasetVersion[]>([]);
@@ -108,7 +108,7 @@ const TryModelModal: React.FC<Props> = ({ model, version, filePath, onClose }) =
     setDsId(srcDataset || '');
     if (!model || !version) return;
     setSchemaLoading(true);
-    modelApi.getTrySchema(model.name, version.version, filePath || undefined)
+    modelApi.getTrySchema(model.id, version.version, filePath || undefined)
       .then((response) => {
         if (generation !== requestGeneration.current) return;
         setSchema(response.data);
@@ -296,7 +296,7 @@ const TryModelModal: React.FC<Props> = ({ model, version, filePath, onClose }) =
         const ext = dsPath.split('.').pop() || 'jpg';
         imageFile = new File([blob], dsPath.split('/').pop() || `image.${ext}`, { type: blob.type });
       }
-      const response = await modelApi.tryVersion(model.name, version.version, {
+      const response = await modelApi.tryVersion(model.id, version.version, {
         image: imageFile, conf, cam, artifactPath: filePath || undefined,
         decoderConfig, topK,
       });

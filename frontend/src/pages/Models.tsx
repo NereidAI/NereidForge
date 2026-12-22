@@ -82,9 +82,9 @@ const Models: React.FC = () => {
   // every displayed version. Deploy is async: conversion can take 5-10 min,
   // so statuses are re-polled while any version is still deploying.
   const fetchServingStatuses = React.useCallback(
-    async (modelName: string, vers: ModelVersion[]) => {
+    async (modelId: string, vers: ModelVersion[]) => {
       const results = await Promise.allSettled(
-        vers.map((v) => modelApi.servingStatus(modelName, v.version)),
+        vers.map((v) => modelApi.servingStatus(modelId, v.version)),
       );
       const map: Record<string, ServingStatus> = {};
       vers.forEach((v, i) => {
@@ -97,14 +97,14 @@ const Models: React.FC = () => {
   );
 
   // Server-side paginated version table for the opened model (fetch gated on
-  // the modal being open; the model name filter triggers reloads).
-  const versionsTable = useServerTable<ModelVersion, { name: string }>({
+  // the modal being open; the stable PG model ID triggers reloads).
+  const versionsTable = useServerTable<ModelVersion, { modelId: string }>({
     enabled: !!selectedModel,
-    filters: { name: selectedModel?.name ?? '' },
+    filters: { modelId: selectedModel?.id ?? '' },
     defaultPageSize: 10,
     list: async (params) => {
-      const res = await modelApi.getVersions(params.name, { page: params.page, page_size: params.page_size });
-      await fetchServingStatuses(params.name, res.data.items || []);
+      const res = await modelApi.getVersions(params.modelId, { page: params.page, page_size: params.page_size });
+      await fetchServingStatuses(params.modelId, res.data.items || []);
       return res;
     },
   });
@@ -117,7 +117,7 @@ const Models: React.FC = () => {
   useEffect(() => {
     if (!selectedModel || !hasBusyServing) return;
     const timer = setInterval(() => {
-      void fetchServingStatuses(selectedModel.name, versions);
+      void fetchServingStatuses(selectedModel.id, versions);
     }, 8000);
     return () => clearInterval(timer);
   }, [selectedModel, hasBusyServing, versions, fetchServingStatuses]);
@@ -128,7 +128,7 @@ const Models: React.FC = () => {
   const [importPreview, setImportPreview] = useState<ModelImportPreview | null>(null);
   const [importPreviewError, setImportPreviewError] = useState<string | null>(null);
   const [importPrimaryCandidates, setImportPrimaryCandidates] = useState<string[]>([]);
-  const [deployTarget, setDeployTarget] = useState<{ name: string; version: string } | null>(null);
+  const [deployTarget, setDeployTarget] = useState<{ modelId: string; version: string } | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [artifactCatalog, setArtifactCatalog] = useState<ArtifactFormatCatalog | null>(null);
   const [nfsRoots, setNfsRoots] = useState<ModelNfsRoot[]>([]);
@@ -171,9 +171,9 @@ const Models: React.FC = () => {
   // unmounting invalidates its late response so it cannot mutate the new form.
   const uploadSession = useRef(0);
   const uploadMounted = useRef(true);
-  const selectedModelName = selectedModel?.name || '';
-  const selectedModelNameRef = useRef(selectedModelName);
-  selectedModelNameRef.current = selectedModelName;
+  const selectedModelId = selectedModel?.id || '';
+  const selectedModelIdRef = useRef(selectedModelId);
+  selectedModelIdRef.current = selectedModelId;
   const acceptedArtifactSuffixes = artifactCatalog ? Array.from(new Set([
     ...artifactCatalog.formats.flatMap(format => format.extensions),
     ...artifactCatalog.archive_suffixes,
@@ -349,7 +349,7 @@ const Models: React.FC = () => {
     setImportPreviewError(null);
     try {
       const response = await modelApi.previewVersionImport(
-        selectedModel.name,
+        selectedModel.id,
         buildImportRequest(values),
       );
       if (sequence !== importPreviewSequence.current) return;
@@ -367,7 +367,7 @@ const Models: React.FC = () => {
 
   // pollImportTask follows the existing async-task endpoint. Completion is the
   // only point at which the new registry version is guaranteed to exist.
-  const pollImportTask = (taskId: string, modelName: string) => {
+  const pollImportTask = (taskId: string, modelId: string) => {
     const messageKey = `model-import-${taskId}`;
     let cancelled = false;
     let timer: number | undefined;
@@ -404,7 +404,7 @@ const Models: React.FC = () => {
         const task = response.data;
         if (task.status === 'completed') {
           finish('success', t('pages.models.importTaskCompleted'));
-          if (selectedModelNameRef.current === modelName) reloadVersions();
+          if (selectedModelIdRef.current === modelId) reloadVersions();
           loadModels();
           return;
         }
@@ -438,14 +438,14 @@ const Models: React.FC = () => {
       message.warning(t('pages.models.importPreviewRequired'));
       return;
     }
-    const modelName = selectedModel.name;
+    const modelId = selectedModel.id;
     const session = uploadSession.current;
     const isCurrentSession = () => (
       uploadMounted.current && session === uploadSession.current
     );
     setUploading(true);
     try {
-      const response = await modelApi.createVersionImport(modelName, {
+      const response = await modelApi.createVersionImport(modelId, {
         ...buildImportRequest(values, importPreview.resolved_revision),
         version: String(values.version || '').trim(),
         description: values.description || '',
@@ -458,7 +458,7 @@ const Models: React.FC = () => {
       if (!isCurrentSession()) return;
       closeUploadModal();
       message.success(t('pages.models.importTaskAccepted'));
-      pollImportTask(response.data.task_id, modelName);
+      pollImportTask(response.data.task_id, modelId);
     } catch (e: unknown) {
       if (!isCurrentSession()) return;
       // Never log the Axios error: its config.data contains the Hub token.
@@ -537,7 +537,7 @@ const Models: React.FC = () => {
         ...(values.primary_file?.trim() ? { primary_file: values.primary_file.trim() } : {}),
         ...(runtimeRequirements ? { runtime_requirements: runtimeRequirements } : {}),
       };
-      await modelApi.createVersion(selectedModel.name, {
+      await modelApi.createVersion(selectedModel.id, {
         version: values.version,
         description: values.description,
         files,
@@ -564,12 +564,14 @@ const Models: React.FC = () => {
   // Download model version artifact (authenticated streaming download).
   // With no filePath this streams the registered primary artifact; with one
   // it streams that specific sibling from the version's S3 artifact bundle.
-  const handleDownloadArtifact = async (modelName: string, version: string, filePath?: string) => {
+  const handleDownloadArtifact = async (
+    modelId: string, modelName: string, version: string, filePath?: string,
+  ) => {
     try {
       const token = useAuthStore.getState().accessToken;
       const tenant = useAuthStore.getState().tenantId;
       const qs = filePath ? `?path=${encodeURIComponent(filePath)}` : '';
-      const resp = await fetch(`/api/v1/models/${modelName}/versions/${version}/download${qs}`, {
+      const resp = await fetch(`/api/v1/models/${modelId}/versions/${version}/download${qs}`, {
         headers: { Authorization: token ? `Bearer ${token}` : '', 'X-Tenant-Id': tenant || 'default' },
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -622,9 +624,9 @@ const Models: React.FC = () => {
     setNetronUrl(`/netron/index.html?url=${encodeURIComponent(proxyUrl)}`);
   };
 
-  const handleDeploy = async (modelName: string, version: string) => {
+  const handleDeploy = async (modelId: string, version: string) => {
     deployForm.resetFields();
-    setDeployTarget({ name: modelName, version });
+    setDeployTarget({ modelId, version });
     // Load cluster compute resources (select based on available hardware)
     try {
       const res = await settingsApi.getComputeResources();
@@ -640,7 +642,7 @@ const Models: React.FC = () => {
     if (!deployTarget) return;
     setDeploying(true);
     try {
-      const response = await modelApi.deploy(deployTarget.name, deployTarget.version, 'kserve', {
+      const response = await modelApi.deploy(deployTarget.modelId, deployTarget.version, 'kserve', {
         runtime_type: values.runtime_type,
         ...buildServingDeployOptions(values, deployMode),
         domain: values.domain || undefined,
@@ -675,7 +677,7 @@ const Models: React.FC = () => {
     const key = `model:${record.id}`;
     setDeletingKey(key);
     try {
-      await modelApi.delete(record.name);
+      await modelApi.delete(record.id);
       message.success(t('pages.models.modelDeleted'));
       if (selectedModel?.id === record.id) setSelectedModel(null);
       loadModels();
@@ -691,7 +693,7 @@ const Models: React.FC = () => {
     const key = `version:${selectedModel.id}:${record.version}`;
     setDeletingKey(key);
     try {
-      await modelApi.deleteVersion(selectedModel.name, record.version);
+      await modelApi.deleteVersion(selectedModel.id, record.version);
       message.success(t('pages.models.versionDeleted'));
       setExpandedVersionKeys((current) => current.filter((item) => item !== record.version));
       reloadVersions();
@@ -912,7 +914,7 @@ const Models: React.FC = () => {
                       e.stopPropagation();
                       void (async () => {
                         try {
-                          await modelApi.undeploy(selectedModel?.name || '', record.version);
+                          await modelApi.undeploy(selectedModel?.id || '', record.version);
                           message.success(t('pages.models.undeployed'));
                           reloadVersions();
                         } catch {
@@ -936,7 +938,7 @@ const Models: React.FC = () => {
                     type="link"
                     size="small"
                     icon={<CloudServerOutlined />}
-                    onClick={(e) => { e.stopPropagation(); handleDeploy(selectedModel?.name || '', record.version); }}
+                    onClick={(e) => { e.stopPropagation(); handleDeploy(selectedModel?.id || '', record.version); }}
                   >
                     {t('pages.models.deployToKfp')}
                   </Button>
@@ -1014,6 +1016,7 @@ const Models: React.FC = () => {
             onExpandedRowsChange: (keys) => setExpandedVersionKeys(keys as string[]),
             expandedRowRender: (r: ModelVersion) => (
               <VersionFilesRow
+                modelId={selectedModel?.id || ''}
                 modelName={selectedModel?.name || ''}
                 version={r.version}
                 artifactCapabilities={r.metadata?.artifact_capabilities}
@@ -1577,7 +1580,7 @@ const Models: React.FC = () => {
 
       <EdgePackageModal
         open={!!packageTarget}
-        modelName={selectedModel?.name || ''}
+        modelId={selectedModel?.id || ''}
         version={packageTarget}
         onClose={() => setPackageTarget(null)}
       />
@@ -1598,24 +1601,25 @@ const Models: React.FC = () => {
 // which is the ONNX after deploy — the original .pt is a sibling). Per-file
 // artifact actions (Test with image / Visualize / Download) live here.
 const VersionFilesRow: React.FC<{
+  modelId: string;
   modelName: string;
   version: string;
   artifactCapabilities?: string[];
-  onDownload: (modelName: string, version: string, filePath: string) => void;
+  onDownload: (modelId: string, modelName: string, version: string, filePath: string) => void;
   onTry: (fileName: string) => void;
   onVisualize: (uri: string) => void;
-}> = ({ modelName, version, artifactCapabilities, onDownload, onTry, onVisualize }) => {
+}> = ({ modelId, modelName, version, artifactCapabilities, onDownload, onTry, onVisualize }) => {
   const { t } = useTranslation();
   const [files, setFiles] = useState<ModelVersionFile[] | null>(null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let alive = true;
-    modelApi.getVersionFiles(modelName, version)
+    modelApi.getVersionFiles(modelId, version)
       .then((res) => { if (alive) setFiles(res.data.files || []); })
       .catch(() => { if (alive) setFailed(true); });
     return () => { alive = false; };
-  }, [modelName, version]);
+  }, [modelId, version]);
 
   if (failed) return <span style={{ color: '#999' }}>{t('pages.models.versionFilesFailed')}</span>;
   if (!files) return <Spin size="small" />;
@@ -1645,7 +1649,7 @@ const VersionFilesRow: React.FC<{
                 {t('pages.models.visualize')}
               </Button>
             )}
-            <Button size="small" type="link" icon={<DownOutlined />} onClick={(e) => { e.stopPropagation(); onDownload(modelName, version, name); }}>
+            <Button size="small" type="link" icon={<DownOutlined />} onClick={(e) => { e.stopPropagation(); onDownload(modelId, modelName, version, name); }}>
               {t('pages.models.downloadArtifact')}
             </Button>
           </Space>
