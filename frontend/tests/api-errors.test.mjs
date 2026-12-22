@@ -1,4 +1,4 @@
-// Copyright (C) 2026 YIQISOFT
+// Copyright (C) 2026 NereidAI
 // SPDX-License-Identifier: Apache-2.0
 
 // Verify API validation errors are reduced to render-safe, secret-free text.

@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 """VideoRectangleModel - NOT SUPPORTED (YOLO/ultralytics removed due to AGPL-3.0).

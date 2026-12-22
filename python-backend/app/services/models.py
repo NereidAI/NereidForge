@@ -500,47 +500,66 @@ class ModelService:
                     ver["artifacts_count"] = n
 
     def get_model(self, tenant_id: str, ref: str) -> Optional[dict]:
-        """Get a model by id or name. Prefers the hub (source of truth); falls
-        back to PG when the hub is unreachable."""
+        """Get a model by tenant-scoped PG ID or by name.
+
+        Local ID/name rows are resolved before Hub so a stable UI reference can
+        never be reinterpreted as a global Hub name. A known PG ID belonging to
+        another tenant is denied instead of falling through to Hub. Hub-only
+        names remain supported for external callers; local rows are returned
+        when Hub is unreachable.
+        """
+        m = self.db.scalar(
+            select(ModelORM).where(
+                and_(ModelORM.tenant_id == tenant_id, ModelORM.id == ref)
+            )
+        )
+        if m is None:
+            m = self.db.scalar(
+                select(ModelORM).where(
+                    and_(ModelORM.tenant_id == tenant_id, ModelORM.name == ref)
+                )
+            )
+        if m is None and self.db.scalar(
+            select(ModelORM.id).where(ModelORM.id == ref)
+        ):
+            return None
         if self.hub and self.hub.enabled():
             try:
+                hub_name = m.name if m else ref
                 hub_models = self.hub.list_models_detailed()
-                for m in hub_models:
-                    if m["name"] == ref:
-                        pg = self._pg_model_by_name(tenant_id, m["name"])
+                for hub_model in hub_models:
+                    if hub_model["name"] == hub_name:
+                        pg = self._pg_model_by_name(tenant_id, hub_model["name"])
                         self._enrich_hub_versions(
-                            tenant_id, pg["id"] if pg else "", m["versions"],
+                            tenant_id, pg["id"] if pg else "", hub_model["versions"],
                         )
                         return {
-                            **m,
-                            "id": pg["id"] if pg else m["name"],
+                            **hub_model,
+                            "id": pg["id"] if pg else hub_model["name"],
                             "tenant_id": tenant_id,
                             "framework": pg["framework"] if pg else "",
                             "task_type": pg["task_type"] if pg else "",
                             "created_by": pg["created_by"] if pg else "",
                             "created_at": pg["created_at"] if pg else None,
                             "updated_at": pg["updated_at"] if pg else None,
-                            "versions": m["versions"],
+                            "versions": hub_model["versions"],
                         }
             except Exception:
                 pass
-        m = self.db.scalar(
-            select(ModelORM).where(
-                and_(
-                    ModelORM.tenant_id == tenant_id,
-                    (ModelORM.id == ref) | (ModelORM.name == ref),
-                )
-            )
-        )
         if not m:
             return None
         versions = self._versions_for(m.id, tenant_id)
         return _model_dict(m, versions)
 
     def update_model(self, tenant_id: str, id: str, patch: dict[str, Any]) -> Optional[dict]:
-        """Update model fields from a patch dict."""
+        """Update model fields by tenant-scoped PG ID or simple/raw model name."""
         m = self.db.scalar(
-            select(ModelORM).where(and_(ModelORM.id == id, ModelORM.tenant_id == tenant_id))
+            select(ModelORM).where(
+                and_(
+                    ModelORM.tenant_id == tenant_id,
+                    (ModelORM.id == id) | (ModelORM.name == id),
+                )
+            )
         )
         if not m:
             return None

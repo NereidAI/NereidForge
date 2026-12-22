@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Build and publish NereidForge production images and exactly four NF-owned
@@ -1062,7 +1062,7 @@ jobs:
             [[ "$name" == nereidforge-* && "$mode" == product ]]
           done
           {
-            echo '# Copyright (C) 2026 YIQISOFT'
+            echo '# Copyright (C) 2026 NereidAI'
             echo '# SPDX-License-Identifier: Apache-2.0'
             echo '# OCI reference | chart archive SHA-256 | appVersion'
           } > "$manifest"
@@ -1097,7 +1097,7 @@ jobs:
           RELEASE_TAG="$VERSION" JWT_SECRET=manifest-generation-unused \
             bash scripts/05_export-images.sh --manifest "$full_manifest"
           {
-            echo '# Copyright (C) 2026 YIQISOFT'
+            echo '# Copyright (C) 2026 NereidAI'
             echo '# SPDX-License-Identifier: Apache-2.0'
             echo '# Exactly 24 NF-owned image references; pre/upstream images are excluded.'
             grep '^ghcr.io/nereidai/' "$full_manifest"

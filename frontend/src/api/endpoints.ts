@@ -303,7 +303,8 @@ export const evaluationApi = {
   downloadUrl: (id: string) => `/api/v1/evaluation/jobs/${id}/download`,
 };
 
-// Model endpoints
+// Model endpoints. Model path arguments are PG IDs: display names may contain
+// '/' and must remain in request bodies or labels rather than URL path segments.
 export const modelApi = {
   list: (params?: { page?: number; page_size?: number; framework?: string; task_type?: string; search?: string }) =>
     apiClient.get<PaginatedResponse<Model>>('/models', withParams(params)),
@@ -407,15 +408,15 @@ export const modelApi = {
   // previewVersionImport resolves the revision and validates the complete
   // manifest without copying bytes. Provider/S3/NFS listing can exceed the
   // normal JSON timeout, so both import calls use a bounded five-minute window.
-  previewVersionImport: (modelName: string, data: ModelImportRequest) =>
-    apiClient.post<ModelImportPreview>(`/models/${modelName}/version-imports/preview`, data, {
+  previewVersionImport: (modelId: string, data: ModelImportRequest) =>
+    apiClient.post<ModelImportPreview>(`/models/${modelId}/version-imports/preview`, data, {
       timeout: 300_000,
     }),
   // createVersionImport revalidates the pinned manifest, hands the Hub token
   // to backend encryption, and returns HTTP 202 plus the async task id.
   // Callers must never log the token or copy it into registry metadata.
-  createVersionImport: (modelName: string, data: ModelImportCreateRequest) =>
-    apiClient.post<ModelImportTask>(`/models/${modelName}/version-imports`, data, {
+  createVersionImport: (modelId: string, data: ModelImportCreateRequest) =>
+    apiClient.post<ModelImportTask>(`/models/${modelId}/version-imports`, data, {
       timeout: 300_000,
     }),
   // deploy is fully async: it enqueues a model_deploy worker task (ONNX

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 set -euo pipefail
@@ -51,7 +51,7 @@ fi
   printf '%s:org.opencontainers.image.source=https://github.com/NereidAI/NereidForge\n' "$annotation_levels"
   printf '%s:org.opencontainers.image.version=%s\n' "$annotation_levels" "$IMMUTABLE"
   printf '%s:org.opencontainers.image.revision=%s\n' "$annotation_levels" "$GITHUB_SHA"
-  printf '%s:org.opencontainers.image.vendor=YIQISOFT\n' "$annotation_levels"
+  printf '%s:org.opencontainers.image.vendor=NereidAI\n' "$annotation_levels"
   printf '%s:org.opencontainers.image.licenses=Apache-2.0\n' "$annotation_levels"
   echo "ANNOTATIONS_EOF"
 } >> "$GITHUB_OUTPUT"

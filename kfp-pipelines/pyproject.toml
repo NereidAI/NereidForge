@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 # KFP pipeline package requirements and development-tool configuration.
 [project]
@@ -7,7 +7,7 @@ version = "0.1.0"
 description = "KFP v2 Pipelines for NereidForge ML Platform"
 readme = "README.md"
 license = { text = "Apache-2.0" }
-authors = [{ name = "YIQISOFT" }]
+authors = [{ name = "NereidAI" }]
 requires-python = ">=3.14"
 dependencies = [
     "kfp>=2.8.0",

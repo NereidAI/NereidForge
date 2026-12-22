@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Scoped NereidForge development publication (root treaty §19.5). An explicit
@@ -592,7 +592,7 @@ jobs:
           floating = os.environ["FLOATING"]
           profile = os.environ["IMAGE_PROFILE"]
           lines = [
-              "# Copyright (C) 2026 YIQISOFT",
+              "# Copyright (C) 2026 NereidAI",
               "# SPDX-License-Identifier: Apache-2.0",
               f"# Image profile: {profile}",
               "# Immutable image | floating image | shared OCI manifest digest",

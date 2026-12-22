@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Deprecated local-only compatibility path: build a repository-shaped online
@@ -77,7 +77,7 @@ verify_product_versions "$TREE"
 
 SOURCE_COMMIT="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || printf 'unknown')"
 cat > "$TREE/release.env" <<EOF
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 # Generated installer metadata; this file is never tracked in the source tree.
 RELEASE_TAG=$VERSION

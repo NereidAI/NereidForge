@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Build and independently reparse a versioned ONLINE source installer. This
@@ -77,7 +77,7 @@ if [[ -e "$TREE/.git" || -e "$TREE/scripts/00_deploy-all.sh" || \
 fi
 
 cat > "$TREE/release.env" <<EOF
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 # Generated pre-NereidForge installer metadata; never tracked in source.
 PRE_RELEASE_TAG=$VERSION

@@ -1190,12 +1190,12 @@ async def create_model_version_import(
     svc.db.commit()
     log.info(
         "model import enqueued: task=%s model=%s version=%s source=%s revision=%s",
-        task_id, model_name, version, req.source, snapshot.resolved_revision,
+        task_id, model["name"], version, req.source, snapshot.resolved_revision,
     )
     return {
         "task_id": task_id,
         "status": "pending",
-        "model_name": model_name,
+        "model_name": model["name"],
         "version": version,
         "source": req.source,
         "resolved_revision": snapshot.resolved_revision,
@@ -1272,7 +1272,7 @@ async def list_model_version_files(model_name: str, version: str, request: Reque
     files = svc.model.list_version_files(tenant, m["id"], version)
     if files is None:
         raise not_found()
-    return {"model_name": model_name, "version": version, "files": files, "total": len(files)}
+    return {"model_name": m["name"], "version": version, "files": files, "total": len(files)}
 
 
 @router.get("/models/{model_name}/versions/{version}/download")
@@ -1423,7 +1423,7 @@ async def download_model_package(
         data = svc.s3.read_object(svc.s3.s3_uri_to_filer_path(uri))
     except Exception as e:  # noqa: BLE001
         raise error(404, f"package object is missing in object storage: {e}")
-    fname = uri.rstrip("/").rsplit("/", 1)[-1] or f"{model_name}-{version}-{precision}.tar.gz"
+    fname = uri.rstrip("/").rsplit("/", 1)[-1] or f"{m['name']}-{version}-{precision}.tar.gz"
     return StreamingResponse(
         io.BytesIO(data),
         media_type="application/gzip",
@@ -1560,12 +1560,12 @@ async def deploy_model_version(
     from app.models.orm import AsyncTask
 
     log = logging.getLogger("app.deploy")
-    log.info("deploy enqueue: model=%s version=%s runtime=%s", model_name, version, req.runtime_type)
 
     tenant = request.headers.get("X-Tenant-Id", "default")
     m = svc.model.get_model(tenant, model_name)
     if not m:
         raise not_found()
+    log.info("deploy enqueue: model=%s version=%s runtime=%s", m["name"], version, req.runtime_type)
     v = svc.model.get_version(tenant, m["id"], version)
     if not v:
         # The model may exist only in the hub without a PG artifact record;
@@ -1607,7 +1607,7 @@ async def deploy_model_version(
             md.get("onnx_uri", "") or md.get("weights_uri", "") or v.get("file_path", "")
         )
     if not model_uri:
-        log.error("deploy failed: no artifact found for model=%s version=%s metadata=%s", model_name, version, md)
+        log.error("deploy failed: no artifact found for model=%s version=%s metadata=%s", m["name"], version, md)
         raise error(400, "model has no deployable artifact (onnx/pt/HuggingFace/GGUF)")
     log.info("deploy: model_uri=%s", model_uri)
 
@@ -1781,7 +1781,7 @@ async def deploy_model_version(
     task_params = {
         "tenant": tenant,
         "model_id": m["id"],
-        "model_name": model_name,
+        "model_name": m["name"],
         "version": version,
         "model_uri": model_uri,
         "nfs_uri": nfs_uri,

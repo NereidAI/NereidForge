@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Optimizer image: ONNX quantization (int8 dynamic/static, fp16), graph opt,
@@ -16,10 +16,10 @@ ARG VERSION=0.0.0-dev
 ARG GIT_SHA=unknown
 ARG BUILD_DATE=""
 LABEL license='SPDX-License-Identifier: Apache-2.0' \
-      copyright='Copyright (c) 2026: YIQISOFT' \
+      copyright='Copyright (c) 2026: NereidAI' \
       org.opencontainers.image.title='train-optimizer' \
       org.opencontainers.image.description='ONNX quantization and OpenVINO optimization for NereidForge pipelines.' \
-      org.opencontainers.image.vendor='YIQISOFT' \
+      org.opencontainers.image.vendor='NereidAI' \
       org.opencontainers.image.licenses='Apache-2.0' \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${GIT_SHA}" \

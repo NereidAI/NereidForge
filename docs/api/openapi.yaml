@@ -988,6 +988,61 @@ paths:
               schema: { $ref: '#/components/schemas/ModelServingRuntimeList' }
 
   /models/{model_name}:
+    get:
+      tags: [models]
+      summary: Get a model by stable ID or compatible simple name
+      description: >-
+        Resolves a tenant-scoped NF model ID first, then a simple display name.
+        A known model ID from another tenant is not exposed through the Hub
+        fallback. Slash-containing display names must be addressed by ID.
+      operationId: getModel
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/ModelRef'
+      responses:
+        '200':
+          description: Model with its current version summaries
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelSummary' }
+        '404':
+          description: Tenant model not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelDeleteErrorResponse' }
+    patch:
+      tags: [models]
+      summary: Update model metadata by ID or compatible simple name
+      operationId: updateModel
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/ModelRef'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string }
+                framework: { type: string }
+                task_type: { type: string }
+      responses:
+        '200':
+          description: Updated model
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelSummary' }
+        '404':
+          description: Tenant model not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelDeleteErrorResponse' }
     delete:
       tags: [models]
       summary: Delete a model and all of its registry versions
@@ -1003,10 +1058,7 @@ paths:
         - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
       responses:
         '200':
           description: Registry model deleted; artifact bytes retained
@@ -1043,10 +1095,7 @@ paths:
         - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
         - in: query
           name: page
           schema: { type: integer, minimum: 1, default: 1 }
@@ -1078,10 +1127,7 @@ paths:
       operationId: createModelVersion
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
       requestBody:
         required: true
         content:
@@ -1145,10 +1191,7 @@ paths:
       operationId: previewModelVersionImport
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
       requestBody:
         required: true
         content:
@@ -1200,10 +1243,7 @@ paths:
       operationId: createModelVersionImport
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
       requestBody:
         required: true
         content:
@@ -1247,10 +1287,7 @@ paths:
         - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
         - in: path
           name: version
           required: true
@@ -1276,10 +1313,7 @@ paths:
         - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
         - in: path
           name: version
           required: true
@@ -1325,10 +1359,7 @@ paths:
         - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
         - in: path
           name: version
           required: true
@@ -1356,10 +1387,7 @@ paths:
         - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
         - in: path
           name: version
           required: true
@@ -1408,10 +1436,7 @@ paths:
       operationId: deployModelVersion
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
         - in: path
           name: version
           required: true
@@ -1460,10 +1485,7 @@ paths:
       operationId: getModelVersionServingStatus
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
         - in: path
           name: version
           required: true
@@ -1491,10 +1513,7 @@ paths:
         output semantics.
       operationId: inspectModelTrial
       parameters:
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
         - in: path
           name: version
           required: true
@@ -1530,10 +1549,7 @@ paths:
         semantics from tensor rank or shape.
       operationId: runModelTrial
       parameters:
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
         - in: path
           name: version
           required: true
@@ -1584,10 +1600,7 @@ paths:
       summary: Download an artifact (presigned URL)
       operationId: downloadArtifact
       parameters:
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
         - in: path
           name: version
           required: true
@@ -1620,10 +1633,7 @@ paths:
         - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
         - in: path
           name: version
           required: true
@@ -1650,10 +1660,7 @@ paths:
         - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/TenantId'
-        - in: path
-          name: model_name
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ModelRef'
         - in: path
           name: version
           required: true
@@ -1758,6 +1765,15 @@ components:
       name: job_id
       in: path
       required: true
+      schema: { type: string }
+    ModelRef:
+      name: model_name
+      in: path
+      required: true
+      description: >-
+        Stable tenant-scoped NF model ID is recommended for all UI and API calls.
+        A simple display name remains accepted for compatibility. A display name
+        containing '/' cannot occupy one URL path segment; callers must use its ID.
       schema: { type: string }
 
   responses:

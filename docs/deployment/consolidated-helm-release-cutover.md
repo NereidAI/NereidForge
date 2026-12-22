@@ -1,4 +1,4 @@
-<!-- Copyright (C) 2026 YIQISOFT; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright (C) 2026 NereidAI; SPDX-License-Identifier: Apache-2.0 -->
 
 # Runbook: cutover from two NereidForge Helm releases to the consolidated release
 

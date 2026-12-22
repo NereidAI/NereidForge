@@ -340,6 +340,53 @@ test('FP32 edge packages use the read-only list and byte-download routes', async
   ]);
 });
 
+test('model-scoped UI calls never put display names into the model path', () => {
+  const files = ['Models.tsx', 'Deployments.tsx'].map((name) => ({
+    name,
+    path: fileURLToPath(new URL(`../src/pages/${name}`, import.meta.url)),
+  }));
+  files.push({
+    name: 'TryModelModal.tsx',
+    path: fileURLToPath(new URL('../src/components/TryModelModal.tsx', import.meta.url)),
+  }, {
+    name: 'EdgePackageModal.tsx',
+    path: fileURLToPath(new URL('../src/components/EdgePackageModal.tsx', import.meta.url)),
+  });
+  const modelMethods = new Set([
+    'get', 'update', 'delete', 'deleteVersion', 'getVersions', 'getVersion',
+    'getVersionFiles', 'getTrySchema', 'tryVersion', 'createVersion',
+    'previewVersionImport', 'createVersionImport', 'deploy', 'undeploy',
+    'servingStatus', 'listPackages', 'downloadPackage',
+  ]);
+  const violations = [];
+
+  for (const file of files) {
+    const sourceText = readFileSync(file.path, 'utf8');
+    const source = ts.createSourceFile(
+      file.name, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX,
+    );
+    const visit = (node) => {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+        && ts.isIdentifier(node.expression.expression)
+        && node.expression.expression.text === 'modelApi'
+        && modelMethods.has(node.expression.name.text) && node.arguments.length > 0) {
+        const firstArgument = node.arguments[0].getText(source);
+        if (/\.name\b|\bmodelName\b|\bmodel_name\b/.test(firstArgument)) {
+          violations.push(`${file.name}:${node.getStart(source)} ${node.expression.name.text}(${firstArgument})`);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    if (file.name === 'Models.tsx'
+      && /\/api\/v1\/models\/\$\{modelName\}/.test(sourceText)) {
+      violations.push('Models.tsx artifact download uses modelName in the URL');
+    }
+  }
+
+  assert.deepEqual(violations, []);
+});
+
 test('training data routes use the registered backend paths', async () => {
   const calls = [];
   const { imageApi, settingsApi } = loadEndpoints(calls);

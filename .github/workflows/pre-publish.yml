@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Formal pre-NereidForge publication. This explicit workflow is intentionally
@@ -179,7 +179,7 @@ jobs:
           charts=(postgresql valkey seaweedfs labelstudio cvat)
           manifest="${RELEASE_DIR}/pre-nereidforge-charts-${VERSION}.txt"
           {
-            echo '# Copyright (C) 2026 YIQISOFT'
+            echo '# Copyright (C) 2026 NereidAI'
             echo '# SPDX-License-Identifier: Apache-2.0'
             echo '# OCI reference | appVersion | chart archive SHA-256 | OCI manifest digest'
           } > "$manifest"
