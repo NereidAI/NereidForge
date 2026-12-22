@@ -1127,6 +1127,7 @@ class Worker:
         """Claim and process pending tasks, then recover expired worker leases."""
         db = self._db()
         self._recover_expired_async_tasks()
+        self._reconcile_unclaimed_cancelled_deploys()
         rows = db.scalars(
             select(AsyncTask).where(AsyncTask.status == "pending").order_by(AsyncTask.created_at).limit(5)
         ).all()
@@ -1144,9 +1145,12 @@ class Worker:
             try:
                 try:
                     self.process_async_task(task)
-                except AsyncTaskCancelled:
-                    # User pressed stop: control_async_task already marked it
-                    # "cancelled"; leave it as-is (do not record as failed).
+                except AsyncTaskCancelled as exc:
+                    # User pressed stop: the task stays cancelled, but a model
+                    # deploy still needs its version and error message reconciled
+                    # with the live rollout instead of remaining "deploying".
+                    if task_type == "model_deploy":
+                        self._deploy_model_cancelled(task, task_params, exc)
                     logger.info("async task %s stopped by user", task_id)
                 except Exception as e:  # noqa: BLE001
                     # A failed ORM flush expires/inactivates the session. Roll
@@ -1155,17 +1159,49 @@ class Worker:
                     # leaves the task stuck at its last progress update forever.
                     self._rollback_db()
                     logger.warning("async task %s failed: %s", task_id, e)
+                    failure_message = str(e)
                     if task_type == "model_deploy":
-                        # Surface the reason on the model version too (red tag in
-                        # the UI); fail_async_task records it on the task itself.
-                        self._deploy_model_failure(task, task_params, e)
+                        # Surface the reason and any confirmed live rollout state
+                        # on both the model version and the failed task itself.
+                        failure_message = self._deploy_model_failure(task, task_params, e)
                     elif task_type == "model_undeploy":
                         self._undeploy_model_failure(task, task_params, e)
                     elif task_type == "model_package":
                         self._record_package_failure(task, e)
-                    self.dataset.fail_async_task(task_id, str(e))
+                    self.dataset.fail_async_task(task_id, failure_message)
             finally:
                 heartbeat.stop()
+
+    def _reconcile_unclaimed_cancelled_deploys(self) -> None:
+        """Finalize cancellations that arrived before a deploy task was claimed.
+
+        Such tasks never enter the per-task exception handler, so without this
+        scan their version would remain ``deploying`` forever. No KFP run can
+        belong to an unclaimed task. Multiple Workers may observe the same row;
+        task ownership fencing makes the version write idempotent and the
+        terminal timestamp simply converges on the first completed reconcile.
+        """
+        rows = self._db().scalars(
+            select(AsyncTask)
+            .where(
+                AsyncTask.type == "model_deploy",
+                AsyncTask.status == "cancelled",
+                AsyncTask.started_at.is_(None),
+                AsyncTask.completed_at.is_(None),
+            )
+            .order_by(AsyncTask.created_at)
+            .limit(5)
+        ).all()
+        for task in rows:
+            logger.info(
+                "model_deploy %s: reconciling cancellation before worker claim",
+                task.id,
+            )
+            self._deploy_model_cancelled(
+                task,
+                dict(task.params or {}),
+                AsyncTaskCancelled("deployment cancelled before worker claim"),
+            )
 
     def _recover_expired_async_tasks(self) -> None:
         """Fail orphaned processing tasks and release model deployment locks.
@@ -1336,9 +1372,49 @@ class Worker:
         raise TimeoutError(f"package job {job_name} timed out after 2400s")
 
     def _task_cancelled(self, task_id: str) -> bool:
-        """Re-read an async task state to detect a user cancel signal."""
-        row = self._db().get(AsyncTask, task_id)
-        return bool(row and row.status == "cancelled")
+        """Read committed task state from a fresh short-lived session.
+
+        ``self.db`` is shared across long KFP waits and can retain the task's
+        old processing row in its identity map. A separate session ensures an
+        API cancellation committed by another process is visible promptly.
+        """
+        session = SessionLocal()
+        try:
+            row = session.get(AsyncTask, task_id)
+            return bool(row and row.status == "cancelled")
+        finally:
+            session.close()
+
+    def _check_deploy_cancellation(self, task_id: str, run_id: str = "") -> None:
+        """Interrupt a deployment wait and terminate its own KFP run if cancelled.
+
+        ``run_id`` comes from the exact pipeline submission currently being
+        waited on; it is never looked up by shared service name. A termination
+        failure is retained in the cancellation reason because the run may
+        still be executing. The method raises AsyncTaskCancelled after asking
+        KFP to stop, and deliberately performs no InferenceService deletion.
+        """
+        if not self._task_cancelled(task_id):
+            return
+        detail = "user requested cancellation"
+        if run_id:
+            try:
+                self.kfp.cancel_run(run_id)
+            except Exception as exc:  # noqa: BLE001 - report uncertainty to user
+                logger.warning(
+                    "model_deploy %s: terminate KFP run %s failed: %s",
+                    task_id, run_id, exc,
+                )
+                detail += (
+                    f"; termination request for task-owned KFP run {run_id} "
+                    f"failed: {exc}; the run may still be active"
+                )
+            else:
+                detail += (
+                    f"; requested termination of task-owned KFP run {run_id}; "
+                    "KFP termination is asynchronous"
+                )
+        raise AsyncTaskCancelled(detail)
 
     def _nfs_roots(self):
         """Read committed administrator NFS roots in a fresh database session.
@@ -1600,8 +1676,10 @@ class Worker:
             llm_rollout_timeout_minutes() * 60 if is_llm else 120
         )
 
-        k8s = K8sService(ns)
-
+        k8s = K8sService(
+            ns,
+            cancel_check=lambda run_id: self._check_deploy_cancellation(task.id, run_id),
+        )
         # Stage 1: transparent conversion to ONNX for convertible artifacts.
         # HF weight shards often end in .bin, but the version points at the
         # directory root and must never enter the generic ONNX exporter.
@@ -1765,6 +1843,8 @@ class Worker:
 
         try:
             out = k8s.create_inference_service(spec)
+        except AsyncTaskCancelled:
+            raise
         except Exception as exc:
             # The deploy pipeline can report FAILED after the component itself
             # succeeded — argo/containerd occasionally loses the main container
@@ -1777,7 +1857,10 @@ class Worker:
                     # This is only a short false-negative reconciliation after
                     # KFP raised; the actual model startup window is spent in
                     # create_inference_service before control reaches this path.
-                    serving_reader.wait_until_ready(is_name, ns, timeout=90, interval=5)
+                    serving_reader.wait_until_ready(
+                        is_name, ns, timeout=90, interval=5,
+                        cancel_check=lambda: self._check_deploy_cancellation(task.id),
+                    )
                 except K8sServingUnavailable as e:
                     logger.warning("model_deploy %s: %s", task.id, e)
                     raise
@@ -1795,12 +1878,18 @@ class Worker:
                         "(likely exit-code-255 flake); reconciling as deployed",
                         task.id, is_name,
                     )
-                    self.models.mark_deployed(
-                        tenant, model_id, version, is_name, runtime_type, domain
+                    self._check_deploy_cancellation(task.id)
+                    updated = self.models.mark_deployed(
+                        tenant, model_id, version, is_name, runtime_type, domain,
+                        task_id=task.id,
                     )
-                    self.dataset.complete_async_task(task.id)
+                    if updated is not False:
+                        self.dataset.complete_async_task(task.id)
+                    else:
+                        self._finish_superseded_deploy(task.id)
                     return
             raise
+        self._check_deploy_cancellation(task.id)
         logger.info("model_deploy %s: rollout done: %s", task.id, out[:200])
 
         # Stage 3: independent post-deploy verification. The KFP run saying
@@ -1811,6 +1900,7 @@ class Worker:
             try:
                 serving_reader.wait_until_ready(
                     is_name, ns, timeout=post_deploy_verify_timeout, interval=5,
+                    cancel_check=lambda: self._check_deploy_cancellation(task.id),
                 )
             except K8sServingUnavailable as e:
                 # Reader dropped mid-rollout: keep the old trust-the-run
@@ -1824,8 +1914,26 @@ class Worker:
                 "post-deploy verification for %s", task.id, is_name,
             )
 
-        self.models.mark_deployed(tenant, model_id, version, is_name, runtime_type, domain)
-        self.dataset.complete_async_task(task.id)
+        self._check_deploy_cancellation(task.id)
+        updated = self.models.mark_deployed(
+            tenant, model_id, version, is_name, runtime_type, domain, task_id=task.id,
+        )
+        if updated is not False:
+            self.dataset.complete_async_task(task.id)
+        else:
+            self._finish_superseded_deploy(task.id)
+
+    def _finish_superseded_deploy(self, task_id: str) -> None:
+        """Release a task whose result lost to cancellation or undeploy.
+
+        The version fence has already preserved the newer lifecycle state.
+        Mark a still-processing task failed; if the API pre-marked it cancelled,
+        only enrich and timestamp that cancelled row. This avoids leaving a
+        worker-owned task to wait for lease recovery after a discarded result.
+        """
+        message = "deployment result superseded by a newer lifecycle transition"
+        self.dataset.fail_async_task(task_id, message)
+        self.dataset.finish_cancelled_async_task(task_id, message)
 
     def _undeploy_model(self, task: AsyncTask, params: dict) -> None:
         """Verify an undeploy submitted by the API actually removed the ISVC.
@@ -1854,7 +1962,9 @@ class Worker:
                 "model_undeploy %s: kubernetes reader unavailable; trusting run %s",
                 task.id, run_id,
             )
-            self.models.mark_undeployed(tenant, model_id, version)
+            self.models.mark_undeployed(
+                tenant, model_id, version, task_id=task.id,
+            )
             self.dataset.complete_async_task(task.id)
             return
 
@@ -1871,7 +1981,9 @@ class Worker:
                 logger.info(
                     "model_undeploy %s: confirmed %s/%s removed", task.id, ns, is_name
                 )
-                self.models.mark_undeployed(tenant, model_id, version)
+                self.models.mark_undeployed(
+                    tenant, model_id, version, task_id=task.id,
+                )
                 self.dataset.complete_async_task(task.id)
                 return
             # Fail fast when the deletion pipeline itself failed.
@@ -1901,22 +2013,161 @@ class Worker:
         version = str((params or {}).get("version", ""))
         if model_id and version:
             try:
-                self.models.mark_undeploy_failed(tenant, model_id, version, str(err))
+                self.models.mark_undeploy_failed(
+                    tenant, model_id, version, str(err), task_id=task.id,
+                )
             except Exception:  # noqa: BLE001 - never mask the original error
                 logger.exception(
                     "model_undeploy %s: failed to record failure state", task.id
                 )
 
-    def _deploy_model_failure(self, task: AsyncTask, params: dict, err: Exception) -> None:
-        """Record a failed deployment on the version (called from the catch)."""
+    def _observe_deploy_live(self, params: dict) -> dict[str, Any]:
+        """Read the deployment's live presence without assuming it was removed.
+
+        A failed read becomes ``unknown``; callers must not translate that into
+        absence. Missing service parameters are also reported as unknown so a
+        malformed task cannot produce a false rollback/deletion message.
+        """
+        name = str((params or {}).get("is_name", "") or "")
+        ns = str((params or {}).get("ns", "") or "")
+        unknown = {
+            "presence": None,
+            "state": "unknown",
+            "ready": False,
+            "error": "",
+        }
+        if not name or not ns:
+            unknown["error"] = "deployment service coordinates are missing"
+            return unknown
+        from app.clients.k8s import serving_reader
+
+        try:
+            return serving_reader.observe(name, ns)
+        except Exception as exc:  # noqa: BLE001 - reconciliation is best effort
+            logger.warning(
+                "model_deploy: live InferenceService read failed for %s/%s: %s",
+                ns, name, exc,
+            )
+            unknown["error"] = str(exc)
+            return unknown
+
+    @staticmethod
+    def _deploy_live_note(params: dict, live: dict) -> str:
+        """Describe the observed ISVC in operator-facing English text."""
+        name = str((params or {}).get("is_name", "") or "<unknown>")
+        ns = str((params or {}).get("ns", "") or "<unknown>")
+        state = str(live.get("state", "") or "unknown")
+        if state == "absent":
+            return f"Live reconciliation confirmed InferenceService {ns}/{name} is absent."
+        if state == "present_ready":
+            return (
+                f"Live InferenceService {ns}/{name} exists and reports Ready; "
+                "the cancellation or failure does not prove which revision is serving."
+            )
+        if state == "present_not_ready":
+            reason = str(live.get("error", "") or "") or "Ready condition is not True"
+            return (
+                f"Live InferenceService {ns}/{name} exists but is not Ready ({reason}); "
+                "the rollout may be incomplete."
+            )
+        reason = str(live.get("error", "") or "")
+        suffix = f": {reason}" if reason else ""
+        return (
+            f"Live InferenceService state for {ns}/{name} is unknown{suffix}; "
+            "an object may still exist or continue rolling out."
+        )
+
+    def _deploy_model_cancelled(
+        self, task: AsyncTask, params: dict, err: AsyncTaskCancelled,
+    ) -> None:
+        """Persist cancellation plus actual live rollout state without cleanup.
+
+        No rollback, InferenceService deletion, model deletion or S3 deletion is
+        performed: the named object may predate this attempt or contain a
+        partially rolled-out revision. Task ownership fencing prevents this
+        late result from replacing an undeploy or a newer deployment.
+        """
+        task_id = task.id
+        self._rollback_db()
+        reason = str(err).strip() or "user requested cancellation"
+        message = f"Deployment cancelled: {reason}"
+        live = self._observe_deploy_live(params)
+        message += " " + self._deploy_live_note(params, live)
+        message += (
+            " No automatic rollback or deletion was performed; model records "
+            "and S3 artifacts were preserved."
+        )
+
+        tenant = str((params or {}).get("tenant", "default"))
+        model_id = str((params or {}).get("model_id", ""))
+        version = str((params or {}).get("version", ""))
+        state = str(live.get("state", "") or "unknown")
+        presence = live.get("presence")
+        try:
+            if model_id and version:
+                updated = self.models.mark_deploy_cancelled(
+                    tenant,
+                    model_id,
+                    version,
+                    task_id,
+                    message,
+                    deployed=presence is True,
+                    live_state=state,
+                    ready=bool(live.get("ready")) if presence is True else None,
+                )
+                if not updated:
+                    logger.info(
+                        "model_deploy %s: version lifecycle already superseded; "
+                        "left newer state unchanged", task_id,
+                    )
+        except Exception:  # noqa: BLE001 - never mask cancellation
+            self._rollback_db()
+            logger.exception(
+                "model_deploy %s: failed to record cancellation state", task_id,
+            )
+        try:
+            self.dataset.finish_cancelled_async_task(task_id, message)
+        except Exception:  # noqa: BLE001 - keep worker cycle alive
+            self._rollback_db()
+            logger.exception(
+                "model_deploy %s: failed to finalize cancelled task", task_id,
+            )
+
+    def _deploy_model_failure(self, task: AsyncTask, params: dict, err: Exception) -> str:
+        """Record failure together with the observed live ISVC state.
+
+        Returns the message to persist on the failed AsyncTask. Even a failure
+        before pipeline submission can leave an older revision serving under
+        the deterministic service name, so absence is never assumed.
+        """
+        message = str(err)
+        live = self._observe_deploy_live(params)
+        message += " " + self._deploy_live_note(params, live)
+        message += " No automatic rollback or deletion was performed."
+
         tenant = str((params or {}).get("tenant", "default"))
         model_id = str((params or {}).get("model_id", ""))
         version = str((params or {}).get("version", ""))
         if model_id and version:
             try:
-                self.models.mark_deploy_failed(tenant, model_id, version, str(err))
+                self.models.mark_deploy_failed(
+                    tenant,
+                    model_id,
+                    version,
+                    message,
+                    task_id=task.id,
+                    deployed=(live.get("presence") is True if live is not None else None),
+                    live_state=(str(live.get("state", "") or "") if live else ""),
+                    ready=(
+                        bool(live.get("ready"))
+                        if live is not None and live.get("presence") is True
+                        else None
+                    ),
+                )
             except Exception:  # noqa: BLE001 - never mask the original error
+                self._rollback_db()
                 logger.exception("model_deploy %s: failed to record failure state", task.id)
+        return message
 
     def _import_dataset(self, task: AsyncTask, params: dict) -> None:
         """Import uploaded files into a dataset draft on SeaweedFS.
