@@ -222,7 +222,7 @@ class ApplicationInventoryTests(unittest.TestCase):
             self.assertIn(f"file: {expected['file']}\n", entry)
             self.assertIn("platforms: " + ",".join(expected["platforms"]) + "\n", entry)
             self.assertIn(
-                "ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.publication_tag }}",
+                "ghcr.io/nereidai/${{ matrix.name }}:${{ steps.stamp.outputs.publication_tag }}",
                 job_block(self.dev, "publish-applications"),
             )
         # Hardware matrices are dynamic now: the composed full profile must
@@ -502,7 +502,7 @@ class DevelopmentGateTests(unittest.TestCase):
         for job_name in ("publish-base", "publish-dependent"):
             job = job_block(self.text, job_name)
             self.assertIn(
-                "tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.publication_tag }}",
+                "tags: ghcr.io/nereidai/${{ matrix.name }}:${{ steps.stamp.outputs.publication_tag }}",
                 job,
             )
             self.assertNotIn("${{ needs.preflight.outputs.floating }}", job)
@@ -604,7 +604,7 @@ class DevelopmentGateTests(unittest.TestCase):
         )
         self.assertIn("python3 scripts/lib/dev_image_publication.py plan", preflight)
         self.assertIn("PUBLICATION_TAG: ${{ steps.ver.outputs.publication_tag }}", preflight)
-        self.assertIn("_inspect_publication(oras, name, publication_tag", planner)
+        self.assertIn("_select_publication_target(", planner)
         self.assertIn("_validate_existing(", planner)
         self.assertIn("immutable collision", planner)
         self.assertIn("def is_not_found_message", planner)

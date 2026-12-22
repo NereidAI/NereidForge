@@ -58,6 +58,10 @@ ALLOWED_ENV_ARGS = frozenset(
     }
 )
 
+# REQUIRED_ENV_ARGS lists vendor indexes that have no generic-PyPI fallback.
+# Publication validates them only for images actually scheduled to build.
+REQUIRED_ENV_ARGS = frozenset({"TORCH_XPU_INDEX", "PADDLE_GPU_INDEX", "TORCH_ROCM_INDEX"})
+
 #: Literal build arguments use ``KEY=VALUE``; bare tokens are upper-case
 #: environment names without an equals sign.
 _BARE_TOKEN = re.compile(r"^[A-Z][A-Z0-9_]*$")

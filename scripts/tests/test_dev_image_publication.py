@@ -6,8 +6,8 @@
 
 The fake registry models tags, immutable digests, OCI annotations, and promotion
 calls.  No test contacts GHCR/Docker Hub or builds an image.  Temporary build
-contexts make it possible to prove that copied source and arbitrary context
-files participate in the fingerprint.
+contexts make it possible to prove that copied source participates while
+unrelated context files do not.
 """
 
 from __future__ import annotations
@@ -142,6 +142,22 @@ class PublicationPlannerTest(unittest.TestCase):
         inventory_directory = self.root / "builders"
         inventory_directory.mkdir()
         (inventory_directory / "image-inventory.json").write_text(json.dumps(self.document), encoding="utf-8")
+        self.application_platforms = {
+            "nereidforge-backend": ["linux/amd64", "linux/arm64"],
+            "nereidforge-frontend": ["linux/amd64", "linux/arm64"],
+        }
+        config_directory = self.root / "configs"
+        config_directory.mkdir()
+        (config_directory / "application-image-inventory.json").write_text(
+            json.dumps(
+                {
+                    "images": [
+                        {"name": name, "platforms": platforms} for name, platforms in self.application_platforms.items()
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
         scripts_directory = self.root / "scripts"
         scripts_directory.mkdir()
         (scripts_directory / "stamp-dev-image.sh").write_text("# test stamp contract\n", encoding="utf-8")
@@ -172,7 +188,8 @@ class PublicationPlannerTest(unittest.TestCase):
             "ARG GIT_SHA=unknown\n"
             'ARG BUILD_DATE=""\n'
             'LABEL org.opencontainers.image.revision="${GIT_SHA}" \\\n'
-            '      org.opencontainers.image.created="${BUILD_DATE}"\n',
+            '      org.opencontainers.image.created="${BUILD_DATE}"\n'
+            "COPY source.py /app/source.py\n",
             encoding="utf-8",
         )
         return {
@@ -295,6 +312,7 @@ class PublicationPlannerTest(unittest.TestCase):
             {},
             self.registry,
             resolved_args,
+            json.loads(dependent_matrix["dependency_tags"]),
         )
         rebuilt_dependent_digest = digest("rebuilt-dependent")
         self.registry.add_image(
@@ -322,17 +340,53 @@ class PublicationPlannerTest(unittest.TestCase):
         with self.assertRaisesRegex(publication.RegistryError, "absent"):
             self.plan()
 
-    def test_unused_context_file_and_upstream_digest_change_fingerprint(self) -> None:
-        """The hash is a full-context superset and includes resolved upstream bases."""
+    def test_unused_context_file_does_not_invalidate_but_copy_and_upstream_do(self) -> None:
+        """Only COPY closure and resolved upstream bases affect the hash."""
         before = self.fingerprint(self.base)
         (self.root / "base" / "not-copied-by-docker.dat").write_bytes(b"input")
         after_unused = self.fingerprint(self.base)
-        self.assertNotEqual(before, after_unused)
+        self.assertEqual(before, after_unused)
+
+        (self.root / "base" / "source.py").write_text("# copied change\n", encoding="utf-8")
+        after_copy = self.fingerprint(self.base)
+        self.assertNotEqual(before, after_copy)
 
         upstream = "docker.io/library/python:3.11-slim"
         self.registry.external_digests[upstream] = digest("new-upstream")
         after_upstream = self.fingerprint(self.base)
-        self.assertNotEqual(after_unused, after_upstream)
+        self.assertNotEqual(after_copy, after_upstream)
+
+    def test_shared_context_hashes_only_each_dockerfile_copy_closure(self) -> None:
+        """An unrelated trainer directory cannot invalidate an SDK image."""
+        shared = self.root / "shared"
+        (shared / "sdk").mkdir(parents=True)
+        (shared / "trainer-a").mkdir()
+        (shared / "trainer-b").mkdir()
+        (shared / "sdk" / "module.py").write_text("value = 1\n", encoding="utf-8")
+        (shared / "trainer-a" / "train.py").write_text("train a\n", encoding="utf-8")
+        (shared / "trainer-b" / "train.py").write_text("train b\n", encoding="utf-8")
+        dockerfile = shared / "Dockerfile"
+        dockerfile.write_text(
+            "ARG BASE_IMAGE=python:3.14-slim\n"
+            "FROM ${BASE_IMAGE}\n"
+            "COPY sdk /opt/sdk\n"
+            "COPY trainer-a/train.py /app/train.py\n",
+            encoding="utf-8",
+        )
+        image = copy.deepcopy(self.base)
+        image.update(
+            {
+                "name": "shared-trainer",
+                "context": "shared",
+                "dockerfile": "shared/Dockerfile",
+                "dev_build": {"args": ["BASE_IMAGE=python:3.14-slim"]},
+            }
+        )
+        before = self.fingerprint(image)
+        (shared / "trainer-b" / "train.py").write_text("unrelated change\n", encoding="utf-8")
+        self.assertEqual(before, self.fingerprint(image))
+        (shared / "sdk" / "module.py").write_text("value = 2\n", encoding="utf-8")
+        self.assertNotEqual(before, self.fingerprint(image))
 
     def test_build_args_and_platforms_participate_in_fingerprint(self) -> None:
         """Changing an explicit base arg or requested platform forces a rebuild."""
@@ -370,17 +424,69 @@ class PublicationPlannerTest(unittest.TestCase):
         with self.assertRaises(publication.RegistryError):
             self.plan()
 
-    def test_force_rebuild_uses_run_tag_and_ignores_matching_floating_image(self) -> None:
-        """Force schedules builds and never overwrites the canonical SHA tag."""
+    def test_force_rebuild_uses_run_tag_only_when_canonical_exists(self) -> None:
+        """A mixed forced run preserves old canonical tags and fills absent ones."""
         self.seed_matching_floating_images()
+        base_repository = "ghcr.io/nereidai/nf-runtime"
+        self.registry.tags[f"{base_repository}:{CURRENT_IMMUTABLE}"] = self.base_digest
         run_tag = f"{CURRENT_IMMUTABLE}-r12345"
         plan = self.plan(force=True, publication_tag=run_tag)
 
-        self.assertEqual(plan["publication_tag"], run_tag)
+        self.assertEqual(plan["run_tag"], run_tag)
         self.assertTrue(plan["images"]["nf-runtime"]["build"])
         self.assertTrue(plan["images"]["train-evaluator"]["build"])
+        self.assertEqual(plan["images"]["nf-runtime"]["publication_tag"], run_tag)
+        self.assertEqual(plan["images"]["train-evaluator"]["publication_tag"], CURRENT_IMMUTABLE)
+        self.assertEqual(
+            plan["matrices"]["dependent"][0]["dependency_tags"],
+            json.dumps({"nf-runtime": run_tag}, separators=(",", ":")),
+        )
         self.assertEqual(self.registry.promotions, [])
-        self.assertNotIn(f"ghcr.io/nereidai/nf-runtime:{CURRENT_IMMUTABLE}", self.registry.tags)
+        self.assertEqual(self.registry.tags[f"{base_repository}:{CURRENT_IMMUTABLE}"], self.base_digest)
+        self.assertEqual(
+            publication.guard_publication_target(plan, "nf-runtime", self.registry),
+            (run_tag, False),
+        )
+        self.registry.tags[f"{base_repository}:{run_tag}"] = self.base_digest
+        with self.assertRaisesRegex(publication.RegistryError, "reused provenance"):
+            publication.guard_publication_target(plan, "nf-runtime", self.registry)
+        del self.registry.tags[f"{base_repository}:{run_tag}"]
+
+        rebuilt_base_digest = digest("forced-base")
+        self.registry.add_image(
+            "nf-runtime",
+            rebuilt_base_digest,
+            revision=CURRENT_REVISION,
+            version=run_tag,
+            fingerprint=plan["images"]["nf-runtime"]["fingerprint"],
+            floating=False,
+        )
+        self.assertEqual(
+            publication.guard_publication_target(plan, "nf-runtime", self.registry),
+            (run_tag, True),
+        )
+        dependent_matrix = plan["matrices"]["dependent"][0]
+        finalized = publication.finalize_dependent(
+            "train-evaluator",
+            CURRENT_IMMUTABLE,
+            self.root,
+            {},
+            self.registry,
+            publication.parse_build_args(dependent_matrix["build_args"]),
+            {"nf-runtime": run_tag},
+        )
+        rebuilt_dependent_digest = digest("forced-dependent")
+        self.registry.add_image(
+            "train-evaluator",
+            rebuilt_dependent_digest,
+            revision=CURRENT_REVISION,
+            version=CURRENT_IMMUTABLE,
+            fingerprint=finalized["fingerprint"],
+            floating=False,
+        )
+        digests = publication.verify_plan(plan, self.registry, self.root / "digests.json", CURRENT_REVISION, self.root)
+        self.assertEqual(digests["nf-runtime"], rebuilt_base_digest)
+        self.assertEqual(digests["train-evaluator"], rebuilt_dependent_digest)
 
     def test_same_sha_rerun_prefers_verified_forced_refresh_over_old_canonical(self) -> None:
         """A newer run tag can supersede a canonical fingerprint collision safely."""
@@ -443,7 +549,7 @@ class PublicationPlannerTest(unittest.TestCase):
 
     def test_application_build_and_exact_sha_reuse_verify_without_builder_inventory(self) -> None:
         """Applications neither reuse an old SHA nor recompute builder inputs."""
-        names = list(publication.APPLICATION_PLATFORMS)
+        names = list(self.application_platforms)
         for name in names:
             self.registry.add_image(name, digest(f"old-{name}"))
 
@@ -472,7 +578,7 @@ class PublicationPlannerTest(unittest.TestCase):
                 revision=CURRENT_REVISION,
                 version=CURRENT_IMMUTABLE,
                 floating=False,
-                platforms=publication.APPLICATION_PLATFORMS[name],
+                platforms=self.application_platforms[name],
             )
         verified = publication.verify_plan(
             plan,
@@ -553,6 +659,36 @@ class InventoryAndDockerfileTest(unittest.TestCase):
         """An unpinned direct FROM fails instead of being omitted from the hash."""
         with self.assertRaisesRegex(ValueError, "named ARG"):
             publication.dockerfile_base_arguments("FROM python:3.14-slim\n", {})
+
+    def test_required_vendor_indexes_fail_only_when_a_build_needs_them(self) -> None:
+        """Missing mandatory XPU/ROCm/Paddle indexes cannot silently use PyPI."""
+        image = {
+            "name": "vendor-trainer",
+            "dev_build": {"args": ["TORCH_XPU_INDEX", "TORCH_CPU_INDEX"]},
+        }
+        with self.assertRaisesRegex(ValueError, "TORCH_XPU_INDEX"):
+            publication.validate_required_build_args(image, {"TORCH_CPU_INDEX": ""})
+        publication.validate_required_build_args(
+            image,
+            {"TORCH_XPU_INDEX": "https://example.test/xpu", "TORCH_CPU_INDEX": ""},
+        )
+        optional = {"name": "cpu-trainer", "dev_build": {"args": ["TORCH_CPU_INDEX"]}}
+        publication.validate_required_build_args(optional, {"TORCH_CPU_INDEX": ""})
+
+    def test_copy_parser_falls_back_for_dynamic_sources_and_rejects_external_stage(self) -> None:
+        """Unsupported local syntax over-hashes; stage copies add no context root."""
+        sources, selective = publication.dockerfile_context_sources("ARG SRC=train.py\nCOPY ${SRC} /app/train.py\n")
+        self.assertEqual((sources, selective), ([], False))
+        for stage in ("builder", "0"):
+            with self.subTest(stage=stage):
+                sources, selective = publication.dockerfile_context_sources(
+                    "FROM scratch AS builder\n"
+                    f"COPY --from={stage} /out/server /app/server\n"
+                    "COPY local.txt /app/local.txt\n"
+                )
+                self.assertEqual((sources, selective), (["local.txt"], True))
+        with self.assertRaisesRegex(ValueError, "external COPY --from"):
+            publication.dockerfile_context_sources("COPY --from=builder /out/server /app/server\n")
 
     def test_not_found_classification_keeps_auth_and_network_errors_fatal(self) -> None:
         """Explicit missing manifests and operational errors are distinguishable."""

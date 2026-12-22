@@ -83,9 +83,9 @@ concurrency:
   group: publish-dev-${{ github.ref }}
   cancel-in-progress: false
 
-# Specialized wheel indexes use public upstream defaults in the hardware
-# publish jobs' env blocks below; same-named Actions variables may override
-# them with trusted regional mirrors.
+# Optional CPU/HF endpoints are passed through when configured.  XPU, ROCm and
+# Paddle GPU indexes are mandatory for images that actually build; preflight
+# fails before scheduling a vendor build when its Actions variable is empty.
 jobs:
   preflight:
     name: Derive identity and plan verified content reuse
@@ -201,9 +201,9 @@ jobs:
           ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
           PLAN_FILE: ${{ runner.temp }}/dev-publication-plan.json
           TORCH_CPU_INDEX: ${{ vars.TORCH_CPU_INDEX }}
-          TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX || 'https://download.pytorch.org/whl/xpu' }}
-          PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX || 'https://www.paddlepaddle.org.cn/packages/stable/cu129' }}
-          TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm7.2' }}
+          TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX }}
+          PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX }}
+          TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX }}
           HF_ENDPOINT: ${{ vars.HF_ENDPOINT }}
         run: |
           set -euo pipefail
@@ -238,17 +238,38 @@ jobs:
             file: frontend/Dockerfile
             platforms: linux/amd64,linux/arm64
             build-args: |
-              VITE_APP_VERSION=@IMMUTABLE@
+              VITE_APP_VERSION=@CANONICAL@
               VITE_IMAGE_TAG=0.0.0-dev
     steps:
       - uses: actions/checkout@v7
+      - uses: oras-project/setup-oras@v2
+        with:
+          version: 1.4.0
+      - name: Log in to GHCR with isolated ORAS configuration
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$ORAS_REGISTRY_CONFIG")"
+          printf '%s' "$GHCR_TOKEN" | oras login ghcr.io \
+            --registry-config "$ORAS_REGISTRY_CONFIG" \
+            --username "$GHCR_USERNAME" --password-stdin
       - id: stamp
         name: Derive immutable build arguments and valid annotation levels
         env:
-          IMMUTABLE: ${{ needs.preflight.outputs.publication_tag }}
+          PLAN_JSON: ${{ needs.preflight.outputs.plan }}
+          IMAGE_NAME: ${{ matrix.name }}
+          CANONICAL_IMMUTABLE: ${{ needs.preflight.outputs.immutable }}
           EXTRA_BUILD_ARGS: ${{ matrix.build-args }}
           PLATFORMS: ${{ matrix.platforms }}
-        run: bash scripts/stamp-dev-image.sh
+        run: |
+          set -euo pipefail
+          IMMUTABLE="$(python3 scripts/lib/dev_image_publication.py target "$IMAGE_NAME")"
+          export IMMUTABLE
+          printf 'publication_tag=%s\n' "$IMMUTABLE" >> "$GITHUB_OUTPUT"
+          bash scripts/stamp-dev-image.sh
       - name: Free runner disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
@@ -262,8 +283,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build missing immutable image without moving the floating alias
-        if: ${{ !contains(fromJSON(needs.preflight.outputs.existing), matrix.name) }}
+      - id: guard
+        name: Refuse to overwrite an immutable tag created after preflight
+        env:
+          PLAN_JSON: ${{ needs.preflight.outputs.plan }}
+          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
+        run: python3 scripts/lib/dev_image_publication.py guard "${{ matrix.name }}"
+      - id: build
+        name: Build missing immutable image without moving the floating alias
+        if: >-
+          ${{ !contains(fromJSON(needs.preflight.outputs.existing), matrix.name) &&
+              steps.guard.outputs.exists != 'true' }}
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
@@ -276,7 +306,18 @@ jobs:
           sbom: false
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
-          tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.publication_tag }}
+          tags: ghcr.io/nereidai/${{ matrix.name }}:${{ steps.stamp.outputs.publication_tag }}
+      - name: Read back the immutable publication digest
+        if: steps.build.conclusion == 'success'
+        env:
+          TARGET_TAG: ${{ steps.stamp.outputs.publication_tag }}
+          EXPECTED_DIGEST: ${{ steps.build.outputs.digest }}
+          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
+        run: |
+          set -euo pipefail
+          actual="$(oras resolve --registry-config "$ORAS_REGISTRY_CONFIG" \
+            ghcr.io/nereidai/${{ matrix.name }}:${TARGET_TAG})"
+          test "$actual" = "$EXPECTED_DIGEST"
 
   publish-base:
     name: Publish ${{ matrix.name }} immutable dev image
@@ -292,14 +333,14 @@ jobs:
     # Regional wheel-index variables are interpolated in this job-level env
     # block and passed through by name via the inventory's bare dev_build
     # args: values routed through a dynamic matrix cannot carry
-    # ${{ vars.* }} expressions. Empty values mean pristine upstream sources
-    # (root treaty section 17); the specialized XPU/Paddle/ROCm indexes keep
-    # their public upstream defaults.
+    # ${{ vars.* }} expressions. Empty optional values mean pristine upstream
+    # sources (root treaty section 17); required vendor indexes fail preflight
+    # only when an image needing them is not reused.
     env:
       TORCH_CPU_INDEX: ${{ vars.TORCH_CPU_INDEX }}
-      TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX || 'https://download.pytorch.org/whl/xpu' }}
-      PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX || 'https://www.paddlepaddle.org.cn/packages/stable/cu129' }}
-      TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm7.2' }}
+      TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX }}
+      PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX }}
+      TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX }}
       HF_ENDPOINT: ${{ vars.HF_ENDPOINT }}
     strategy:
       fail-fast: false
@@ -310,14 +351,24 @@ jobs:
         include: ${{ fromJSON(needs.preflight.outputs.base_matrix) }}
     steps:
       - uses: actions/checkout@v7
+      - uses: oras-project/setup-oras@v2
+        with:
+          version: 1.4.0
       - id: stamp
         name: Derive immutable build arguments and valid annotation levels
         env:
-          IMMUTABLE: ${{ needs.preflight.outputs.publication_tag }}
+          PLAN_JSON: ${{ needs.preflight.outputs.plan }}
+          IMAGE_NAME: ${{ matrix.name }}
+          CANONICAL_IMMUTABLE: ${{ needs.preflight.outputs.immutable }}
           EXTRA_BUILD_ARGS: ${{ matrix.build_args }}
           PLATFORMS: ${{ matrix.platforms }}
           INPUT_FINGERPRINT: ${{ matrix.input_fingerprint || '' }}
-        run: bash scripts/stamp-dev-image.sh
+        run: |
+          set -euo pipefail
+          IMMUTABLE="$(python3 scripts/lib/dev_image_publication.py target "$IMAGE_NAME")"
+          export IMMUTABLE
+          printf 'publication_tag=%s\n' "$IMMUTABLE" >> "$GITHUB_OUTPUT"
+          bash scripts/stamp-dev-image.sh
       - name: Free runner disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
@@ -336,8 +387,28 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build missing immutable image without moving the floating alias
-        if: ${{ !contains(fromJSON(needs.preflight.outputs.existing), matrix.name) }}
+      - name: Log in to GHCR with isolated ORAS configuration
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$ORAS_REGISTRY_CONFIG")"
+          printf '%s' "$GHCR_TOKEN" | oras login ghcr.io \
+            --registry-config "$ORAS_REGISTRY_CONFIG" \
+            --username "$GHCR_USERNAME" --password-stdin
+      - id: guard
+        name: Refuse to overwrite an immutable tag created after preflight
+        env:
+          PLAN_JSON: ${{ needs.preflight.outputs.plan }}
+          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
+        run: python3 scripts/lib/dev_image_publication.py guard "${{ matrix.name }}"
+      - id: build
+        name: Build missing immutable image without moving the floating alias
+        if: >-
+          ${{ !contains(fromJSON(needs.preflight.outputs.existing), matrix.name) &&
+              steps.guard.outputs.exists != 'true' }}
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
@@ -350,7 +421,18 @@ jobs:
           sbom: false
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
-          tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.publication_tag }}
+          tags: ghcr.io/nereidai/${{ matrix.name }}:${{ steps.stamp.outputs.publication_tag }}
+      - name: Read back the immutable publication digest
+        if: steps.build.conclusion == 'success'
+        env:
+          TARGET_TAG: ${{ steps.stamp.outputs.publication_tag }}
+          EXPECTED_DIGEST: ${{ steps.build.outputs.digest }}
+          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
+        run: |
+          set -euo pipefail
+          actual="$(oras resolve --registry-config "$ORAS_REGISTRY_CONFIG" \
+            ghcr.io/nereidai/${{ matrix.name }}:${TARGET_TAG})"
+          test "$actual" = "$EXPECTED_DIGEST"
 
   publish-dependent:
     name: Publish ${{ matrix.name }} immutable dev image
@@ -376,9 +458,9 @@ jobs:
     # TORCH_XPU_INDEX/HF_ENDPOINT through bare inventory build args.
     env:
       TORCH_CPU_INDEX: ${{ vars.TORCH_CPU_INDEX }}
-      TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX || 'https://download.pytorch.org/whl/xpu' }}
-      PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX || 'https://www.paddlepaddle.org.cn/packages/stable/cu129' }}
-      TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm7.2' }}
+      TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX }}
+      PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX }}
+      TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX }}
       HF_ENDPOINT: ${{ vars.HF_ENDPOINT }}
     strategy:
       fail-fast: false
@@ -408,23 +490,31 @@ jobs:
       - id: finalize
         name: Resolve new NF base digests and finalize dependent fingerprint
         env:
-          IMMUTABLE: ${{ needs.preflight.outputs.publication_tag }}
+          IMMUTABLE: ${{ needs.preflight.outputs.immutable }}
           ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
           RESOLVED_BUILD_ARGS: ${{ matrix.build_args }}
+          DEPENDENCY_TAGS: ${{ matrix.dependency_tags }}
           TORCH_CPU_INDEX: ${{ vars.TORCH_CPU_INDEX }}
-          TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX || 'https://download.pytorch.org/whl/xpu' }}
-          PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX || 'https://www.paddlepaddle.org.cn/packages/stable/cu129' }}
-          TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX || 'https://download.pytorch.org/whl/rocm7.2' }}
+          TORCH_XPU_INDEX: ${{ vars.TORCH_XPU_INDEX }}
+          PADDLE_GPU_INDEX: ${{ vars.PADDLE_GPU_INDEX }}
+          TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX }}
           HF_ENDPOINT: ${{ vars.HF_ENDPOINT }}
         run: python3 scripts/lib/dev_image_publication.py finalize "${{ matrix.name }}"
       - id: stamp
         name: Derive immutable build arguments and valid annotation levels
         env:
-          IMMUTABLE: ${{ needs.preflight.outputs.publication_tag }}
+          PLAN_JSON: ${{ needs.preflight.outputs.plan }}
+          IMAGE_NAME: ${{ matrix.name }}
+          CANONICAL_IMMUTABLE: ${{ needs.preflight.outputs.immutable }}
           EXTRA_BUILD_ARGS: ${{ steps.finalize.outputs.build_args }}
           PLATFORMS: ${{ matrix.platforms }}
           INPUT_FINGERPRINT: ${{ steps.finalize.outputs.fingerprint }}
-        run: bash scripts/stamp-dev-image.sh
+        run: |
+          set -euo pipefail
+          IMMUTABLE="$(python3 scripts/lib/dev_image_publication.py target "$IMAGE_NAME")"
+          export IMMUTABLE
+          printf 'publication_tag=%s\n' "$IMMUTABLE" >> "$GITHUB_OUTPUT"
+          bash scripts/stamp-dev-image.sh
       - name: Free runner disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
@@ -438,8 +528,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build missing immutable image without moving the floating alias
-        if: ${{ !contains(fromJSON(needs.preflight.outputs.existing), matrix.name) }}
+      - id: guard
+        name: Refuse to overwrite an immutable tag created after preflight
+        env:
+          PLAN_JSON: ${{ needs.preflight.outputs.plan }}
+          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
+        run: python3 scripts/lib/dev_image_publication.py guard "${{ matrix.name }}"
+      - id: build
+        name: Build missing immutable image without moving the floating alias
+        if: >-
+          ${{ !contains(fromJSON(needs.preflight.outputs.existing), matrix.name) &&
+              steps.guard.outputs.exists != 'true' }}
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
@@ -452,7 +551,18 @@ jobs:
           sbom: false
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
-          tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.publication_tag }}
+          tags: ghcr.io/nereidai/${{ matrix.name }}:${{ steps.stamp.outputs.publication_tag }}
+      - name: Read back the immutable publication digest
+        if: steps.build.conclusion == 'success'
+        env:
+          TARGET_TAG: ${{ steps.stamp.outputs.publication_tag }}
+          EXPECTED_DIGEST: ${{ steps.build.outputs.digest }}
+          ORAS_REGISTRY_CONFIG: ${{ runner.temp }}/publisher/oras-config.json
+        run: |
+          set -euo pipefail
+          actual="$(oras resolve --registry-config "$ORAS_REGISTRY_CONFIG" \
+            ghcr.io/nereidai/${{ matrix.name }}:${TARGET_TAG})"
+          test "$actual" = "$EXPECTED_DIGEST"
 
   alias-images:
     name: Anonymously verify selected images and move floating aliases
@@ -525,7 +635,7 @@ jobs:
           done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' "$DIGEST_FILE")
       - name: Anonymously verify selected floating aliases against immutable digests
         env:
-          IMMUTABLE: ${{ needs.preflight.outputs.publication_tag }}
+          IMMUTABLE: ${{ needs.preflight.outputs.immutable }}
           FLOATING: ${{ needs.preflight.outputs.floating }}
           IMAGE_PROFILE: ${{ needs.preflight.outputs.image_profile }}
           EXPECTED_COUNT: ${{ needs.preflight.outputs.expected_count }}
@@ -545,7 +655,7 @@ jobs:
           assert len(digests) == int(os.environ["EXPECTED_COUNT"])
           assert set(digests) == set(plan["selected"])
           config = os.environ["ORAS_REGISTRY_CONFIG"]
-          immutable = plan["publication_tag"]
+          immutable = plan.get("run_tag") or plan["immutable"]
           floating = os.environ["FLOATING"]
           profile = os.environ["IMAGE_PROFILE"]
           lines = [

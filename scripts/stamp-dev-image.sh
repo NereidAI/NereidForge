@@ -10,6 +10,11 @@ set -euo pipefail
 : "${PLATFORMS:?PLATFORMS is required}"
 
 extra="${EXTRA_BUILD_ARGS:-}"
+canonical_immutable="${CANONICAL_IMMUTABLE:-$IMMUTABLE}"
+# @IMMUTABLE@ selects this run's actual base/publication tag.  Applications
+# use @CANONICAL@ for the exact-SHA version compiled into the frontend, even
+# when a forced rebuild publishes under an additional run-scoped audit tag.
+extra="${extra//@CANONICAL@/$canonical_immutable}"
 extra="${extra//@IMMUTABLE@/$IMMUTABLE}"
 annotation_levels="manifest"
 if [[ "$PLATFORMS" == *,* ]]; then

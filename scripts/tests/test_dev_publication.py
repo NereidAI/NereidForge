@@ -374,7 +374,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
         )
         self.assertIn('matrices = {"base": [], "dependent": []}', planner_source)
         self.assertIn("def _application_plan(", planner_source)
-        self.assertIn("APPLICATION_PLATFORMS", planner_source)
+        self.assertIn("load_application_platforms(root)", planner_source)
         for job_name in ("publish-base", "publish-dependent"):
             job = job_block(self.text, job_name)
             self.assertIn("inputs.image_profile != 'backend-frontend'", job)
@@ -463,7 +463,12 @@ class DevelopmentPublicationTest(unittest.TestCase):
         planner = (ROOT / "scripts/lib/dev_image_publication.py").read_text(encoding="utf-8")
         self.assertIn("PUBLICATION_TAG: ${{ steps.ver.outputs.publication_tag }}", preflight)
         self.assertIn("EXPECTED_COUNT: ${{ steps.ver.outputs.expected_count }}", preflight)
-        self.assertIn("_inspect_publication(oras, name, publication_tag", planner)
+        self.assertIn("_select_publication_target(", planner)
+        for job_name in ("publish-applications", "publish-base", "publish-dependent"):
+            job = job_block(self.text, job_name)
+            self.assertIn("python3 scripts/lib/dev_image_publication.py guard", job)
+            self.assertIn("Read back the immutable publication digest", job)
+            self.assertIn('test "$actual" = "$EXPECTED_DIGEST"', job)
         self.assertIn("_verified_floating_candidate(", planner)
         self.assertIn("immutable collision", planner)
         self.assertIn("raise RegistryError", planner)
@@ -475,7 +480,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
             self.assertEqual(job.count("uses: docker/build-push-action@v6"), 1)
             self.assertIn("contains(fromJSON(needs.preflight.outputs.existing)", job)
             self.assertIn(
-                "tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.publication_tag }}",
+                "tags: ghcr.io/nereidai/${{ matrix.name }}:${{ steps.stamp.outputs.publication_tag }}",
                 job,
             )
         alias = job_block(self.text, "alias-images")
@@ -543,9 +548,10 @@ class DevelopmentPublicationTest(unittest.TestCase):
             output = Path(directory) / "github-output"
             environment = os.environ.copy()
             environment.update(
-                IMMUTABLE="0.0.0-dev-abcdef1",
+                IMMUTABLE="0.0.0-dev-abcdef1-r999",
+                CANONICAL_IMMUTABLE="0.0.0-dev-abcdef1",
                 EXTRA_BUILD_ARGS=(
-                    "VITE_APP_VERSION=@IMMUTABLE@\n"
+                    "VITE_APP_VERSION=@CANONICAL@\n"
                     "# UI image selection must resolve through the floating dev tag;\n"
                     "# the immutable build identity stays in VITE_APP_VERSION.\n"
                     "VITE_IMAGE_TAG=0.0.0-dev\n"
@@ -632,7 +638,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
         self.assertIn("VITE_IMAGE_TAG=0.0.0-dev", job)
         self.assertNotIn("VITE_IMAGE_TAG=@IMMUTABLE@", job)
         # The footer display version still carries the exact build identity.
-        self.assertIn("VITE_APP_VERSION=@IMMUTABLE@", job)
+        self.assertIn("VITE_APP_VERSION=@CANONICAL@", job)
 
     def test_runtime_base_pins_remain_build_time_only(self):
         # RUNTIME_IMAGE/BASE_IMAGE immutable args are Dockerfile FROM bases
@@ -669,7 +675,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
         )
         for job_name in ("publish-applications", "publish-base", "publish-dependent"):
             job = job_block(self.text, job_name)
-            self.assertIn("run: bash scripts/stamp-dev-image.sh", job)
+            self.assertIn("bash scripts/stamp-dev-image.sh", job)
             self.assertIn("annotations: ${{ steps.stamp.outputs.annotations }}", job)
             self.assertNotIn("index,manifest:org.opencontainers", job)
 
