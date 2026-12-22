@@ -291,9 +291,8 @@ class BuilderDockerfileContractTest(unittest.TestCase):
             self.assertIn(base_tag, text)
             self.assertNotIn("rocm6.3", text)
         dev_workflow = DEVELOPMENT_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn(
-            "https://download.pytorch.org/whl/rocm7.2", dev_workflow
-        )
+        self.assertIn("TORCH_ROCM_INDEX: ${{ vars.TORCH_ROCM_INDEX }}", dev_workflow)
+        self.assertNotIn("vars.TORCH_ROCM_INDEX ||", dev_workflow)
         self.assertNotIn("rocm6.3", dev_workflow)
         config_sh = (ROOT / "scripts" / "lib" / "config.sh").read_text(
             encoding="utf-8"
@@ -373,7 +372,7 @@ class BuilderDockerfileContractTest(unittest.TestCase):
         workflow = DEVELOPMENT_WORKFLOW.read_text(encoding="utf-8")
         for job_name in ("publish-base", "publish-dependent"):
             job = job_block(workflow, job_name)
-            self.assertIn("run: bash scripts/stamp-dev-image.sh", job)
+            self.assertIn("bash scripts/stamp-dev-image.sh", job)
             self.assertIn("annotations: ${{ steps.stamp.outputs.annotations }}", job)
             self.assertNotIn("index,manifest:org.opencontainers", job)
 

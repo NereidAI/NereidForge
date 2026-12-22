@@ -222,7 +222,7 @@ class ApplicationInventoryTests(unittest.TestCase):
             self.assertIn(f"file: {expected['file']}\n", entry)
             self.assertIn("platforms: " + ",".join(expected["platforms"]) + "\n", entry)
             self.assertIn(
-                "ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.immutable }}",
+                "ghcr.io/nereidai/${{ matrix.name }}:${{ steps.stamp.outputs.publication_tag }}",
                 job_block(self.dev, "publish-applications"),
             )
         # Hardware matrices are dynamic now: the composed full profile must
@@ -352,13 +352,16 @@ class ImageCompositionTests(unittest.TestCase):
 
     def test_publish_dev_derives_profile_membership_from_the_inventory(self):
         # Profile membership AND build specs are single-sourced in the
-        # inventory; preflight composes dynamic matrices from it (python
-        # module), the existing-tag check reads it via bash, and alias
-        # verification reads it again via python.
+        # inventory; preflight selects and plans through the Python modules,
+        # and alias verification reloads the same inventory for dependency
+        # fingerprints.
         preflight = job_block(self.dev, "preflight")
         alias = job_block(self.dev, "alias-images")
+        planner = (ROOT / "scripts/lib/dev_image_publication.py").read_text(
+            encoding="utf-8"
+        )
         self.assertIn('open("builders/image-inventory.json"', preflight)
-        self.assertIn('Path("builders/image-inventory.json")', alias)
+        self.assertIn('root / "builders" / "image-inventory.json"', planner)
         self.assertIn("actions/checkout@v7", alias)
         for profile_name, size in PROFILE_SIZES.items():
             self.assertIn(f"{profile_name}) expected_count={size}", preflight)
@@ -499,7 +502,7 @@ class DevelopmentGateTests(unittest.TestCase):
         for job_name in ("publish-base", "publish-dependent"):
             job = job_block(self.text, job_name)
             self.assertIn(
-                "tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.immutable }}",
+                "tags: ghcr.io/nereidai/${{ matrix.name }}:${{ steps.stamp.outputs.publication_tag }}",
                 job,
             )
             self.assertNotIn("${{ needs.preflight.outputs.floating }}", job)
@@ -522,6 +525,7 @@ class DevelopmentGateTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             values = dict(line.split("=", 1) for line in output.read_text().splitlines())
             self.assertEqual(values["immutable"], "0.0.0-dev-0123456")
+            self.assertEqual(values["publication_tag"], "0.0.0-dev-0123456")
             self.assertEqual(values["floating"], "0.0.0-dev")
             self.assertEqual(values["image_profile"], "full")
             self.assertEqual(values["expected_count"], "22")
@@ -553,6 +557,26 @@ class DevelopmentGateTests(unittest.TestCase):
             )
             self.assertEqual(application_values["image_profile"], "backend-frontend")
             self.assertEqual(application_values["expected_count"], "2")
+            forced_output = Path(directory) / "forced-output"
+            env.update(
+                IMAGE_PROFILE="full",
+                FORCE_REBUILD="true",
+                GITHUB_RUN_ID="987654",
+                GITHUB_OUTPUT=str(forced_output),
+            )
+            result = subprocess.run(
+                ["bash", "-c", script], env=env, text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            forced_values = dict(
+                line.split("=", 1) for line in forced_output.read_text().splitlines()
+            )
+            self.assertEqual(forced_values["immutable"], "0.0.0-dev-0123456")
+            self.assertEqual(
+                forced_values["publication_tag"], "0.0.0-dev-0123456-r987654"
+            )
+            env.pop("FORCE_REBUILD")
+            env.pop("GITHUB_RUN_ID")
             env["IMAGE_PROFILE"] = "full"
 
             invalid = (
@@ -575,14 +599,18 @@ class DevelopmentGateTests(unittest.TestCase):
 
     def test_immutable_reuse_and_collision_checks_fail_closed(self):
         preflight = job_block(self.text, "preflight")
-        self.assertIn("source scripts/lib/nf_publication.sh", preflight)
-        self.assertIn("EXPECTED_REVISION: ${{ github.sha }}", preflight)
-        self.assertIn('if pre_oras_resolve "$reference"; then', preflight)
-        self.assertIn('_pre_oras manifest fetch "${reference}@${PRE_ORAS_DIGEST}"', preflight)
-        self.assertIn("actual_revision != revision or actual_version != immutable", preflight)
-        self.assertIn("immutable collision", preflight)
-        self.assertIn('if [[ "$status" -eq 10 ]]; then', preflight)
-        self.assertIn("refusing to treat a registry error as absence", preflight)
+        planner = (ROOT / "scripts/lib/dev_image_publication.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("python3 scripts/lib/dev_image_publication.py plan", preflight)
+        self.assertIn("PUBLICATION_TAG: ${{ steps.ver.outputs.publication_tag }}", preflight)
+        self.assertIn("_select_publication_target(", planner)
+        self.assertIn("_validate_existing(", planner)
+        self.assertIn("immutable collision", planner)
+        self.assertIn("def is_not_found_message", planner)
+        self.assertIn("raise RegistryError", planner)
+        self.assertIn("raise RegistryNotFound", planner)
+        self.assertIn("if raced_digest is None:", planner)
         self.assertLess(self.text.index("  preflight:\n"), self.text.index("  publish-base:\n"))
 
     def test_anonymous_verification_precedes_every_selected_floating_alias(self):
@@ -595,21 +623,26 @@ class DevelopmentGateTests(unittest.TestCase):
         self.assertIn("needs.publish-applications.result == 'success'", alias)
         self.assertIn("needs.publish-base.result == 'success'", alias)
         self.assertIn("needs.publish-dependent.result == 'success'", alias)
-        immutable_marker = "- name: Anonymously verify every immutable image and record its digest"
+        immutable_marker = "- name: Anonymously verify publication and original source provenance"
         alias_marker = "- name: Alias floating tags only to anonymously verified immutable digests"
         floating_marker = "- name: Anonymously verify selected floating aliases against immutable digests"
         self.assertLess(alias.index(immutable_marker), alias.index(alias_marker))
         self.assertLess(alias.index(alias_marker), alias.index(floating_marker))
 
         immutable = step_block(alias, immutable_marker)
+        planner = (ROOT / "scripts/lib/dev_image_publication.py").read_text(
+            encoding="utf-8"
+        )
         self.assertIn("runner.temp }}/anonymous/oras-config.json", immutable)
-        self.assertIn('digest = oras(["resolve"], reference)', immutable)
-        self.assertIn('manifest = json.loads(oras(["manifest", "fetch"], reference))', immutable)
-        self.assertIn("annotations.get(\"org.opencontainers.image.revision\") == revision", immutable)
-        self.assertIn("annotations.get(\"org.opencontainers.image.version\") == immutable", immutable)
-        self.assertIn("assert len(images) == expected_count", immutable)
-        self.assertIn('("linux", "amd64") in platforms and ("linux", "arm64") in platforms', immutable)
-        self.assertIn("check=True", immutable)
+        self.assertIn("PLAN_JSON: ${{ needs.preflight.outputs.plan }}", immutable)
+        self.assertIn("EXPECTED_REVISION: ${{ github.sha }}", immutable)
+        self.assertIn("python3 scripts/lib/dev_image_publication.py verify", immutable)
+        self.assertIn("def verify_plan(", planner)
+        self.assertIn("revision != expected[\"source_revision\"]", planner)
+        self.assertIn("version != expected[\"source_version\"]", planner)
+        self.assertIn("def verify_platforms(", planner)
+        self.assertIn("expected_fingerprint = expected.get(\"fingerprint\")", planner)
+        self.assertIn("digest_file.write_text", planner)
         self.assertIn("DIGEST_FILE", immutable)
         for forbidden in ("GHCR_TOKEN", "secrets.", "oras login", "registry login"):
             self.assertNotIn(forbidden, immutable)
@@ -649,9 +682,10 @@ class DevelopmentGateTests(unittest.TestCase):
 
     def test_nf_delivery_has_no_pre_source_dependency(self):
         self.assertNotIn("deploy/pre-nereidforge/scripts", self.text)
-        # Only the image preflight sources the NF helper; the floating chart
-        # job delegates to the shared reusable publication engine.
-        self.assertEqual(self.text.count("source scripts/lib/nf_publication.sh"), 1)
+        # Image planning/verification uses the self-contained stdlib ORAS
+        # planner; the floating chart job delegates to the shared reusable
+        # publication engine.  Neither sources a pre-NF publication script.
+        self.assertEqual(self.text.count("source scripts/lib/nf_publication.sh"), 0)
 
 
 class CacheClassificationTests(unittest.TestCase):

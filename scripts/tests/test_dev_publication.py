@@ -118,6 +118,11 @@ class DevelopmentPublicationTest(unittest.TestCase):
         self.assertIn("  workflow_dispatch:\n", trigger.group(1))
         self.assertIn("      image_profile:\n", trigger.group(1))
         self.assertIn("        default: full\n", trigger.group(1))
+        self.assertIn("      force_rebuild:\n", trigger.group(1))
+        self.assertIn("        default: false\n        type: boolean\n", trigger.group(1))
+        self.assertIn(
+            'publication_tag="${immutable}-r${GITHUB_RUN_ID}"', self.text
+        )
         for option in ("full", "core", "xpu", "cu", "rocm", "backend-frontend"):
             self.assertIn(f"          - {option}\n", trigger.group(1))
         self.assertNotIn("          - cpu-xpu\n", trigger.group(1))
@@ -187,7 +192,9 @@ class DevelopmentPublicationTest(unittest.TestCase):
         self.assertIn(
             "dependent_matrix: ${{ steps.matrix.outputs.dependent_matrix }}", preflight
         )
-        self.assertIn("python3 scripts/lib/dev_build_matrix.py", preflight)
+        self.assertIn("python3 scripts/lib/dev_image_publication.py plan", preflight)
+        self.assertIn("plan: ${{ steps.matrix.outputs.plan }}", preflight)
+        self.assertIn("existing: ${{ steps.matrix.outputs.existing }}", preflight)
         for job_name, output_name in (
             ("publish-base", "base_matrix"),
             ("publish-dependent", "dependent_matrix"),
@@ -208,9 +215,9 @@ class DevelopmentPublicationTest(unittest.TestCase):
 
         alias = job_block(self.text, "alias-images")
         self.assertIn('profile = os.environ["IMAGE_PROFILE"]', alias)
-        self.assertIn('Path("builders/image-inventory.json")', alias)
-        self.assertIn('expected_count = int(os.environ["EXPECTED_COUNT"])', alias)
-        self.assertIn('assert len(images) == expected_count', alias)
+        self.assertIn('PLAN_JSON: ${{ needs.preflight.outputs.plan }}', alias)
+        self.assertIn('EXPECTED_COUNT: ${{ needs.preflight.outputs.expected_count }}', alias)
+        self.assertIn('assert set(digests) == set(plan["selected"])', alias)
         self.assertIn('assert len(digests) == int(os.environ["EXPECTED_COUNT"])', alias)
         self.assertNotIn("assert len(images) == 21", alias)
         self.assertNotIn("assert len(digests) == 21", alias)
@@ -355,15 +362,19 @@ class DevelopmentPublicationTest(unittest.TestCase):
                 1,
                 "each application must occur once in the narrow matrix",
             )
-        # The matrix step emits empty tiers so an application-only dispatch
-        # schedules zero builder runner jobs.
+        # The planner has a separate application branch and emits empty
+        # builder tiers, so an application-only dispatch schedules zero
+        # builder runner jobs without resolving builder bases.
         self.assertIn(
-            'if [[ "$IMAGE_PROFILE" == backend-frontend ]]; then\n'
-            "            # Application-only dispatch must not expand a single builder job.\n"
-            '            for tier in base_matrix dependent_matrix; do',
-            preflight,
+            'if profile == "backend-frontend":',
+            (ROOT / "scripts/lib/dev_image_publication.py").read_text(encoding="utf-8"),
         )
-        self.assertIn('echo "[]"', preflight)
+        planner_source = (ROOT / "scripts/lib/dev_image_publication.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('matrices = {"base": [], "dependent": []}', planner_source)
+        self.assertIn("def _application_plan(", planner_source)
+        self.assertIn("load_application_platforms(root)", planner_source)
         for job_name in ("publish-base", "publish-dependent"):
             job = job_block(self.text, job_name)
             self.assertIn("inputs.image_profile != 'backend-frontend'", job)
@@ -378,6 +389,12 @@ class DevelopmentPublicationTest(unittest.TestCase):
             "fromJSON(needs.preflight.outputs.dependent_matrix).length > 0",
             dependent_condition,
         )
+        self.assertIn(
+            "needs.publish-base.result == 'success' || "
+            "(needs.publish-base.result == 'skipped' && "
+            "fromJSON(needs.preflight.outputs.base_matrix).length == 0)",
+            dependent_condition,
+        )
 
         alias = job_block(self.text, "alias-images")
         self.assertIn(
@@ -386,11 +403,9 @@ class DevelopmentPublicationTest(unittest.TestCase):
         )
         self.assertIn("needs.publish-applications.result == 'success'", alias)
         self.assertIn(
-            'if profile == "backend-frontend":\n'
-            '              # Application-only dispatch never reads the builder inventory.\n'
-            '              images = ["nereidforge-backend", "nereidforge-frontend"]',
-            alias,
+            "python3 scripts/lib/dev_image_publication.py verify", alias
         )
+        self.assertIn("PLAN_FILE: ${{ runner.temp }}/dev-publication-plan.json", alias)
         charts = job_block(self.text, "publish-charts")
         self.assertNotIn("inputs.image_profile != 'backend-frontend'", charts)
         self.assertIn("always()", charts)
@@ -443,12 +458,20 @@ class DevelopmentPublicationTest(unittest.TestCase):
         for name in AMD_NVIDIA_IMAGES:
             self.assertNotIn(name, chart_text)
 
-    def test_existing_images_are_checked_before_any_build(self):
+    def test_existing_images_and_reuse_candidates_are_checked_before_build(self):
         preflight = job_block(self.text, "preflight")
-        self.assertIn("EXPECTED_REVISION: ${{ github.sha }}", preflight)
-        self.assertIn('_pre_oras manifest fetch "${reference}@${PRE_ORAS_DIGEST}"', preflight)
-        self.assertIn("actual_revision != revision or actual_version != immutable", preflight)
-        self.assertIn("immutable collision", preflight)
+        planner = (ROOT / "scripts/lib/dev_image_publication.py").read_text(encoding="utf-8")
+        self.assertIn("PUBLICATION_TAG: ${{ steps.ver.outputs.publication_tag }}", preflight)
+        self.assertIn("EXPECTED_COUNT: ${{ steps.ver.outputs.expected_count }}", preflight)
+        self.assertIn("_select_publication_target(", planner)
+        for job_name in ("publish-applications", "publish-base", "publish-dependent"):
+            job = job_block(self.text, job_name)
+            self.assertIn("python3 scripts/lib/dev_image_publication.py guard", job)
+            self.assertIn("Read back the immutable publication digest", job)
+            self.assertIn('test "$actual" = "$EXPECTED_DIGEST"', job)
+        self.assertIn("_verified_floating_candidate(", planner)
+        self.assertIn("immutable collision", planner)
+        self.assertIn("raise RegistryError", planner)
         self.assertLess(self.text.index("  preflight:\n"), self.text.index("  publish-base:\n"))
 
     def test_floating_images_move_only_after_anonymous_immutable_verification(self):
@@ -457,21 +480,21 @@ class DevelopmentPublicationTest(unittest.TestCase):
             self.assertEqual(job.count("uses: docker/build-push-action@v6"), 1)
             self.assertIn("contains(fromJSON(needs.preflight.outputs.existing)", job)
             self.assertIn(
-                "tags: ghcr.io/nereidai/${{ matrix.name }}:${{ needs.preflight.outputs.immutable }}",
+                "tags: ghcr.io/nereidai/${{ matrix.name }}:${{ steps.stamp.outputs.publication_tag }}",
                 job,
             )
         alias = job_block(self.text, "alias-images")
-        immutable_index = alias.index("Anonymously verify every immutable image and record its digest")
+        immutable_index = alias.index("Anonymously verify publication and original source provenance")
         alias_index = alias.index("Alias floating tags only to anonymously verified immutable digests")
         floating_index = alias.index("Anonymously verify selected floating aliases against immutable digests")
         self.assertLess(immutable_index, alias_index)
         self.assertLess(alias_index, floating_index)
-        self.assertIn('digest = oras(["resolve"], reference)', alias)
-        self.assertIn('manifest = json.loads(oras(["manifest", "fetch"], reference))', alias)
+        self.assertIn("python3 scripts/lib/dev_image_publication.py verify", alias)
+        self.assertIn("source_tag = plan[\"images\"][name][\"source_tag\"]", alias)
         self.assertNotIn("gh release", self.text)
         self.assertNotIn("0.0.1", self.text)
 
-    def stamp(self, platforms):
+    def stamp(self, platforms, fingerprint=""):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "github-output"
             environment = os.environ.copy()
@@ -479,6 +502,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
                 IMMUTABLE="0.0.0-dev-abcdef1",
                 EXTRA_BUILD_ARGS="BASE_IMAGE=example/base:@IMMUTABLE@",
                 PLATFORMS=platforms,
+                INPUT_FINGERPRINT=fingerprint,
                 GITHUB_SHA="abcdef1234567890",
                 GITHUB_OUTPUT=str(output),
             )
@@ -503,6 +527,20 @@ class DevelopmentPublicationTest(unittest.TestCase):
             output_block(single, "build_args"),
         )
 
+    def test_stamp_records_content_fingerprint_only_when_supplied(self):
+        fingerprint = "a" * 64
+        annotations = output_block(
+            self.stamp("linux/amd64", fingerprint), "annotations"
+        )
+        self.assertIn(
+            f"manifest:io.nereidai.forge.dev-input-fingerprint={fingerprint}",
+            annotations,
+        )
+        self.assertNotIn(
+            "dev-input-fingerprint",
+            "\n".join(output_block(self.stamp("linux/amd64"), "annotations")),
+        )
+
     def test_stamp_ignores_comment_lines_in_extra_build_args(self):
         # Workflow build-arg blocks may carry inline documentation. Comments
         # must not be forwarded as build args or treated as variable names.
@@ -510,9 +548,10 @@ class DevelopmentPublicationTest(unittest.TestCase):
             output = Path(directory) / "github-output"
             environment = os.environ.copy()
             environment.update(
-                IMMUTABLE="0.0.0-dev-abcdef1",
+                IMMUTABLE="0.0.0-dev-abcdef1-r999",
+                CANONICAL_IMMUTABLE="0.0.0-dev-abcdef1",
                 EXTRA_BUILD_ARGS=(
-                    "VITE_APP_VERSION=@IMMUTABLE@\n"
+                    "VITE_APP_VERSION=@CANONICAL@\n"
                     "# UI image selection must resolve through the floating dev tag;\n"
                     "# the immutable build identity stays in VITE_APP_VERSION.\n"
                     "VITE_IMAGE_TAG=0.0.0-dev\n"
@@ -599,7 +638,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
         self.assertIn("VITE_IMAGE_TAG=0.0.0-dev", job)
         self.assertNotIn("VITE_IMAGE_TAG=@IMMUTABLE@", job)
         # The footer display version still carries the exact build identity.
-        self.assertIn("VITE_APP_VERSION=@IMMUTABLE@", job)
+        self.assertIn("VITE_APP_VERSION=@CANONICAL@", job)
 
     def test_runtime_base_pins_remain_build_time_only(self):
         # RUNTIME_IMAGE/BASE_IMAGE immutable args are Dockerfile FROM bases
@@ -636,7 +675,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
         )
         for job_name in ("publish-applications", "publish-base", "publish-dependent"):
             job = job_block(self.text, job_name)
-            self.assertIn("run: bash scripts/stamp-dev-image.sh", job)
+            self.assertIn("bash scripts/stamp-dev-image.sh", job)
             self.assertIn("annotations: ${{ steps.stamp.outputs.annotations }}", job)
             self.assertNotIn("index,manifest:org.opencontainers", job)
 

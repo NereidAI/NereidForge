@@ -46,12 +46,19 @@ jobs:
           python-version: "3.12"
 
       - name: Install the existing builder test dependencies
+        env:
+          TORCH_CPU_INDEX: ${{ vars.TORCH_CPU_INDEX }}
         run: |
           python3 -m pip install --disable-pip-version-check \
             pytest PyYAML "boto3>=1.34" "numpy<2.4" onnx onnxruntime \
             opencv-python-headless -r builders/ml-backend/requirements-base.txt
-          python3 -m pip install --disable-pip-version-check \
-            --index-url https://download.pytorch.org/whl/cpu torch
+          if [[ -n "${TORCH_CPU_INDEX:-}" ]]; then
+            python3 -m pip install --disable-pip-version-check \
+              --index-url "$TORCH_CPU_INDEX" torch
+          else
+            # Empty configuration preserves PyPI's pristine upstream behavior.
+            python3 -m pip install --disable-pip-version-check torch
+          fi
 
       - name: Set up Buildx for the required clean-checkout check
         uses: docker/setup-buildx-action@v4

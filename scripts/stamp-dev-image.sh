@@ -10,6 +10,11 @@ set -euo pipefail
 : "${PLATFORMS:?PLATFORMS is required}"
 
 extra="${EXTRA_BUILD_ARGS:-}"
+canonical_immutable="${CANONICAL_IMMUTABLE:-$IMMUTABLE}"
+# @IMMUTABLE@ selects this run's actual base/publication tag.  Applications
+# use @CANONICAL@ for the exact-SHA version compiled into the frontend, even
+# when a forced rebuild publishes under an additional run-scoped audit tag.
+extra="${extra//@CANONICAL@/$canonical_immutable}"
 extra="${extra//@IMMUTABLE@/$IMMUTABLE}"
 annotation_levels="manifest"
 if [[ "$PLATFORMS" == *,* ]]; then
@@ -51,6 +56,12 @@ fi
   printf '%s:org.opencontainers.image.source=https://github.com/NereidAI/NereidForge\n' "$annotation_levels"
   printf '%s:org.opencontainers.image.version=%s\n' "$annotation_levels" "$IMMUTABLE"
   printf '%s:org.opencontainers.image.revision=%s\n' "$annotation_levels" "$GITHUB_SHA"
+  if [[ -n "${INPUT_FINGERPRINT:-}" ]]; then
+    # Content fingerprint is present only for inventory-managed builder images.
+    # Applications retain the original exact-SHA-only development reuse path.
+    printf '%s:io.nereidai.forge.dev-input-fingerprint=%s\n' \
+      "$annotation_levels" "$INPUT_FINGERPRINT"
+  fi
   printf '%s:org.opencontainers.image.vendor=NereidAI\n' "$annotation_levels"
   printf '%s:org.opencontainers.image.licenses=Apache-2.0\n' "$annotation_levels"
   echo "ANNOTATIONS_EOF"
