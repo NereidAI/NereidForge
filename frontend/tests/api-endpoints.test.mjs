@@ -1,4 +1,4 @@
-// Copyright (C) 2026 YIQISOFT
+// Copyright (C) 2026 NereidAI
 // SPDX-License-Identifier: Apache-2.0
 
 // Verify browser API routes and the write-only import token handling contract.
@@ -6,7 +6,6 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { File } from 'node:buffer';
 import ts from 'typescript';
 
 const entryPoint = fileURLToPath(new URL('../src/api/endpoints.ts', import.meta.url));
@@ -161,6 +160,37 @@ test('folder upload sends each relative model path as its multipart filename', a
   const files = body.getAll('file');
   assert.equal(files[0].name, 'weights/pytorch_model.bin');
   assert.equal(files[1].name, 'config.json');
+});
+
+test('publication uses the stable version ID and pool queries carry provenance filters', async () => {
+  const calls = [];
+  const { modelApi, baseModelPoolApi } = loadEndpoints(calls);
+
+  await modelApi.publishVersionToBasePool('mv / 1', {
+    status: 'production', description: 'validated',
+  });
+  await modelApi.publishVersionToBasePool('mv-2');
+  await modelApi.unpublishVersionFromBasePool('mv / 1');
+  await baseModelPoolApi.list({
+    kind: 'llm', source: 'model-version', page: 2, page_size: 10,
+  });
+
+  assert.equal(calls[0].method, 'put');
+  assert.equal(calls[0].url, '/model-versions/mv%20%2F%201/base-publication');
+  assert.deepEqual(calls[0].args[0], {
+    status: 'production', description: 'validated',
+  });
+  assert.equal(calls[1].url, '/model-versions/mv-2/base-publication');
+  assert.deepEqual(calls[1].args[0], {});
+  assert.equal(calls[2].method, 'delete');
+  assert.equal(calls[2].url, '/model-versions/mv%20%2F%201/base-publication');
+  assert.deepEqual(calls[3], {
+    method: 'get',
+    url: '/base-model-pool',
+    args: [{ params: {
+      kind: 'llm', source: 'model-version', page: 2, page_size: 10,
+    } }],
+  });
 });
 
 test('remote model import previews first and creates with the resolved revision', async () => {

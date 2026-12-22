@@ -1,4 +1,4 @@
-<!-- Copyright (C) 2026 YIQISOFT; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright (C) 2026 NereidAI; SPDX-License-Identifier: Apache-2.0 -->
 
 # Model Registry
 
@@ -16,6 +16,13 @@
 - Direct NFS versions are not copied to S3 and do not use that downloader or ephemeral model-disk request; predictors mount the administrator-configured NFS export read-only. Administrators manage and test libraries in **Settings → Storage → NFS model libraries**. For standalone API/Worker processes, mount the export read-only at the same exact path on their host. For Helm, first declare the root under `config.storage.model_nfs_roots` and roll out both Deployments so their Pods receive the volume; kubelet mounts it on whichever node runs each Pod, so administrators do not select or pre-mount individual nodes. Saving in Settings updates authorization immediately but cannot attach a new volume to running Pods. Users choose only a permitted root id and a relative directory, never an arbitrary server, export, or hostPath.
 - A custom deployment domain must be a bare DNS hostname without a scheme, port, path, or wildcard. If it is omitted, NF may generate `<model>-<version>.inference.<platform-domain>` when `platform_domain` is configured.
 - Existing databases must apply migration `001_model_versions_size_bytes_bigint` explicitly before registering bundles larger than the PostgreSQL INTEGER range. New installations create the widened column through the ORM schema definition.
+
+## Publish to Training Base Models
+- **Model Registry** records registered versions and their deployment artifacts. **Training Base Models** is the selectable weight pool for training jobs. Publishing a version adds a pool reference under the deterministic name `<model>@<version>`; it does not copy, move, or relocate S3 artifacts.
+- In the version dialog, choose **Publish to training bases**. A published version can update its pool status and description, or be unpublished. Ordinary authenticated tenant users can manage these registry references; only platform administrators can upload manual pool weights or delete managed pool rows.
+- Eligible versions are `ready` or `deployed`. CV publication requires an S3 `.pt` or `.pth` checkpoint, found from recorded weights, the primary artifact, or sibling files; classification also requires recorded architecture metadata. LLM/VLM publication requires an S3 HuggingFace directory with root `config.json`, resolved from `bundle_uri` or the primary file's parent. ONNX-only, GGUF-only, unsupported-task, missing, and NFS inputs are rejected with an explanatory error.
+- A Hub-only version without a local stable PostgreSQL ID cannot be published. Applying migration `002_base_model_version_publication` is required before using publication on an existing database.
+- Unpublishing removes only the pool reference. Registry metadata, checkpoints, HuggingFace shards, and all other source artifacts are retained. A model or version cannot be deleted while its publication reference exists; unpublish it first.
 
 ## Artifact Bundles and Capabilities
 - Folder uploads remove only the selected outermost folder name and preserve every relative path below it. Do not mix a folder with loose-file selections, and do not combine an archive with other files.
@@ -71,7 +78,7 @@
 ## Deleting Registry Entries
 - Only the enabled local built-in `admin` in the `default` tenant with the current `admin` role can delete a model or one version; tenant admins, operators, and federated namesake accounts cannot.
 - Deleting a model removes all of its registry versions. Hub records are archived and NF records are removed, while S3 artifact bytes are retained. Deleting or cancelling an NFS import/version never deletes the administrator-owned source files.
-- Deployed, deploying, terminating, or failed-undeploy versions whose service still exists must be undeployed successfully first; a 409 response means no partial deletion occurred.
+- Deployed, deploying, terminating, or failed-undeploy versions whose service still exists must be undeployed successfully first. A version referenced by a Training Base Models publication must also be unpublished first. Either 409 response leaves the registry records intact.
 
 ## FAQ
 - **How do I access a deployment?** For conventional runtimes, use the returned domain or URL. For vLLM and llama.cpp RPC, use the displayed OpenAI `/v1` base URL and model name `model`.

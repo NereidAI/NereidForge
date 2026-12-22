@@ -1,4 +1,4 @@
-// Copyright (C) 2026 YIQISOFT
+// Copyright (C) 2026 NereidAI
 // SPDX-License-Identifier: Apache-2.0
 
 import React, { useState } from 'react';
@@ -107,6 +107,12 @@ const menuItems: MenuEntry[] = [
         path: '/training',
       },
       {
+        key: 'baseModels',
+        icon: <InboxOutlined />,
+        label: 'nav.baseModels',
+        path: '/base-models',
+      },
+      {
         key: 'notebooks',
         icon: <FileTextOutlined />,
         label: 'nav.notebooks',
@@ -157,13 +163,6 @@ const menuItems: MenuEntry[] = [
     label: 'nav.groupSystem',
     adminOnly: true,
     children: [
-      {
-        key: 'baseModels',
-        icon: <InboxOutlined />,
-        label: 'nav.baseModels',
-        path: '/base-models',
-        adminOnly: true,
-      },
       {
         key: 'images',
         icon: <ContainerOutlined />,

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 YIQISOFT
+// Copyright (C) 2026 NereidAI
 // SPDX-License-Identifier: Apache-2.0
 
 import React, { useEffect, useState, useCallback, useMemo } from 'react';
@@ -26,7 +26,7 @@ import {
   taskLock,
 } from '../utils/capabilities';
 import type { CapabilityImage, GpuVendorCapacity } from '@api/endpoints';
-import type { TrainingJob, TrainingConfig, TrainingMetrics, TrainingRuntime, Model, Dataset, DatasetVersion, BaseModelPoolEntry } from '@nftypes/api';
+import type { TrainingJob, TrainingConfig, TrainingMetrics, TrainingRuntime, Model, Dataset, DatasetVersion, BaseModelPoolEntry, TrainingBaseModelOption } from '@nftypes/api';
 
 // Augmentation presets — selecting one fills every slider; the advanced panel
 // lets users override individual values. Only shown for the image
@@ -245,7 +245,7 @@ export const Training: React.FC = () => {
   // derives image/architecture options and lock states from these, never from
   // a hardcoded platform list.
   const [capImages, setCapImages] = useState<CapabilityImage[]>([]);
-  const [baseModels, setBaseModels] = useState<Array<{ name: string; uri: string }>>([]);
+  const [baseModels, setBaseModels] = useState<TrainingBaseModelOption[]>([]);
   // CV checkpoints in the managed base-model pool (base-models/cv/*.pt),
   // shown only when checkpoint initialization is selected.
   const [cvPoolEntries, setCvPoolEntries] = useState<BaseModelPoolEntry[]>([]);
@@ -316,7 +316,7 @@ export const Training: React.FC = () => {
     fetchDatasets();
     fetchTrainImages();
     import('@api/client').then(({ default: apiClient }) => {
-      apiClient.get<{ items: Array<{ name: string; uri: string }> }>('/base-models').then((r) => setBaseModels(r.data.items || [])).catch(() => {});
+      apiClient.get<{ items: TrainingBaseModelOption[] }>('/base-models').then((r) => setBaseModels(r.data.items || [])).catch(() => {});
       apiClient.get<{ items: BaseModelPoolEntry[] }>('/base-model-pool?kind=cv&page_size=100').then((r) => setCvPoolEntries(r.data.items || [])).catch(() => {});
       apiClient.get<{ items: TrainableVersion[] }>('/models/trainable-versions').then((r) => setTrainableVersions(r.data.items || [])).catch(() => {});
       settingsApi.getGpuCapacity().then((r) => setGpuCapacity(r.data.vendors || {})).catch(() => {});
@@ -357,6 +357,18 @@ export const Training: React.FC = () => {
     [trainableVersions],
   );
 
+  // Published pool rows carry their parent model ID independently of the
+  // trainable-version selector, including HuggingFace directories.
+  const publishedModelByURI = useMemo(() => {
+    const entries: Array<Pick<BaseModelPoolEntry, 'uri' | 'source_model_id'>> = [
+      ...baseModels,
+      ...cvPoolEntries,
+    ];
+    return new Map(entries
+      .filter((entry) => !!entry.source_model_id)
+      .map((entry) => [entry.uri.replace(/\/+$/, ''), entry.source_model_id as string]));
+  }, [baseModels, cvPoolEntries]);
+
   // Sync the hidden source id and optional target model when a registered
   // checkpoint is selected. Architecture-only initialization has no source
   // model and never passes through this checkpoint-specific handler.
@@ -365,6 +377,12 @@ export const Training: React.FC = () => {
     if (picked) {
       form.setFieldValue('base_model_id', picked.model_id);
       form.setFieldValue('model_id', picked.model_id);
+      return;
+    }
+    const publishedModelId = publishedModelByURI.get(value.trim().replace(/\/+$/, ''));
+    if (publishedModelId) {
+      form.setFieldValue('base_model_id', publishedModelId);
+      form.setFieldValue('model_id', publishedModelId);
       return;
     }
     form.setFieldValue('base_model_id', '');
@@ -1039,7 +1057,12 @@ export const Training: React.FC = () => {
                         <AutoComplete
                           placeholder={t('pages.training.baseModelLlmPlaceholder')}
                           options={[
-                            ...baseModels.map((m) => ({ value: m.uri, label: m.name })),
+                            ...baseModels.map((m) => ({
+                              value: m.uri,
+                              label: m.source_version_id
+                                ? `${m.name} · ${t('pages.baseModels.source_model_version')}`
+                                : m.name,
+                            })),
                             ...continueOptions.llm,
                           ]}
                           onChange={syncStartingWeights}
@@ -1134,7 +1157,9 @@ export const Training: React.FC = () => {
                                   label: t('pages.training.augGroupPool'),
                                   options: cvPoolEntries.map((e) => ({
                                     value: e.uri,
-                                    label: e.name.replace(/\.(?:pt|pth)$/i, ''),
+                                    label: e.source_version_id
+                                      ? `${e.name.replace(/\.(?:pt|pth)$/i, '')} · ${t('pages.baseModels.source_model_version')}`
+                                      : e.name.replace(/\.(?:pt|pth)$/i, ''),
                                   })),
                                 },
                                 {

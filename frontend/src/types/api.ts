@@ -1,4 +1,4 @@
-// Copyright (C) 2026 YIQISOFT
+// Copyright (C) 2026 NereidAI
 // SPDX-License-Identifier: Apache-2.0
 
 export interface User {
@@ -502,7 +502,8 @@ export interface Artifact {
   created_at: string;
 }
 
-// Entry in the user-managed S3 base-model pool (base-models/cv|llm).
+// Entry in the training base-model pool. Manual rows own managed S3 bytes;
+// model-version rows only reference artifacts owned by the Model Registry.
 export interface BaseModelPoolEntry {
   id: string;
   kind: 'cv' | 'llm';
@@ -513,9 +514,28 @@ export interface BaseModelPoolEntry {
   task: string; // detection | segmentation | classification | llm | vlm
   status: string; // original | develop | production
   description: string;
-  source: string; // manual | s3-reconcile | seed
+  source: string; // manual | s3-reconcile | seed | model-version
+  source_model_id?: string | null;
+  source_version_id?: string | null;
+  source_model_name?: string | null;
+  source_version?: string | null;
+  source_label?: string | null;
   uploaded_by: string;
   created_at: string;
+}
+
+// Legacy S3-discovered directory or tenant pool entry shown by the LLM/VLM
+// training-base AutoComplete. Additional legacy fields are intentionally allowed.
+export interface TrainingBaseModelOption {
+  name: string;
+  uri: string;
+  config_ok?: boolean;
+  source?: string | null;
+  source_model_id?: string | null;
+  source_version_id?: string | null;
+  source_model_name?: string | null;
+  source_version?: string | null;
+  [key: string]: unknown;
 }
 
 // TrialDecoderConfig is the per-artifact execution contract selected in the
@@ -652,8 +672,9 @@ export interface ArtifactFormatCatalog {
 }
 
 export interface ModelVersion {
-  id: string;
-  model_id: string;
+  // Hub-only versions have no local PostgreSQL row and therefore no stable ID.
+  id?: string;
+  model_id?: string;
   version: string;
   description?: string;
   file_path: string;
@@ -665,6 +686,10 @@ export interface ModelVersion {
   artifacts_count?: number;
   created_by: string;
   created_at: string;
+  base_model_pool_id?: string | null;
+  base_model_name?: string | null;
+  base_model_status?: string | null;
+  base_model_description?: string | null;
 }
 
 // One file inside a model version's S3 artifact bundle (GET .../versions/v/files)

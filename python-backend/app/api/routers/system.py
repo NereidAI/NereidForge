@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 """System routes: tenants, users, roles, system config, audit, dashboard, ml-backends."""
@@ -527,10 +527,62 @@ class SamSegmentRequest(BaseModel):
     model_version: str = ""
 
 
-@router.get("/base-models")
+class TrainingBaseModelOption(BaseModel):
+    """Describe one selectable LLM base-model URI for the training form."""
+
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+    uri: str
+    config_ok: bool = True
+    source: Optional[str] = None
+    source_model_id: Optional[str] = None
+    source_version_id: Optional[str] = None
+    source_model_name: Optional[str] = None
+    source_version: Optional[str] = None
+
+
+class TrainingBaseModelListResponse(BaseModel):
+    """Return legacy S3-discovered directories plus tenant pool publications."""
+
+    items: list[TrainingBaseModelOption] = Field(default_factory=list)
+    total: int
+
+
+@router.get(
+    "/base-models",
+    response_model=TrainingBaseModelListResponse,
+    summary="List LLM base-model options for training",
+    operation_id="listTrainingBaseModelOptions",
+)
 async def list_base_models(request: Request, svc: Services = Depends(get_svc)):
-    """List S3 base-model pool entries (folders with a config.json)."""
-    return {"items": svc.image.list_base_models(), "total": 0}
+    """Merge legacy S3 HF directories with tenant-scoped LLM pool references.
+
+    Legacy discovery remains necessary for arbitrary pre-existing root folders,
+    and the AutoComplete still permits a manually entered S3 URI. Duplicate
+    names or normalized URIs are collapsed so one artifact appears once.
+    """
+    tenant = request.headers.get("X-Tenant-Id", "default")
+    items: list[dict[str, Any]] = []
+    seen_uris: set[str] = set()
+    seen_names: set[str] = set()
+
+    def _append(entry: dict[str, Any]) -> None:
+        """Append one option unless its name or slash-normalized URI is known."""
+        name = str(entry.get("name") or "")
+        uri = str(entry.get("uri") or "")
+        normalized_uri = uri.rstrip("/")
+        if not name or not uri or normalized_uri in seen_uris or name in seen_names:
+            return
+        seen_uris.add(normalized_uri)
+        seen_names.add(name)
+        items.append(entry)
+
+    for entry in svc.image.list_base_models():
+        _append(dict(entry))
+    for entry in svc.base_model.list_for_training(tenant, "llm"):
+        _append({**entry, "config_ok": True})
+    return {"items": items, "total": len(items)}
 
 
 @router.post("/sam/segment")

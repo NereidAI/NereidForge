@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 """ORM models mirroring the 13 tables defined in the Go schema (internal/store/schema.go)."""
@@ -296,6 +296,15 @@ class BaseModel(Base):
     __table_args__ = (
         UniqueConstraint("tenant_id", "kind", "name"),
         Index("idx_base_models_kind", "kind"),
+        # One published pool reference per immutable model-version row. Manual
+        # rows have NULL here and remain independent of the registry.
+        Index(
+            "uq_base_models_source_version",
+            "source_version_id",
+            unique=True,
+            postgresql_where=text("source_version_id IS NOT NULL"),
+            sqlite_where=text("source_version_id IS NOT NULL"),
+        ),
     )
     id: Mapped[str] = mapped_column(String, primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String, nullable=False)
@@ -310,8 +319,12 @@ class BaseModel(Base):
     # Lifecycle tag: original (upstream pretrained) | develop | production.
     status: Mapped[str] = mapped_column(String, default="develop")
     description: Mapped[str] = mapped_column(String, default="")
-    # How the row entered the pool: manual | s3-reconcile | seed.
+    # How the row entered the pool: manual | s3-reconcile | seed | model-version.
     source: Mapped[str] = mapped_column(String, default="manual")
+    # Stable registry lineage for published references. Both are NULL for
+    # uploaded/discovered weights; source_version_id is idempotency key.
+    source_model_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    source_version_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     uploaded_by: Mapped[str] = mapped_column(String, default="")
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
     updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))

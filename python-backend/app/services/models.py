@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 """Model service: model/version CRUD, artifact streaming, and hub registration.
@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.clients.s3 import SeaweedFSClient
 from app.core.util import iso, new_id, page_bounds
+from app.models.orm import BaseModel as BaseModelORM
 from app.models.orm import Model as ModelORM
 from app.models.orm import ModelVersion as ModelVersionORM
 from app.services.model_format import (
@@ -104,8 +105,15 @@ def _model_dict(m: ModelORM, versions: Optional[list[dict]] = None) -> dict[str,
     }
 
 
-def _version_dict(v: ModelVersionORM) -> dict[str, Any]:
-    """Serialize a ModelVersion to the API response shape."""
+def _version_dict(
+    v: ModelVersionORM, publication: Optional[BaseModelORM] = None,
+) -> dict[str, Any]:
+    """Serialize a version and its optional training-base publication.
+
+    The pool ID is the stable handle used by the unpublish UI. Pool metadata is
+    embedded only for an existing reference so the edit modal can preserve the
+    current lifecycle status and description without a second lookup.
+    """
     meta = v.metadata_ or {}
     onnx_uri = str(meta.get("onnx_uri", "") or "")
     # Prefer ONNX as primary file_path for backward compatibility
@@ -125,6 +133,10 @@ def _version_dict(v: ModelVersionORM) -> dict[str, Any]:
         "artifacts_count": 0,
         "created_by": v.created_by,
         "created_at": iso(v.created_at),
+        "base_model_pool_id": publication.id if publication else None,
+        "base_model_name": publication.name if publication else None,
+        "base_model_status": publication.status if publication else None,
+        "base_model_description": publication.description if publication else None,
     }
 
 
@@ -149,6 +161,19 @@ class ModelDeleteConflict(ValueError):
         super().__init__(
             f"model versions are still deployed or transitioning: {joined}; "
             "undeploy them before deletion"
+        )
+
+
+class ModelPublicationConflict(ValueError):
+    """ModelPublicationConflict identifies versions referenced by the base pool."""
+
+    def __init__(self, versions: list[str]) -> None:
+        """ModelPublicationConflict names versions that must be unpublished first."""
+        self.versions = sorted(versions)
+        joined = ", ".join(self.versions)
+        super().__init__(
+            f"model versions are published as training base models: {joined}; "
+            "unpublish them from the Base Model pool before deletion"
         )
 
 
@@ -278,12 +303,12 @@ class ModelService:
                     latest_versions: list[dict[str, Any]] = []
                     for m in items:
                         pg = self._pg_model_by_name(tenant_id, m["name"])
-                        # Hub versions carry no artifact URI; back-fill
-                        # file_path from PG so artifact counts resolve.
-                        pg_paths = self._pg_version_paths(pg["id"]) if pg else {}
-                        for hv in m["versions"]:
-                            if not hv.get("file_path") and hv.get("version") in pg_paths:
-                                hv["file_path"] = pg_paths[hv["version"]]
+                        # Hub versions carry no local stable ID, artifact URI,
+                        # or publication state. Merge the matching PG rows so
+                        # version actions always target the local registry row.
+                        self._enrich_hub_versions(
+                            tenant_id, pg["id"] if pg else "", m["versions"],
+                        )
                         merged.append({
                             **m,
                             "id": pg["id"] if pg else m["name"],
@@ -377,18 +402,66 @@ class ModelService:
             out.append(_model_dict(m, self._versions_for(m.id, tenant_id)))
         return out
 
-    def _pg_version_paths(self, model_id: str) -> dict[str, str]:
-        """Map PG version id -> primary file_path for hub-version enrichment."""
-        rows = self.db.scalars(
-            select(ModelVersionORM).where(ModelVersionORM.model_id == model_id)
-        ).all()
-        out: dict[str, str] = {}
-        for v in rows:
-            meta = v.metadata_ or {}
-            uri = str(meta.get("onnx_uri", "") or v.file_path or "")
-            if uri:
-                out[v.version] = uri
-        return out
+    def _publications_for_versions(
+        self, tenant_id: str, version_ids: list[str],
+    ) -> dict[str, BaseModelORM]:
+        """Map stable version IDs to their tenant-scoped pool references."""
+        ids = [version_id for version_id in dict.fromkeys(version_ids) if version_id]
+        if not ids:
+            return {}
+        rows = self.db.scalars(select(BaseModelORM).where(
+            and_(
+                BaseModelORM.tenant_id == tenant_id,
+                BaseModelORM.source_version_id.in_(ids),
+            )
+        )).all()
+        return {str(row.source_version_id): row for row in rows}
+
+    def _publication_for_version(
+        self, tenant_id: str, version_id: str,
+    ) -> Optional[BaseModelORM]:
+        """Return one version's publication reference, scoped to its tenant."""
+        return self._publications_for_versions(tenant_id, [version_id]).get(version_id)
+
+    def _serialize_version(self, tenant_id: str, version: ModelVersionORM) -> dict[str, Any]:
+        """Serialize one version with its current tenant-scoped publication."""
+        return _version_dict(version, self._publication_for_version(tenant_id, version.id))
+
+    def _enrich_hub_versions(
+        self, tenant_id: str, model_id: str, versions: list[dict[str, Any]],
+    ) -> None:
+        """Merge local IDs/artifacts/publications into Hub version dictionaries.
+
+        Matching uses the registry-unique version label within the parent model.
+        Hub-only versions remain visible but receive no fabricated stable local
+        ID and therefore cannot be published without a DB-derived S3 artifact.
+        """
+        if not model_id:
+            for version in versions:
+                version.setdefault("base_model_pool_id", None)
+            return
+        rows = self.db.scalars(select(ModelVersionORM).where(
+            and_(
+                ModelVersionORM.model_id == model_id,
+                ModelVersionORM.tenant_id == tenant_id,
+            )
+        )).all()
+        by_label = {row.version: row for row in rows}
+        publications = self._publications_for_versions(
+            tenant_id, [row.id for row in rows],
+        )
+        for index, hub_version in enumerate(versions):
+            row = by_label.get(str(hub_version.get("version") or ""))
+            if row is None:
+                hub_version.setdefault("base_model_pool_id", None)
+                continue
+            local = _version_dict(row, publications.get(row.id))
+            versions[index] = {
+                **hub_version,
+                **local,
+                "name": hub_version.get("name") or local["version"],
+                "state": hub_version.get("state", ""),
+            }
 
     def _attach_artifact_counts(self, versions: list[dict[str, Any]]) -> None:
         """Fill artifacts_count by counting files in each version's S3 prefix.
@@ -435,6 +508,9 @@ class ModelService:
                 for m in hub_models:
                     if m["name"] == ref:
                         pg = self._pg_model_by_name(tenant_id, m["name"])
+                        self._enrich_hub_versions(
+                            tenant_id, pg["id"] if pg else "", m["versions"],
+                        )
                         return {
                             **m,
                             "id": pg["id"] if pg else m["name"],
@@ -496,6 +572,27 @@ class ModelService:
         if blocking:
             raise ModelDeleteConflict(blocking)
 
+    def _ensure_versions_not_published(
+        self, tenant_id: str, versions: list[ModelVersionORM],
+    ) -> None:
+        """Reject registry deletion while any version owns a pool reference.
+
+        The check precedes Hub archival and local deletes. It intentionally
+        covers whole-model deletion because that path removes every version
+        row directly rather than calling delete_version for each one.
+        """
+        if not versions:
+            return
+        by_id = {version.id: version.version for version in versions}
+        publications = self._publications_for_versions(tenant_id, list(by_id))
+        blocking = [
+            by_id[source_version_id]
+            for source_version_id in publications
+            if source_version_id in by_id
+        ]
+        if blocking:
+            raise ModelPublicationConflict(blocking)
+
     def delete_model(self, tenant_id: str, ref: str) -> bool:
         """Archive a model and delete its local records without deleting S3 bytes.
 
@@ -520,6 +617,7 @@ class ModelService:
             )
         ).all()) if m else []
         self._ensure_versions_not_live(versions)
+        self._ensure_versions_not_published(tenant_id, versions)
         # A model may exist only in the hub (no PG row). Resolve the name either
         # from PG or by treating the ref itself as the name.
         model_name = m.name if m else ref
@@ -557,7 +655,7 @@ class ModelService:
         """
         usable = [
             u for u in dict.fromkeys(candidates)
-            if u.lower().endswith(cls._TRAINABLE_SUFFIXES)
+            if u.startswith("s3://") and u.lower().endswith(cls._TRAINABLE_SUFFIXES)
         ]
         if not usable:
             return ""
@@ -565,6 +663,36 @@ class ModelService:
             if u.rsplit("/", 1)[-1].lower().startswith("best"):
                 return u
         return sorted(usable)[0]
+
+    @classmethod
+    def resolve_trainable_checkpoint(
+        cls, s3: SeaweedFSClient, version: ModelVersionORM,
+    ) -> str:
+        """Resolve the best S3 PyTorch checkpoint for one registry version.
+
+        DB-derived ``weights_uri`` and ``file_path`` seed the candidates; the
+        parent prefixes are then scanned for sibling ``.pt``/``.pth`` files so
+        trained versions whose primary path is ONNX can still expose their
+        original weights. NFS and arbitrary URI input never enter this path.
+        S3 listing failures degrade to the explicitly recorded candidates.
+        """
+        meta = version.metadata_ or {}
+        candidates = [str(meta.get("weights_uri") or ""), str(version.file_path or "")]
+        anchors: list[str] = []
+        for uri in list(candidates):
+            if uri.startswith("s3://"):
+                anchors.append(cls._anchor_dir(uri))
+        scanned: set[str] = set()
+        for anchor in dict.fromkeys(anchors):
+            if anchor in scanned:
+                continue
+            scanned.add(anchor)
+            try:
+                for file in s3.list_files_in_dir(anchor + "probe"):
+                    candidates.append(file["uri"])
+            except Exception:
+                continue
+        return cls._pick_trainable(candidates)
 
     def list_trainable_versions(self, tenant_id: str, task_type: str = "") -> list[dict[str, Any]]:
         """List model versions that can serve as a continued-training base.
@@ -591,23 +719,7 @@ class ModelService:
             ).all()
             for v in version_rows:
                 meta = v.metadata_ or {}
-                candidates = [str(meta.get("weights_uri") or "")]
-                candidates.append(str(v.file_path or ""))
-                anchors: list[str] = []
-                for u in list(candidates):
-                    if u:
-                        anchors.append(self._anchor_dir(u))
-                scanned: set[str] = set()
-                for anchor in dict.fromkeys(anchors):
-                    if anchor in scanned:
-                        continue
-                    scanned.add(anchor)
-                    try:
-                        for f in self.s3.list_files_in_dir(anchor + "probe"):
-                            candidates.append(f["uri"])
-                    except Exception:
-                        continue
-                checkpoint = self._pick_trainable(candidates)
+                checkpoint = self.resolve_trainable_checkpoint(self.s3, v)
                 arch = str(meta.get("arch") or "")
                 # A timm state dict cannot be reloaded without knowing the
                 # architecture id; classification versions that predate arch
@@ -663,7 +775,7 @@ class ModelService:
             existing.status = "ready"
             self.db.commit()
             self.db.refresh(existing)
-            return _version_dict(existing)
+            return self._serialize_version(tenant_id, existing)
 
         v = ModelVersionORM(
             id=new_id("mv"),
@@ -679,7 +791,7 @@ class ModelService:
         self.db.add(v)
         self.db.commit()
         self.db.refresh(v)
-        return _version_dict(v)
+        return self._serialize_version(tenant_id, v)
 
     def update_version_metadata(
         self, tenant_id: str, model_id: str, version: str, patch: dict
@@ -701,7 +813,7 @@ class ModelService:
         v.metadata_ = merged
         self.db.commit()
         self.db.refresh(v)
-        return _version_dict(v)
+        return self._serialize_version(tenant_id, v)
 
     def list_versions(self, tenant_id: str, model_id: str) -> list[dict]:
         """List versions of a model (newest first), without S3 artifact counts."""
@@ -734,7 +846,10 @@ class ModelService:
         rows = self.db.scalars(
             base.order_by(ModelVersionORM.created_at.desc()).limit(limit).offset(offset)
         ).all()
-        items = [_version_dict(v) for v in rows]
+        publications = self._publications_for_versions(
+            tenant_id, [v.id for v in rows],
+        )
+        items = [_version_dict(v, publications.get(v.id)) for v in rows]
         if with_artifact_counts:
             self._attach_artifact_counts(items)
         return items, total
@@ -836,7 +951,7 @@ class ModelService:
                 )
             )
         )
-        return _version_dict(v) if v else None
+        return self._serialize_version(tenant_id, v) if v else None
 
     def _resolve_trial_artifact(
         self, v: dict[str, Any], artifact_path: Optional[str] = None, cam: bool = False
@@ -1075,6 +1190,7 @@ class ModelService:
         if not v:
             return False
         self._ensure_versions_not_live([v])
+        self._ensure_versions_not_published(tenant_id, [v])
         # Resolve the model name for hub archiving. Archive first: a failed hub
         # update must not leave an active hub-only version after local deletion.
         model = self.db.get(ModelORM, model_id)

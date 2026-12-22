@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 openapi: 3.0.3
@@ -25,7 +25,9 @@ tags:
   - name: evaluation
     description: Evaluation jobs
   - name: models
-    description: Model version queries (metadata in Kubeflow Hub)
+    description: Model Registry versions, artifacts, serving, and training-base publication
+  - name: baseModels
+    description: Training base-model pool, including references to published registry versions
   - name: system
     description: Platform administration and global runtime settings
   - name: ml-backend
@@ -636,6 +638,289 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ModelArtifactFormatCatalog' }
+
+  /model-versions/{version_id}/base-publication:
+    put:
+      tags: [models, baseModels]
+      summary: Publish a registered version into the training base-model pool
+      description: >-
+        Create or update the idempotent pool reference for a stable PostgreSQL
+        model-version ID. Only ready or deployed tenant-local versions with
+        supported S3 artifacts are accepted. Publication stores the existing
+        checkpoint or HuggingFace directory URI; it never copies artifact bytes.
+        Ordinary authenticated tenant users may call this operation. Omitted
+        status or description values preserve the existing publication metadata.
+      operationId: publishModelVersionToBasePool
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - name: version_id
+          in: path
+          required: true
+          description: Stable local ModelVersion.id, not the Hub version label
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BasePublicationRequest' }
+      responses:
+        '200':
+          description: Created or updated publication reference
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolEntry' }
+        '400':
+          description: Unsupported task or artifact, missing/non-S3 artifact, or invalid status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Selected-tenant access denied by platform policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '404':
+          description: Stable version ID or its tenant-scoped parent model was not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '409':
+          description: A manual row or a different version owns the deterministic pool name
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '422':
+          description: Invalid request body or path parameter
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemErrorResponse' }
+    delete:
+      tags: [models, baseModels]
+      summary: Unpublish a registered version from the training base-model pool
+      description: >-
+        Remove only the tenant-scoped pool reference. Registry metadata, S3
+        checkpoints, and HuggingFace model directories are preserved. Repeating
+        DELETE for a valid version that is already unpublished returns 200.
+        The source version and parent model are checked in the selected tenant
+        before the pool row is accessed.
+      operationId: unpublishModelVersionFromBasePool
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - name: version_id
+          in: path
+          required: true
+          description: Stable local ModelVersion.id, not the Hub version label
+          schema: { type: string }
+      responses:
+        '200':
+          description: Publication removed or already absent
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolDeleteResponse' }
+        '400':
+          description: The publication request is invalid
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Selected-tenant access denied by platform policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '404':
+          description: Stable version ID or its tenant-scoped parent model was not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '409':
+          description: The publication cannot be removed because of an ownership conflict
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '422':
+          description: Invalid path parameter
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemErrorResponse' }
+
+  /base-model-pool:
+    get:
+      tags: [baseModels]
+      summary: List training base-model pool entries
+      description: >-
+        Return the selected tenant's managed uploads, S3-reconciled rows, and
+        published Model Registry references. All authenticated tenant users
+        may list and select these entries for training.
+      operationId: listBaseModelPool
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string, enum: [cv, llm] }
+        - name: source
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [manual, s3-reconcile, seed, model-version]
+        - name: search
+          in: query
+          required: false
+          schema: { type: string }
+        - name: page
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: page_size
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, default: 20 }
+      responses:
+        '200':
+          description: One newest-first page of pool entries
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolListResponse' }
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+    post:
+      tags: [baseModels]
+      summary: Upload manual CV checkpoints or an LLM model directory
+      description: >-
+        Platform administrators only. CV files are stored under
+        base-models/cv/. An LLM upload is either one ZIP or multiple files and
+        must contain config.json at the model-directory root. Manual uploads
+        cannot replace a published registry reference with the same name.
+      operationId: uploadBaseModelPoolEntries
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [kind, files]
+              properties:
+                kind: { type: string, enum: [cv, llm] }
+                name:
+                  type: string
+                  description: Directory name for LLM uploads; required for multiple files
+                framework: { type: string, enum: [pytorch, tensorflow, onnx] }
+                task: { type: string, enum: [detection, segmentation, classification, llm, vlm] }
+                status: { type: string, enum: [original, develop, production], default: develop }
+                description: { type: string }
+                files:
+                  type: array
+                  minItems: 1
+                  items: { type: string, format: binary }
+      responses:
+        '200':
+          description: Uploaded or replaced manual pool rows
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolUploadResponse' }
+        '400':
+          description: Invalid file, metadata, archive path, or missing LLM config.json
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Platform administrator required
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '409':
+          description: A published registry reference owns the requested name
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '422':
+          description: Missing required form fields or files
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemErrorResponse' }
+
+  /base-model-pool/{row_id}:
+    delete:
+      tags: [baseModels]
+      summary: Delete a manual base-model pool entry
+      description: >-
+        Platform administrators only. Manual and S3-reconciled rows also have
+        their managed pool objects deleted. Published model-version rows are
+        reference-only: deleting them through this endpoint never deletes
+        registry artifacts. Ordinary users should use the version-scoped
+        base-publication operation.
+      operationId: deleteBaseModelPoolEntry
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - name: row_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Pool row deleted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolDeleteResponse' }
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Platform administrator required
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '404':
+          description: Pool row not found in the selected tenant
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
+        '422':
+          description: Invalid row ID
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemErrorResponse' }
+
+  /base-models:
+    get:
+      tags: [baseModels, training]
+      summary: List LLM base-model options for training
+      description: >-
+        Merge legacy S3-discovered HuggingFace directories with the selected
+        tenant's LLM/VLM pool entries, including published registry references.
+        Entries are deduplicated by normalized URI and name. The training form
+        also accepts an arbitrary operator-entered S3 URI directly.
+      operationId: listTrainingBaseModelOptions
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Merged and deduplicated training options
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TrainingBaseModelListResponse' }
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
 
   /models:
     get:
@@ -2397,12 +2682,135 @@ components:
           type: string
           example: 'model versions are still deployed or transitioning: v1; undeploy them before deletion'
 
+    BasePublicationRequest:
+      type: object
+      description: >-
+        Optional training-pool metadata. Omitting a field preserves the value
+        on an existing publication; on first publication status defaults to
+        develop and description to an empty string.
+      properties:
+        status:
+          type: string
+          enum: [original, develop, production]
+        description:
+          type: string
+          description: Training-pool notes, independent of the registry version description
+
+    BaseModelPoolEntry:
+      type: object
+      required: [id, kind, name, uri, source]
+      properties:
+        id: { type: string, description: Stable pool-row ID }
+        kind: { type: string, enum: [cv, llm] }
+        name:
+          type: string
+          description: Display and unique-within-kind name; publications use model@version
+        uri:
+          type: string
+          description: Existing managed S3 checkpoint/directory or the registry artifact URI
+        size_bytes: { type: integer, format: int64, minimum: 0 }
+        framework: { type: string, enum: [pytorch, tensorflow, onnx] }
+        task: { type: string, enum: [detection, segmentation, classification, llm, vlm] }
+        status: { type: string, enum: [original, develop, production] }
+        description: { type: string }
+        source:
+          type: string
+          enum: [manual, s3-reconcile, seed, model-version]
+        source_model_id:
+          type: string
+          nullable: true
+          description: Stable registry parent-model ID for published references
+        source_version_id:
+          type: string
+          nullable: true
+          description: Stable registry model-version ID and publication idempotency key
+        source_model_name:
+          type: string
+          nullable: true
+          description: Tenant-scoped parent model name, enriched from the registry
+        source_version:
+          type: string
+          nullable: true
+          description: Registry version label, enriched from the source version
+        source_label:
+          type: string
+          nullable: true
+          description: Optional source label from version metadata or its description
+        uploaded_by: { type: string }
+        created_at: { type: string, format: date-time, nullable: true }
+
+    BaseModelPoolListResponse:
+      type: object
+      required: [items, total, page, page_size, total_pages]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/BaseModelPoolEntry' }
+        total: { type: integer, minimum: 0 }
+        page: { type: integer, minimum: 1 }
+        page_size: { type: integer, minimum: 1 }
+        total_pages: { type: integer, minimum: 0 }
+
+    BaseModelPoolUploadResponse:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/BaseModelPoolEntry' }
+        total: { type: integer, minimum: 0 }
+
+    BaseModelPoolDeleteResponse:
+      type: object
+      required: [deleted]
+      properties:
+        deleted: { type: boolean, enum: [true] }
+
+    BaseModelPoolErrorResponse:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: string
+          example: only ready or deployed model versions can be published as training base models
+
+    TrainingBaseModelOption:
+      type: object
+      required: [name, uri]
+      additionalProperties: true
+      properties:
+        name: { type: string }
+        uri: { type: string, description: S3 checkpoint or HuggingFace directory URI }
+        config_ok: { type: boolean, default: true }
+        source: { type: string, nullable: true }
+        source_model_id: { type: string, nullable: true }
+        source_version_id: { type: string, nullable: true }
+        source_model_name: { type: string, nullable: true }
+        source_version: { type: string, nullable: true }
+
+    TrainingBaseModelListResponse:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/TrainingBaseModelOption' }
+        total: { type: integer, minimum: 0 }
+
     ModelVersion:
       type: object
-      required: [id, model_id, version, status]
+      required: [version, status]
       properties:
-        id: { type: string }
-        model_id: { type: string }
+        id:
+          type: string
+          nullable: true
+          description: >-
+            Stable local PostgreSQL version ID. Hub-only versions can omit it;
+            such versions cannot be published through the stable-ID endpoint.
+        model_id:
+          type: string
+          nullable: true
+          description: Stable local parent-model ID when a PostgreSQL row exists
         version: { type: string }
         description: { type: string }
         file_path: { type: string, format: uri, description: Canonical primary artifact URI }
@@ -2435,6 +2843,16 @@ components:
               metrics: { type: object }
               benchmark: { type: object }
         lineage: { type: object, description: 'base_model/dataset/code/hyperparams' }
+        base_model_pool_id:
+          type: string
+          nullable: true
+          description: Existing publication row ID, or null when the version is unpublished
+        base_model_name: { type: string, nullable: true }
+        base_model_status:
+          type: string
+          nullable: true
+          enum: [original, develop, production, null]
+        base_model_description: { type: string, nullable: true }
 
     ModelTrialTensor:
       type: object
