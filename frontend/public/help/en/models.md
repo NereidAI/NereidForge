@@ -78,8 +78,8 @@
 ## Deleting Registry Entries
 - Only the enabled local built-in `admin` in the `default` tenant with the current `admin` role can delete a model or one version; tenant admins, operators, and federated namesake accounts cannot.
 - Deleting a model removes all of its registry versions. Hub records are archived and NF records are removed, while S3 artifact bytes are retained. Deleting or cancelling an NFS import/version never deletes the administrator-owned source files.
-- Undeploy also stops a still-running deployment task and asks KFP to terminate only that task's run. Cancellation does not delete an InferenceService, model record, or S3/NFS artifact; it reports the last confirmed live state. `unknown` means Kubernetes could not be read and is not proof of absence. Use undeploy to remove the live service after reviewing that state.
-- Deployed, deploying, terminating, or failed-undeploy versions whose service still exists must be undeployed successfully first. A version referenced by a Training Base Models publication must also be unpublished first. Either 409 response leaves the registry records intact.
+- While deployment is in progress, **Cancel deployment** stops that task and asks KFP to terminate only its run. It does not delete an InferenceService, model record, or S3/NFS artifact. **Undeploy** is a separate explicit operation that deletes the live service. After cancellation or failure, review `absent`, `present_ready`, `present_not_ready`, or `unknown`; `unknown` means Kubernetes could not be read and is not proof of absence.
+- Deployed, deploying, terminating, failed-undeploy, and failed/cancelled versions with confirmed or possibly present service state must be undeployed successfully before registry deletion. A version referenced by a Training Base Models publication must also be unpublished first. Either 409 response leaves the registry records intact.
 
 ## FAQ
 - **How do I access a deployment?** For conventional runtimes, use the returned domain or URL. For vLLM and llama.cpp RPC, use the displayed OpenAI `/v1` base URL and model name `model`.

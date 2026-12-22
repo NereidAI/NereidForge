@@ -30,6 +30,7 @@ const Deployments: React.FC = () => {
   const [deployOpen, setDeployOpen] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [undeployingName, setUndeployingName] = useState<string | null>(null);
+  const [cancellingName, setCancellingName] = useState<string | null>(null);
   const [computeResources, setComputeResources] = useState<ComputeResource[]>([]);
   const [rpcWorkers, setRpcWorkers] = useState<RpcWorkerDirectoryEntry[]>([]);
   const [errorDetail, setErrorDetail] = useState<DeployedService | null>(null);
@@ -202,6 +203,20 @@ const Deployments: React.FC = () => {
     }
   };
 
+  const handleCancelDeploy = async (row: DeployedService) => {
+    if (!row.model_id || !row.model_version) return;
+    setCancellingName(row.name);
+    try {
+      await modelApi.cancelDeploy(row.model_id, row.model_version);
+      message.success(t('pages.models.cancelDeployRequested'));
+      load();
+    } catch (e: unknown) {
+      message.error(apiErrorMessage(e, t('pages.models.deployFailed')));
+    } finally {
+      setCancellingName(null);
+    }
+  };
+
   const columns = [
     {
       title: t('pages.deployments.status'),
@@ -269,9 +284,26 @@ const Deployments: React.FC = () => {
       width: 120,
       render: (_: unknown, r: DeployedService) => (
         <Space>
-          <Popconfirm title={t('pages.models.undeploy')} onConfirm={() => handleUndeploy(r.name, r.namespace)}>
-            <Button size="small" danger icon={<StopOutlined />} loading={undeployingName === r.name} disabled={!!undeployingName || r.state === 'terminating'}>{r.state === 'terminating' ? t('pages.models.undeploying') : t('pages.models.undeploy')}</Button>
-          </Popconfirm>
+          {r.state === 'deploying' ? (
+            <Popconfirm
+              title={t('pages.models.cancelDeploy')}
+              description={t('pages.models.cancelDeployConfirm')}
+              onConfirm={() => handleCancelDeploy(r)}
+            >
+              <Button
+                size="small"
+                icon={<StopOutlined />}
+                loading={cancellingName === r.name}
+                disabled={!!cancellingName || !!undeployingName}
+              >
+                {t('pages.models.cancelDeploy')}
+              </Button>
+            </Popconfirm>
+          ) : (
+            <Popconfirm title={t('pages.models.undeploy')} onConfirm={() => handleUndeploy(r.name, r.namespace)}>
+              <Button size="small" danger icon={<StopOutlined />} loading={undeployingName === r.name} disabled={!!undeployingName || r.state === 'terminating'}>{r.state === 'terminating' ? t('pages.models.undeploying') : t('pages.models.undeploy')}</Button>
+            </Popconfirm>
+          )}
         </Space>
       ),
     },

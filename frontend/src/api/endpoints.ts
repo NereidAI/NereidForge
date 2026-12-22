@@ -462,6 +462,10 @@ export const modelApi = {
       payload,
     );
   },
+  cancelDeploy: (modelId: string, version: string) =>
+    apiClient.post<{ task_id: string; state: 'cancelling'; message: string }>(
+      `/models/${modelId}/versions/${version}/cancel-deploy`,
+    ),
   undeploy: (modelId: string, version: string) =>
     apiClient.post(`/models/${modelId}/versions/${version}/undeploy`),
   undeployByName: (name: string, namespace?: string) =>

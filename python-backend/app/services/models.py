@@ -909,16 +909,11 @@ class ModelService:
             deploy_state = str(
                 meta.get("deploy_status") or ("ready" if meta.get("deployed") else "deploying")
             )
-            # Failed/cancelled rows need a confirmed 404: describe() alone
-            # collapses "absent" and "API unavailable" into the same empty
-            # readiness bundle. Other states keep the cheaper describe path.
-            observe_presence = deploy_state in {"cancelled", "failed"}
+            # Every lifecycle row needs the same tri-state distinction:
+            # confirmed absence, present with readiness, or unknown API state.
+            observe_presence = True
             if service_name and serving_reader.available:
-                live = (
-                    serving_reader.observe(service_name, ns)
-                    if observe_presence
-                    else serving_reader.describe(service_name, ns)
-                )
+                live = serving_reader.observe(service_name, ns)
             else:
                 live = {}
             db_error = str(meta.get("deploy_error", "") or "")
@@ -1267,14 +1262,26 @@ class ModelService:
     def mark_deploying(
         self, tenant_id: str, model_id: str, version: str,
         service: str, runtime: str, domain: str, task_id: str,
-    ) -> None:
-        """Record that an async deploy task was enqueued for a version."""
+    ) -> bool:
+        """mark_deploying atomically reserves a version for a new deploy task.
+
+        The caller adds the AsyncTask to the same session before this method
+        commits, so an undeploy that subsequently obtains the version lock can
+        always see and cancel the task. Returns False and rolls back the new
+        task when the version is already deploying or terminating.
+        """
         v = self._get_version_row(
             tenant_id, model_id, version, for_update=True,
         )
         if not v:
-            return
+            self.db.rollback()
+            return False
         md = dict(v.metadata_ or {})
+        if v.status == "deploying" or md.get("deploy_status") in {
+            "deploying", "terminating",
+        }:
+            self.db.rollback()
+            return False
         md.update({
             "deployed": False,
             "deploy_status": "deploying",
@@ -1290,6 +1297,7 @@ class ModelService:
         v.metadata_ = md
         v.status = "deploying"
         self.db.commit()
+        return True
 
     def _deploy_task_status(self, task_id: str) -> str:
         """Read the current task state without the session's stale identity map.
@@ -1303,6 +1311,7 @@ class ModelService:
         status = self.db.scalar(
             select(AsyncTask.status)
             .where(AsyncTask.id == task_id)
+            .with_for_update()
             .execution_options(populate_existing=True)
         )
         return str(status or "")
@@ -1323,6 +1332,7 @@ class ModelService:
             tenant_id, model_id, version, for_update=bool(task_id),
         )
         if not v:
+            self.db.rollback()
             return False
         md = dict(v.metadata_ or {})
         current_task = str(md.get("deploy_task_id", "") or "")
@@ -1335,6 +1345,9 @@ class ModelService:
             or md.get("deploy_status") != "deploying"
             or self._deploy_task_status(task_id) in {"cancelled", "failed"}
         ):
+            # Release the version/task row locks before the caller performs
+            # cancellation reconciliation or terminal task cleanup.
+            self.db.rollback()
             return False
         md.update({
             "deployed": True,
@@ -1424,10 +1437,12 @@ class ModelService:
         """
         v = self._get_version_row(tenant_id, model_id, version, for_update=True)
         if not v:
+            self.db.rollback()
             return False
         md = dict(v.metadata_ or {})
         current_task = str(md.get("deploy_task_id", "") or "")
         if current_task != task_id or md.get("deploy_status") != "deploying":
+            self.db.rollback()
             return False
         md["deployed"] = deployed
         md["deploy_live_state"] = live_state
@@ -1466,7 +1481,7 @@ class ModelService:
         for key in (
             "deployed", "service", "domain", "deploy_status", "deploy_error",
             "deploy_task_id", "undeploy_task_id", "deployed_at",
-            "deploy_live_state", "deploy_ready",
+            "deploy_live_state", "deploy_ready", "undeploy_previous",
         ):
             md.pop(key, None)
         v.metadata_ = md
@@ -1476,24 +1491,96 @@ class ModelService:
 
     def mark_terminating(
         self, tenant_id: str, model_id: str, version: str, undeploy_task_id: str
-    ) -> None:
-        """Record that an undeploy was submitted and is being verified.
+    ) -> str:
+        """mark_terminating reserves a version for one undeploy verification.
 
-        The row stays visible in Deployments (status stays "deployed") with
-        deploy_status="terminating" until the worker confirms the live object
-        is gone; this prevents DB/cluster divergence if the deletion fails.
+        Any deployment task visible under the same version lock is cancelled
+        in this transaction, closing the race where a deploy is enqueued after
+        the API's preliminary cancellation. A duplicate request returns the
+        existing owner ID without replacing it; an unknown version returns "".
         """
+        from app.models.orm import AsyncTask
+
         v = self._get_version_row(
             tenant_id, model_id, version, for_update=True,
         )
         if not v:
-            return
+            self.db.rollback()
+            return ""
         md = dict(v.metadata_ or {})
+        if md.get("deploy_status") == "terminating":
+            owner = str(md.get("undeploy_task_id", "") or "")
+            if owner:
+                self.db.rollback()
+                return owner
+        deploy_task_id = str(md.get("deploy_task_id", "") or "")
+        if md.get("deploy_status") == "deploying" and deploy_task_id:
+            task = self.db.scalar(
+                select(AsyncTask)
+                .where(AsyncTask.id == deploy_task_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if task and task.status in {"pending", "processing", "paused"}:
+                task.status = "cancelled"
+        # KFP submission happens after this reservation. Preserve the exact
+        # pre-undeploy lifecycle so a failed submission can be rolled back
+        # without falsely marking a never-deployed version as deployed.
+        md["undeploy_previous"] = {
+            "status": v.status,
+            "deploy_status": md.get("deploy_status"),
+            "deploy_error": md.get("deploy_error"),
+            "had_deploy_error": "deploy_error" in md,
+        }
         md["deploy_status"] = "terminating"
         md["deploy_error"] = ""
         md["undeploy_task_id"] = undeploy_task_id
         v.metadata_ = md
         self.db.commit()
+        return undeploy_task_id
+
+    def abort_undeploy(
+        self, tenant_id: str, model_id: str, version: str, undeploy_task_id: str,
+    ) -> bool:
+        """abort_undeploy restores the lifecycle after KFP deletion submission fails.
+
+        The reservation is fenced by its exact task ID. This method is only for
+        failures before the delete run was accepted; after submission, callers
+        must retain ``terminating`` for live verification rather than allowing
+        a new deployment to race an asynchronous deletion.
+        """
+        v = self._get_version_row(
+            tenant_id, model_id, version, for_update=True,
+        )
+        if not v:
+            self.db.rollback()
+            return False
+        md = dict(v.metadata_ or {})
+        previous = md.get("undeploy_previous") or {}
+        if (
+            md.get("deploy_status") != "terminating"
+            or str(md.get("undeploy_task_id", "") or "") != undeploy_task_id
+            or not previous
+        ):
+            self.db.rollback()
+            return False
+        previous_status = str(previous.get("status") or "")
+        if previous_status:
+            v.status = previous_status
+        previous_deploy_status = previous.get("deploy_status")
+        if previous_deploy_status:
+            md["deploy_status"] = previous_deploy_status
+        else:
+            md.pop("deploy_status", None)
+        if previous.get("had_deploy_error"):
+            md["deploy_error"] = previous.get("deploy_error") or ""
+        else:
+            md.pop("deploy_error", None)
+        md.pop("undeploy_task_id", None)
+        md.pop("undeploy_previous", None)
+        v.metadata_ = md
+        self.db.commit()
+        return True
 
     def mark_undeploy_failed(
         self, tenant_id: str, model_id: str, version: str, error: str, *, task_id: str,
@@ -1519,6 +1606,7 @@ class ModelService:
         md["deploy_status"] = "undeploy_failed"
         md["deploy_error"] = (error or "")[:2000]
         md.pop("undeploy_task_id", None)
+        md.pop("undeploy_previous", None)
         v.metadata_ = md
         v.status = "deployed"
         self.db.commit()
@@ -1548,11 +1636,17 @@ class ModelService:
         task_id = str(md.get("deploy_task_id", "") or "")
         if not task_id:
             return False
-        t = self.db.get(AsyncTask, task_id)
+        t = self.db.scalar(
+            select(AsyncTask)
+            .where(AsyncTask.id == task_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         if t and t.status in ("pending", "processing", "paused"):
             t.status = "cancelled"
             self.db.commit()
             return True
+        self.db.rollback()
         return False
 
     def _versions_for(self, model_id: str, tenant_id: str) -> list[dict]:

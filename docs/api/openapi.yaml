@@ -1516,6 +1516,68 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ModelUploadError' }
 
+  /models/{model_name}/versions/{version}/cancel-deploy:
+    post:
+      tags: [models]
+      summary: Cancel the active deployment without deleting its InferenceService
+      description: >-
+        Marks the owning model_deploy task cancelled. The Worker interrupts only
+        that task's KFP/readiness waits and records the observed live state.
+        Cancellation never deletes an InferenceService, model record, or artifact;
+        use the separate undeploy operation to remove the live object.
+      operationId: cancelModelDeployment
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/ModelRef'
+        - in: path
+          name: version
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Cancellation requested
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CancelDeployResponse' }
+        '404':
+          description: Model not found
+        '409':
+          description: No active deployment task exists for this version
+
+  /models/{model_name}/versions/{version}/undeploy:
+    post:
+      tags: [models]
+      summary: Delete a model version's InferenceService and verify absence
+      description: >-
+        Cancels any active deployment under the same lifecycle lock, submits the
+        task-owned service deletion, and verifies a confirmed 404 before clearing
+        deployment metadata. A Kubernetes read failure is not treated as absence.
+      operationId: undeployModelVersion
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/ModelRef'
+        - in: path
+          name: version
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Undeploy verification task enqueued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [undeployed, service, run_id, task_id]
+                properties:
+                  undeployed: { type: boolean, example: true }
+                  service: { type: string }
+                  run_id: { type: string }
+                  task_id: { type: string }
+        '404':
+          description: Model not found
+        '409':
+          description: An undeployment is already in progress
+
   /models/{model_name}/versions/{version}/serving:
     get:
       tags: [models]
@@ -2312,6 +2374,15 @@ components:
             enum: [vllm_vram_fit_not_verified]
         message: { type: string, example: deployment started }
 
+    CancelDeployResponse:
+      type: object
+      required: [cancelled, task_id, state, message]
+      properties:
+        cancelled: { type: boolean, example: true }
+        task_id: { type: string }
+        state: { type: string, enum: [cancelling] }
+        message: { type: string }
+
     OpenAIEndpointFields:
       type: object
       description: Present for HuggingFace/vLLM and GGUF/llama.cpp RPC services; omitted for other runtimes.
@@ -2347,8 +2418,9 @@ components:
               type: string
               enum: [absent, present_ready, present_not_ready, unknown]
               description: >-
-                Confirmed InferenceService presence and readiness after a failed or
-                cancelled deployment. unknown does not prove that the object is absent.
+                Current InferenceService presence and readiness. unknown means the
+                Kubernetes read failed and does not prove that the object is absent;
+                ready is omitted in that case.
             error: { type: string }
 
     DeployedServiceResponse:

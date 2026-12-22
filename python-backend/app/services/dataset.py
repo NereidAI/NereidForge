@@ -1067,7 +1067,16 @@ class DatasetService:
         the API must survive an in-flight worker progress callback, otherwise a
         stopped task would flip back to "processing" before the gate aborts it.
         """
-        t = self.db.get(AsyncTask, id)
+        # Lock and refresh the row: a long-lived Worker session may still hold
+        # the pre-cancellation status in its identity map. A stale progress
+        # callback must not turn a user's committed ``cancelled`` row back to
+        # ``processing`` before the cancellation gate observes it.
+        t = self.db.scalar(
+            select(AsyncTask)
+            .where(AsyncTask.id == id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         if t:
             t.progress = progress
             if t.status not in _TASK_TERMINAL_STATUSES:
@@ -1076,16 +1085,32 @@ class DatasetService:
             self.db.commit()
 
     def fail_async_task(self, id: str, msg: str) -> None:
-        """Mark an async task failed and discard one-time source credentials."""
+        """Fail a nonterminal task atomically and discard source credentials.
+
+        The conditional UPDATE prevents a stale Worker session from replacing
+        a cancellation or completion committed after its earlier read.
+        """
         t = self.db.get(AsyncTask, id)
-        if t and t.status not in ("cancelled", "completed"):
-            finished_at = now_utc()
-            t.status = "failed"
-            t.error_message = msg
-            t.completed_at = finished_at
-            t.updated_at = finished_at
-            t.params = strip_sensitive_task_params(t.params)
+        if not t or t.status in _TASK_TERMINAL_STATUSES:
+            return
+        finished_at = now_utc()
+        params = strip_sensitive_task_params(t.params)
+        result = self.db.execute(
+            update(AsyncTask)
+            .where(and_(
+                AsyncTask.id == id,
+                AsyncTask.status.notin_(_TASK_TERMINAL_STATUSES),
+            ))
+            .values(
+                status="failed", error_message=msg, completed_at=finished_at,
+                updated_at=finished_at, params=params,
+            )
+        )
+        if result.rowcount:
             self.db.commit()
+            self.db.expire_all()
+        else:
+            self.db.rollback()
 
     def finish_cancelled_async_task(self, id: str, message: str) -> None:
         """Record terminal detail and completion time on a cancelled task.
@@ -1096,25 +1121,47 @@ class DatasetService:
         parameters and worker ownership are removed as on every terminal task.
         """
         t = self.db.get(AsyncTask, id)
-        if t and t.status == "cancelled":
-            finished_at = now_utc()
-            t.error_message = (message or "task cancelled by user")[:4000]
-            t.completed_at = finished_at
-            t.updated_at = finished_at
-            t.params = strip_sensitive_task_params(t.params)
+        if not t or t.status != "cancelled":
+            return
+        finished_at = now_utc()
+        params = strip_sensitive_task_params(t.params)
+        result = self.db.execute(
+            update(AsyncTask)
+            .where(and_(AsyncTask.id == id, AsyncTask.status == "cancelled"))
+            .values(
+                error_message=(message or "task cancelled by user")[:4000],
+                completed_at=finished_at, updated_at=finished_at, params=params,
+            )
+        )
+        if result.rowcount:
             self.db.commit()
+            self.db.expire_all()
+        else:
+            self.db.rollback()
 
     def complete_async_task(self, id: str) -> None:
-        """Mark an async task as completed (progress 100)."""
+        """Complete a live task atomically without overwriting cancellation."""
         t = self.db.get(AsyncTask, id)
-        if t and t.status not in ("cancelled", "failed"):
-            finished_at = now_utc()
-            t.status = "completed"
-            t.progress = 100
-            t.completed_at = finished_at
-            t.updated_at = finished_at
-            t.params = strip_sensitive_task_params(t.params)
+        if not t or t.status in ("cancelled", "failed"):
+            return
+        finished_at = now_utc()
+        params = strip_sensitive_task_params(t.params)
+        result = self.db.execute(
+            update(AsyncTask)
+            .where(and_(
+                AsyncTask.id == id,
+                AsyncTask.status.notin_(("cancelled", "failed", "completed")),
+            ))
+            .values(
+                status="completed", progress=100, completed_at=finished_at,
+                updated_at=finished_at, params=params,
+            )
+        )
+        if result.rowcount:
             self.db.commit()
+            self.db.expire_all()
+        else:
+            self.db.rollback()
 
     def merge_async_task_params(self, id: str, extra: dict[str, Any]) -> None:
         """Merge extra fields into an async task's params (used by worker)."""

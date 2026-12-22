@@ -1834,6 +1834,7 @@ class Worker:
             domain=domain,
             ingress_class=ingress_class,
         )
+        self._check_deploy_cancellation(task.id)
         logger.info("model_deploy %s: rolling out %s in %s", task.id, is_name, ns)
         from app.clients.k8s import (
             K8sServingUnavailable,
@@ -1886,7 +1887,7 @@ class Worker:
                     if updated is not False:
                         self.dataset.complete_async_task(task.id)
                     else:
-                        self._finish_superseded_deploy(task.id)
+                        self._finish_superseded_deploy(task, params)
                     return
             raise
         self._check_deploy_cancellation(task.id)
@@ -1921,19 +1922,27 @@ class Worker:
         if updated is not False:
             self.dataset.complete_async_task(task.id)
         else:
-            self._finish_superseded_deploy(task.id)
+            self._finish_superseded_deploy(task, params)
 
-    def _finish_superseded_deploy(self, task_id: str) -> None:
-        """Release a task whose result lost to cancellation or undeploy.
+    def _finish_superseded_deploy(self, task: AsyncTask, params: dict) -> None:
+        """_finish_superseded_deploy releases a task after a lost Ready write.
 
-        The version fence has already preserved the newer lifecycle state.
-        Mark a still-processing task failed; if the API pre-marked it cancelled,
-        only enrich and timestamp that cancelled row. This avoids leaving a
-        worker-owned task to wait for lease recovery after a discarded result.
+        If this task was cancelled while its final result was being fenced,
+        reconcile the version through the normal cancellation owner; otherwise
+        a newer lifecycle transition already owns the version and only the
+        task needs terminal cleanup. Marking the task failed without that
+        distinction would leave a still-``deploying`` version behind.
         """
+        if self._task_cancelled(task.id):
+            self._deploy_model_cancelled(
+                task,
+                params,
+                AsyncTaskCancelled("deployment cancelled before final ready update"),
+            )
+            return
         message = "deployment result superseded by a newer lifecycle transition"
-        self.dataset.fail_async_task(task_id, message)
-        self.dataset.finish_cancelled_async_task(task_id, message)
+        self.dataset.fail_async_task(task.id, message)
+        self.dataset.finish_cancelled_async_task(task.id, message)
 
     def _undeploy_model(self, task: AsyncTask, params: dict) -> None:
         """Verify an undeploy submitted by the API actually removed the ISVC.

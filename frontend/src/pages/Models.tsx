@@ -92,7 +92,11 @@ const Models: React.FC = () => {
       const map: Record<string, ServingStatus> = {};
       vers.forEach((v, i) => {
         const r = results[i];
-        map[v.version] = r.status === 'fulfilled' ? r.value.data : { deployed: false };
+        map[v.version] = r.status === 'fulfilled' ? r.value.data : {
+          deployed: false,
+          state: 'unknown',
+          live_state: 'unknown',
+        };
       });
       setServingMap((prev) => ({ ...prev, ...map }));
     },
@@ -939,6 +943,9 @@ const Models: React.FC = () => {
                     </Tooltip>
                   );
                 }
+                if (st.state === 'unknown') {
+                  return <Tag color="orange">{t('pages.models.servingUnknown')}</Tag>;
+                }
                 if (st.state === 'cancelled') {
                   return (
                     <Tooltip title={st.error || t('pages.models.deployCancelled')}>
@@ -991,10 +998,13 @@ const Models: React.FC = () => {
                 const stRow = servingMap[record.version];
                 // A version already deployed or still being deployed gets the
                 // undeploy (cancel) action instead of a duplicate deploy.
+                const isDeploying = record.status === 'deploying'
+                  || stRow?.state === 'deploying';
                 const isLive = !!(
                   stRow?.deployed
                   || stRow?.state === 'deploying'
                   || stRow?.state === 'undeploy_failed'
+                  || stRow?.state === 'unknown'
                   || (
                     (stRow?.state === 'cancelled' || stRow?.state === 'failed')
                     && stRow.live_state !== 'absent'
@@ -1003,10 +1013,32 @@ const Models: React.FC = () => {
                   || record.status === 'deployed'
                   || record.status === 'deploying'
                 );
+                // Keep lifecycle, Base Model publication and deletion actions
+                // composed in one row; terminating only disables undeploy.
                 const lifecycleButton = stRow?.state === 'terminating' ? (
                   <Button type="link" size="small" danger icon={<StopOutlined />} disabled>
                     {t('pages.models.undeploying')}
                   </Button>
+                ) : isDeploying ? (
+                  <Popconfirm
+                    title={t('pages.models.cancelDeploy')}
+                    description={t('pages.models.cancelDeployConfirm')}
+                    okText={t('pages.models.cancelDeploy')}
+                    cancelText={t('common.back')}
+                    onConfirm={() => void (async () => {
+                      try {
+                        await modelApi.cancelDeploy(selectedModel?.id || '', record.version);
+                        message.success(t('pages.models.cancelDeployRequested'));
+                        reloadVersions();
+                      } catch (e: unknown) {
+                        message.error(apiErrorMessage(e, t('pages.models.deployFailed')));
+                      }
+                    })()}
+                  >
+                    <Button type="link" size="small" icon={<StopOutlined />}>
+                      {t('pages.models.cancelDeploy')}
+                    </Button>
+                  </Popconfirm>
                 ) : isLive ? (
                   <Button
                     type="link"

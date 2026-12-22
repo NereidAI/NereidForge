@@ -7,9 +7,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -437,6 +437,18 @@ class OpenAIEndpointFields(BaseModel):
     openai_model: Optional[str] = None
 
 
+DeployLiveState = Literal["absent", "present_ready", "present_not_ready", "unknown"]
+
+
+class CancelDeployResponse(BaseModel):
+    """CancelDeployResponse confirms that the owning deployment task was stopped."""
+
+    cancelled: bool = True
+    task_id: str
+    state: Literal["cancelling"] = "cancelling"
+    message: str
+
+
 class ServingStatusResponse(OpenAIEndpointFields):
     """ServingStatusResponse combines registry lifecycle state with live KServe readiness."""
 
@@ -446,9 +458,9 @@ class ServingStatusResponse(OpenAIEndpointFields):
     domain: str
     state: Optional[str] = None
     ready: Optional[bool] = None
-    live_state: Optional[str] = Field(
+    live_state: Optional[DeployLiveState] = Field(
         default=None,
-        description="Confirmed InferenceService presence/readiness after cancellation or failure",
+        description="Current InferenceService presence/readiness when the live state is known",
     )
     error: Optional[str] = None
 
@@ -464,7 +476,7 @@ class DeployedServiceResponse(OpenAIEndpointFields):
     url: str = ""
     domain: str = ""
     state: Optional[str] = None
-    live_state: Optional[str] = Field(
+    live_state: Optional[DeployLiveState] = Field(
         default=None,
         description="Observed rollout presence: absent, present_ready, present_not_ready, or unknown",
     )
@@ -754,27 +766,43 @@ async def undeploy_service(name: str, request: Request, svc: Services = Depends(
         raise not_found()
     if str(row.get("state", "")) == "terminating":
         raise error(409, "undeploy already in progress for this service")
-    svc.model.cancel_deploy_task(tenant, row["model_id"], row["model_version"])
     try:
-        run_id = await asyncio.to_thread(svc.k8s.delete_inference_service, name, ns, False)
+        task_id, run_id = await _submit_undeploy(
+            svc, AsyncTask, new_id, tenant, row["model_id"],
+            row["model_version"], name, ns,
+        )
+    except HTTPException:
+        raise
     except Exception as e:
         log.error("undeploy submit failed for %s: %s", name, e)
-        raise error(500, f"undeploy failed: {e}")
-    task_id = _enqueue_undeploy_verification(
-        svc, AsyncTask, new_id, tenant, row["model_id"], row["model_version"],
-        name, ns, run_id,
-    )
+        raise error(500, f"undeploy failed: {e}") from e
     log.info("undeploy submitted: name=%s ns=%s run=%s task=%s", name, ns, run_id, task_id)
     return {"undeployed": True, "name": name, "run_id": run_id, "task_id": task_id}
 
 
-def _enqueue_undeploy_verification(
+async def _submit_undeploy(
     svc: Services, async_task_cls, new_id_fn,
-    tenant: str, model_id: str, version: str, service: str, ns: str, run_id: str,
-) -> str:
-    """Mark a version terminating and enqueue its live-deletion verification."""
+    tenant: str, model_id: str, version: str, service: str, ns: str,
+) -> tuple[str, str]:
+    """_submit_undeploy reserves the version before submitting cluster deletion.
+
+    The row lock cancels a visible deployment task and fences duplicate
+    undeploys. If KFP rejects the submission, the exact reservation is rolled
+    back; once a run is accepted, termination remains until live verification.
+    """
     task_id = new_id_fn("task")
-    svc.model.mark_terminating(tenant, model_id, version, task_id)
+    owner_id = svc.model.mark_terminating(tenant, model_id, version, task_id)
+    if not owner_id:
+        raise not_found()
+    if owner_id != task_id:
+        raise error(409, "undeploy already in progress for this model version")
+    try:
+        run_id = await asyncio.to_thread(
+            svc.k8s.delete_inference_service, service, ns, False,
+        )
+    except Exception:
+        svc.model.abort_undeploy(tenant, model_id, version, task_id)
+        raise
     task = async_task_cls(
         id=task_id,
         tenant_id=tenant,
@@ -793,7 +821,7 @@ def _enqueue_undeploy_verification(
     )
     svc.db.add(task)
     svc.db.commit()
-    return task_id
+    return task_id, run_id
 
 
 @router.get(
@@ -1851,9 +1879,9 @@ async def deploy_model_version(
         "architecture": architecture,
     }
 
-    # Persist the deploying state first so a crash between task insert and
-    # state update can never strand the version in "ready" while a task runs.
-    svc.model.mark_deploying(tenant, m["id"], version, is_name, runtime_type, domain, task_id)
+    # Add the task before reserving the version; mark_deploying commits both
+    # atomically. An undeploy taking the version lock afterwards can therefore
+    # always see and cancel a task enqueued by this request.
     task = AsyncTask(
         id=task_id,
         tenant_id=tenant,
@@ -1864,6 +1892,15 @@ async def deploy_model_version(
         created_by="",
     )
     svc.db.add(task)
+    if svc.model.mark_deploying(
+        tenant, m["id"], version, is_name, runtime_type, domain, task_id,
+    ) is False:
+        raise error(
+            409, "a deployment or undeployment transition is already in progress "
+            "for this model version",
+        )
+    # Service doubles in focused route tests may not commit; this is a no-op
+    # after the real service's successful atomic commit.
     svc.db.commit()
     log.info("deploy task enqueued: task=%s service=%s ns=%s", task_id, is_name, ns)
     return {
@@ -1880,6 +1917,38 @@ async def deploy_model_version(
     }
 
 
+@router.post(
+    "/models/{model_name}/versions/{version}/cancel-deploy",
+    response_model=CancelDeployResponse,
+    response_model_exclude_none=True,
+    summary="Cancel the active deployment task without deleting its InferenceService",
+    operation_id="cancelModelDeployment",
+    responses={409: {"description": "The version has no cancellable deployment task"}},
+)
+async def cancel_model_deployment(
+    model_name: str, version: str, request: Request, svc: Services = Depends(get_svc),
+):
+    """Stop only the version's own deployment task and preserve all live data.
+
+    The Worker interrupts task-owned KFP and readiness waits and records the
+    observed InferenceService state. This operation never deletes an ISVC,
+    model row, or artifact; call the separate undeploy endpoint afterwards when
+    the reviewed live object should be removed.
+    """
+    tenant = request.headers.get("X-Tenant-Id", "default")
+    model = svc.model.get_model(tenant, model_name)
+    if not model:
+        raise not_found()
+    current = svc.model.get_version(tenant, model["id"], version) or {}
+    task_id = str(((current.get("metadata") or {}).get("deploy_task_id")) or "")
+    if not task_id or not svc.model.cancel_deploy_task(tenant, model["id"], version):
+        raise error(409, "no active deployment task for this model version")
+    return CancelDeployResponse(
+        task_id=task_id,
+        message="deployment cancellation requested; live service was not deleted",
+    )
+
+
 @router.post("/models/{model_name}/versions/{version}/undeploy")
 async def undeploy_model_version(model_name: str, version: str, request: Request, svc: Services = Depends(get_svc)):
     """Undeploy a model version (submits KFP deletion, verifies removal async)."""
@@ -1893,21 +1962,15 @@ async def undeploy_model_version(model_name: str, version: str, request: Request
         raise not_found()
     is_name = serving_isvc_name(m["id"], version)
     ns = _tenant_namespace(tenant)
-    # Block a duplicate submit while the previous undeploy is being verified.
-    existing = svc.model.get_version(tenant, m["id"], version) or {}
-    if str(((existing.get("metadata") or {}).get("deploy_status")) or "") == "terminating":
-        raise error(409, "undeploy already in progress for this model version")
-    # Cancel a still-running conversion/deploy task first so a late worker
-    # stage cannot recreate the InferenceService we are about to delete.
-    svc.model.cancel_deploy_task(tenant, m["id"], version)
     try:
-        run_id = await asyncio.to_thread(svc.k8s.delete_inference_service, is_name, ns, False)
+        task_id, run_id = await _submit_undeploy(
+            svc, AsyncTask, new_id, tenant, m["id"], version, is_name, ns,
+        )
+    except HTTPException:
+        raise
     except Exception as e:
         log.error("undeploy submit failed for %s: %s", is_name, e)
-        raise error(500, f"undeploy failed: {e}")
-    task_id = _enqueue_undeploy_verification(
-        svc, AsyncTask, new_id, tenant, m["id"], version, is_name, ns, run_id,
-    )
+        raise error(500, f"undeploy failed: {e}") from e
     log.info("undeploy submitted: service=%s ns=%s run=%s task=%s", is_name, ns, run_id, task_id)
     return {"undeployed": True, "service": is_name, "run_id": run_id, "task_id": task_id}
 
@@ -2003,11 +2066,26 @@ async def serving_status(model_name: str, version: str, request: Request, svc: S
     if status != "deployed":
         return {**base, "deployed": False}
 
-    # Deployed: report live readiness so the UI can show rollout degradation.
-    ready = True
+    # Deployed: report current presence and readiness. An API failure is
+    # unknown, not a successful Ready observation or a confirmed deletion.
+    ready = None
+    deployed = meta.get("deployed") is True
+    live_state = "unknown"
     err = ""
     if serving_reader.available:
-        live = await asyncio.to_thread(serving_reader.describe, is_name, ns)
-        ready = bool(live.get("ready"))
+        live = await asyncio.to_thread(serving_reader.observe, is_name, ns)
+        live_state = str(live.get("state", "") or "unknown")
+        if live_state in {"absent", "present_ready", "present_not_ready"}:
+            deployed = live.get("presence") is True
+            ready = bool(live.get("ready"))
         err = str(live.get("error", "") or "")
-    return {**base, "deployed": True, "state": "ready", "ready": ready, "error": err}
+    result = {
+        **base,
+        "deployed": deployed,
+        "state": "ready",
+        "live_state": live_state,
+        "error": err,
+    }
+    if ready is not None:
+        result["ready"] = ready
+    return result
