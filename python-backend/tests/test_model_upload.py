@@ -14,7 +14,12 @@ import pytest
 from starlette.datastructures import UploadFile
 
 from app.clients.s3 import SeaweedFSClient
-from app.services.model_format import artifact_capability_permitted, artifact_format_catalog
+from app.core.config import StorageConfig, config
+from app.services.model_format import (
+    artifact_capability_permitted,
+    artifact_format_catalog,
+    validate_huggingface_bundle_files,
+)
 from app.services.model_packages import ModelPackageService
 from app.services.model_upload import ArtifactUploadError, prepare_artifact_upload
 from app.services.models import ModelService
@@ -54,6 +59,28 @@ def _contents(prepared) -> dict[str, bytes]:
     return result
 
 
+def test_model_file_count_is_separate_from_dataset_and_archive_byte_policy() -> None:
+    """Models may have 1000 entries while datasets and archive expansion stay bounded."""
+    storage = StorageConfig()
+    assert storage.upload_max_files == 200
+    assert storage.model_upload_max_files == 1000
+    assert storage.upload_max_bytes == 1024 * 1024 * 1024
+    assert storage.model_import_max_bytes == 256 * 1024 * 1024 * 1024
+
+
+def test_model_archive_keeps_expanded_byte_cap_with_large_file_count(monkeypatch) -> None:
+    """Raising the model entry limit must not disable archive expansion accounting."""
+    monkeypatch.setattr(config.storage, "upload_max_bytes", 8)
+    archive = _zip({
+        "config.json": b'{"model_type":"demo"}',
+        "model.safetensors": b"weights longer than eight bytes",
+    })
+    uploads = [_upload("hf-bundle.zip", archive)]
+    with pytest.raises(ArtifactUploadError, match="expanded size exceeds 8 bytes"):
+        with prepare_artifact_upload(uploads, max_files=1000):
+            pass
+
+
 def test_catalog_distinguishes_executable_capabilities() -> None:
     """The public registry exposes formats without claiming unsupported workflows."""
     catalog = artifact_format_catalog()
@@ -69,10 +96,43 @@ def test_catalog_distinguishes_executable_capabilities() -> None:
     assert "optimize" not in formats["pytorch-checkpoint"]["capabilities"]
     assert ".xml" in formats["openvino-ir"]["extensions"]
     assert ".bin" in formats["openvino-ir"]["extensions"]
-    for format_id in ("tflite", "tensorrt-plan", "ascend-om", "gguf"):
+    for format_id in ("tflite", "tensorrt-plan", "ascend-om"):
         assert formats[format_id]["capabilities"] == ["download"]
+    assert formats["gguf"]["capabilities"] == ["download", "deploy"]
     assert "trial" not in formats["openvino-ir"]["capabilities"]
     assert "optimize" not in formats["openvino-ir"]["capabilities"]
+
+
+def test_huggingface_directory_is_a_deployable_bundle() -> None:
+    """A root config plus weights identifies a complete multi-file LLM artifact."""
+    uploads = [
+        _upload("config.json", b'{"model_type":"qwen"}'),
+        _upload("model.safetensors", b"weights"),
+        _upload("tokenizer.json", b"tokenizer"),
+    ]
+    with prepare_artifact_upload(uploads) as prepared:
+        assert prepared.format_id == "huggingface"
+        assert prepared.primary_path == "config.json"
+        assert "deploy" in prepared.capabilities
+        assert _contents(prepared)["tokenizer.json"] == b"tokenizer"
+
+    with pytest.raises(ArtifactUploadError, match="weights"):
+        with prepare_artifact_upload([_upload("config.json", b"{}")]):
+            pass
+
+
+def test_huggingface_s3_listing_uses_the_same_bundle_contract() -> None:
+    """Deployment revalidates live S3 names and returns safe relative download paths."""
+    names = ["tokenizer.json", "config.json", "weights/model-00001.safetensors"]
+    assert validate_huggingface_bundle_files(names) == [
+        "config.json", "tokenizer.json", "weights/model-00001.safetensors",
+    ]
+    with pytest.raises(ValueError, match="config.json"):
+        validate_huggingface_bundle_files(["model.safetensors"])
+    with pytest.raises(ValueError, match="weights"):
+        validate_huggingface_bundle_files(["config.json"])
+    with pytest.raises(ValueError, match="unsafe"):
+        validate_huggingface_bundle_files(["config.json", "../model.safetensors"])
 
 
 def test_capability_predicate_only_restrictions_new_metadata() -> None:

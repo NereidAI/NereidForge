@@ -326,7 +326,7 @@ class SeaweedFSClient:
                 pass
 
     def delete_object(self, filer_path: str) -> None:
-        """Delete an object; a directory path deletes all objects under it."""
+        """Delete exactly one object; bucket-root paths retain legacy whole-bucket behavior."""
         bucket, key = self._split_filer_path(filer_path)
         if not key:
             objects = [
@@ -338,6 +338,40 @@ class SeaweedFSClient:
                 self.client.delete_objects(Bucket=bucket, Delete={"Objects": objects})
             return
         self.client.delete_object(Bucket=bucket, Key=key)
+
+    def delete_prefix(self, uri_or_filer_prefix: str) -> int:
+        """Delete every object below one non-empty key prefix and return the count.
+
+        Unlike :meth:`delete_object`, this is explicitly recursive. A trailing
+        slash is enforced after parsing so callers cannot accidentally delete
+        siblings such as ``task-2`` while targeting ``task-1``. Batch deletion
+        stays within S3's 1000-key request limit. The caller must authorize and
+        construct the prefix; this low-level helper deliberately has no tenant
+        or model-policy knowledge.
+        """
+        path = uri_or_filer_prefix
+        if path.startswith("s3://"):
+            path = self.s3_uri_to_filer_path(path)
+        bucket, key = self._split_filer_path(path)
+        if not bucket or not key:
+            raise ValueError("delete_prefix requires a bucket and a non-empty key prefix")
+        prefix = key.rstrip("/") + "/"
+        objects = self._list_all(bucket, prefix)
+        deleted = 0
+        for start in range(0, len(objects), 1000):
+            batch = objects[start:start + 1000]
+            response = self.client.delete_objects(
+                Bucket=bucket,
+                Delete={"Objects": [{"Key": item["Key"]} for item in batch]},
+            )
+            errors = response.get("Errors", []) or []
+            if errors:
+                codes = sorted({str(item.get("Code") or "unknown") for item in errors})
+                raise RuntimeError(
+                    f"S3 prefix deletion reported {len(errors)} errors: {', '.join(codes)}"
+                )
+            deleted += len(response.get("Deleted", []) or batch)
+        return deleted
 
     def count_files(self, filer_path: str) -> int:
         """Count all files (non-directory objects) under a filer path."""

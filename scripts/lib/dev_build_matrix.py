@@ -5,8 +5,8 @@
 """Compose profile-filtered GitHub Actions build matrices for publish-dev.
 
 The development publication workflow used to carry one static matrix holding
-all 21 builder images, so even a two-image ``rocm`` dispatch scheduled 22
-runner jobs whose build steps were then skipped by step-level conditions.
+all builder images, so even a two-image ``rocm`` dispatch scheduled one runner
+per image whose build step was then skipped by a step-level condition.
 This module turns the single-sourced ``builders/image-inventory.json``
 profile membership into the exact ``include`` arrays a profile is allowed to
 build, so each dispatch only schedules its own partition:

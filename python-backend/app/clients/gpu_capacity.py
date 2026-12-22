@@ -18,6 +18,7 @@ import logging
 from typing import Any
 
 from app.services.accelerators import ACCELERATOR_PROFILES
+from app.services.serving import normalize_node_name
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,70 @@ def _resource_count(quantity: Any) -> int:
         return int(str(quantity))
     except (TypeError, ValueError):
         return 0
+
+
+def _node_ready(node: Any) -> bool:
+    """Return whether a Node explicitly reports Ready.
+
+    Minimal test doubles and older cached objects may omit conditions; those
+    retain the historical optimistic behavior. An explicit non-True Ready
+    condition excludes the node so deployment suggestions do not offer a node
+    that cannot currently start a Pod.
+    """
+    conditions = getattr(node.status, "conditions", None) or []
+    ready = next(
+        (condition for condition in conditions if getattr(condition, "type", "") == "Ready"),
+        None,
+    )
+    return ready is None or str(getattr(ready, "status", "True")) == "True"
+
+
+def _node_gpu_model(node: Any, vendor: str) -> str:
+    """Read the vendor's public product label when the device plugin exposes it."""
+    labels = getattr(node.metadata, "labels", None) or {}
+    keys = {
+        "nvidia": ("nvidia.com/gpu.product",),
+        "amd": ("amd.com/gpu.product",),
+        "intel": ("gpu.intel.com/product",),
+    }.get(vendor, ())
+    for key in keys:
+        value = str(labels.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def validate_node_placement(node: str, vendor: str, gpu_count: int) -> None:
+    """Reject an explicit GPU node that cannot satisfy the requested vendor/count.
+
+    This checks current schedulable allocatable capacity, not free devices or
+    model fit. Kubernetes remains authoritative for final placement; a node can
+    fill up or become cordoned after this check and the Pod may stay Pending.
+    Empty ``node`` preserves automatic scheduling and performs no discovery.
+    """
+    normalized = normalize_node_name(node)
+    if not normalized:
+        return
+    profile = ACCELERATOR_PROFILES.get(vendor)
+    resource = profile.get("resource") if profile else None
+    if not resource:
+        raise ValueError("node selection requires a non-CPU accelerator vendor")
+
+    info = gpu_capacity()["vendors"].get(vendor) or {}
+    match = next(
+        (entry for entry in info.get("nodes", []) if entry["name"] == normalized),
+        None,
+    )
+    if match is None:
+        raise ValueError(
+            f"node {normalized} is not ready/schedulable with {resource} capacity; "
+            "leave node empty for automatic scheduling or choose a listed node"
+        )
+    if int(gpu_count) > int(match["devices"]):
+        raise ValueError(
+            f"node {normalized} has {match['devices']} allocatable {resource} "
+            f"device(s), fewer than the requested {gpu_count}"
+        )
 
 
 def gpu_capacity() -> dict[str, Any]:
@@ -78,8 +143,9 @@ def gpu_capacity() -> dict[str, Any]:
     # Vendor id -> collected node entries.
     collected: dict[str, list[dict[str, Any]]] = {}
     for node in nodes:
-        # Skip cordoned nodes: their devices cannot receive new pods.
-        if getattr(node.spec, "unschedulable", False):
+        # Skip cordoned and explicitly NotReady nodes: they should not appear
+        # as placement choices or inflate training/deployment capacity totals.
+        if getattr(node.spec, "unschedulable", False) or not _node_ready(node):
             continue
         allocatable = getattr(node.status, "allocatable", None) or {}
         for vendor, profile in ACCELERATOR_PROFILES.items():
@@ -89,9 +155,11 @@ def gpu_capacity() -> dict[str, Any]:
             count = _resource_count(allocatable.get(resource))
             if count <= 0:
                 continue
-            collected.setdefault(vendor, []).append(
-                {"name": node.metadata.name, "devices": count}
-            )
+            collected.setdefault(vendor, []).append({
+                "name": node.metadata.name,
+                "devices": count,
+                "gpu_model": _node_gpu_model(node, vendor),
+            })
 
     vendors: dict[str, Any] = {}
     for vendor, entries in collected.items():

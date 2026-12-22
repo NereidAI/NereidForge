@@ -263,7 +263,11 @@ def _job_dict(j: Job) -> dict[str, Any]:
     }
 
 
-class OptimizationSourceError(ValueError):
+class JobArtifactSourceError(ValueError):
+    """Report a registered model artifact that the selected S3-only job cannot read."""
+
+
+class OptimizationSourceError(JobArtifactSourceError):
     """Raised when an optimization job's source version cannot be consumed (IR-as-source)."""
 
 
@@ -1101,6 +1105,14 @@ class JobService:
         explicit_arch = str(job.config.get("architecture") or "").strip()
         explicit_weights = str(job.config.get("base_weights_uri") or "").strip()
         chosen = explicit_weights or str(job.config.get("base_model") or "").strip()
+        if chosen.startswith("nfs://"):
+            # The trainer only downloads S3 weights and otherwise treats an
+            # empty path as permission to initialize from upstream pretrained
+            # weights. Reject here rather than silently changing training init.
+            raise JobArtifactSourceError(
+                "direct NFS checkpoints cannot initialize S3-only training; "
+                "select an NF S3-registered checkpoint or a stock architecture"
+            )
         weights_exts = (".pt", ".pth", ".ckpt", ".safetensors")
         weights_ref = bool(explicit_weights) or (
             bool(chosen) and ("/" in chosen or chosen.startswith("s3:"))
@@ -1416,6 +1428,14 @@ class JobService:
                 "as the source — INT8/FP16 IR is produced directly from ONNX in "
                 "one optimization job."
             )
+        selected_uri = uri
+        if uri.endswith(".pt") and str(meta.get("onnx_uri") or ""):
+            selected_uri = str(meta["onnx_uri"])
+        if selected_uri.startswith("nfs://"):
+            raise OptimizationSourceError(
+                "direct NFS artifacts cannot be used by the S3-only optimizer; "
+                "select an ONNX version registered in NF S3"
+            )
 
     def _resolve_model_artifact_uri(self, tenant_id: str, model_id: str, version: str) -> str:
         """Resolve a model version to its deployable artifact URI.
@@ -1445,13 +1465,19 @@ class JobService:
         if uri.lower().endswith(".pt"):
             onnx_uri = str(meta.get("onnx_uri") or "")
             if onnx_uri:
-                return onnx_uri
-            raise ValueError(
-                f"model version {row.version} is a .pt export without an onnx_uri; "
-                "deploy or optimize an exported version instead"
-            )
+                uri = onnx_uri
+            else:
+                raise ValueError(
+                    f"model version {row.version} is a .pt export without an onnx_uri; "
+                    "deploy or optimize an exported version instead"
+                )
         if not uri:
             raise ValueError(f"model version {row.version} has no artifact URI")
+        if uri.startswith("nfs://"):
+            raise JobArtifactSourceError(
+                "direct NFS artifacts cannot be used by S3-only optimization or "
+                "evaluation workloads; select an NF S3-registered version"
+            )
         return uri
 
     def _resolve_eval_dataset_uri(self, tenant_id: str, params: dict) -> str:

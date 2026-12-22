@@ -51,6 +51,7 @@ SERVING_UPSTREAMS = {
     "openvino": "openvino/model_server:latest",
     "triton": "nvcr.io/nvidia/tritonserver:26.01-py3",
     "torch": "pytorch/pytorch:2.1.2-cuda12.1-cudnn8-runtime",
+    "vllm": "vllm/vllm-openai:v0.20.0",
 }
 
 

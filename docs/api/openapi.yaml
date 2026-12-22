@@ -26,6 +26,8 @@ tags:
     description: Evaluation jobs
   - name: models
     description: Model version queries (metadata in Kubeflow Hub)
+  - name: system
+    description: Platform administration and global runtime settings
   - name: ml-backend
     description: Semi-automated annotation ML Backend management
   - name: projects
@@ -483,6 +485,143 @@ paths:
               schema:
                 $ref: '#/components/schemas/JobDetail'
 
+  /models/import-nfs-roots:
+    get:
+      tags: [models]
+      summary: List administrator-approved NFS model import roots for this tenant
+      description: >-
+        Returns public root aliases and labels only. NFS server names, exports,
+        and API/Worker mount paths are operator configuration and are not
+        exposed to browsers. An empty roots array means NFS import is not
+        available for the tenant.
+      operationId: listModelImportNfsRoots
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Tenant-visible NFS root aliases
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelNfsRootCatalog' }
+
+  /system/config:
+    get:
+      tags: [system]
+      summary: Read platform system configuration
+      description: >-
+        Returns global settings for current administrators in the default tenant.
+        Unlike the tenant-facing NFS root catalog, this includes server, export,
+        and mount-path details and must not be exposed to ordinary users.
+      operationId: getSystemConfig
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Platform configuration; deployment-file NFS roots are included when no runtime override exists
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemConfig' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403':
+          description: The current user is not a default-tenant platform administrator
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemErrorResponse' }
+    put:
+      tags: [system]
+      summary: Merge platform system configuration
+      description: >-
+        Merges the supplied object into the persisted platform configuration.
+        A supplied model_nfs_roots list replaces the complete runtime list and is
+        validated for unique ids, safe exports, and absolute mount paths. Saving a
+        root changes authorization only; it does not attach a Kubernetes volume.
+      operationId: updateSystemConfig
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [data]
+              properties:
+                data: { $ref: '#/components/schemas/SystemConfig' }
+      responses:
+        '200':
+          description: Merged persisted configuration
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemConfig' }
+        '400':
+          description: Invalid NFS root list or another setting failed validation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemErrorResponse' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403':
+          description: The current user is not a default-tenant platform administrator
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemErrorResponse' }
+
+  /system/compute-resources:
+    get:
+      tags: [system]
+      summary: List predictor accelerator options and RPC Worker suggestions
+      description: >-
+        Returns CPU plus accelerator vendors discovered from ready, schedulable
+        nodes and their allocatable extended resources. Node counts are
+        not free capacity. If node discovery is unavailable, only CPU is returned.
+        rpc_workers is the non-secret administrator-maintained GGUF directory;
+        entries are not probed and must not be treated as live inventory.
+      operationId: listComputeResources
+      responses:
+        '200':
+          description: Deployment choices and descriptive RPC suggestions
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ComputeResourcesResponse' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+
+  /system/nfs/test:
+    post:
+      tags: [system]
+      summary: Test an NFS model-root mount before saving
+      description: >-
+        Validates server:/absolute/export syntax and verifies that the exact path
+        is a read-only NFS mount in the API process and can be listed. A plain host
+        directory, wrong export, or read-write mount fails. The Worker has a separate
+        mount namespace and is not checked; administrators must ensure it has the
+        same mount before running imports.
+      operationId: testNfsModelConnection
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NfsConnectionTestRequest' }
+      responses:
+        '200':
+          description: The API mount is valid and readable; Worker readiness remains unverified
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NfsConnectionTestResponse' }
+        '400':
+          description: Invalid endpoint, missing/unreadable mount, wrong export, or mount is not read-only
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemErrorResponse' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403':
+          description: The current user is not a default-tenant platform administrator
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemErrorResponse' }
+
   /models/artifact-formats:
     get:
       tags: [models]
@@ -528,6 +667,40 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ModelPage' }
+
+  /models/deployments:
+    get:
+      tags: [models]
+      summary: List deployed and transitioning model services
+      description: >-
+        Returns DB-registered lifecycle rows enriched with best-effort read-only
+        KServe status. HuggingFace/vLLM and GGUF/llama.cpp rows include external
+        and in-cluster OpenAI-compatible /v1 base URLs and the served model name.
+      operationId: listModelDeployments
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Deployment rows; services is always an array
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelDeploymentList' }
+
+  /models/serving-runtimes:
+    get:
+      tags: [models]
+      summary: List configured inference runtimes
+      operationId: listModelServingRuntimes
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Runtime names, artifact model types, and configured public image refs
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelServingRuntimeList' }
 
   /models/{model_name}:
     delete:
@@ -605,12 +778,21 @@ paths:
       tags: [models]
       summary: Upload and register a model version artifact
       description: >-
-        Accepts repeated file fields for one model, a related file group, or one
-        ZIP/tar.gz/TGZ archive. Archives are safely extracted and the complete
-        artifact is validated before the first storage write. OpenVINO IR requires
-        a same-basename .bin companion. Ambiguous bundles require metadata.primary_file.
+        Accepts repeated file fields for one model, a related file group or folder,
+        or one ZIP/tar.gz/TGZ archive. For folder uploads, each multipart filename
+        carries the path relative to the selected model root after that outer
+        folder name is removed; loose files and an archive cannot be mixed.
+        Archives are safely extracted and the complete artifact is validated
+        before the first storage write. Model versions allow up to 1000 uploaded
+        or expanded entries; archive expanded content remains limited to 1 GiB
+        by storage.upload_max_bytes, while direct loose files retain streaming
+        upload behavior. HuggingFace requires root config.json and at least one
+        .safetensors or .bin weight file; include the tokenizer and other files
+        required by the selected vLLM model. OpenVINO IR requires a same-basename
+        .bin companion. Ambiguous bundles require metadata.primary_file.
       operationId: createModelVersion
       parameters:
+        - $ref: '#/components/parameters/TenantId'
         - in: path
           name: model_name
           required: true
@@ -628,8 +810,10 @@ paths:
                 file:
                   type: array
                   description: >-
-                    One archive or one or more artifact files. Omit only for the
-                    legacy metadata-only registration path, which has no capability claims.
+                    One archive or one or more artifact files. For a folder upload,
+                    use relative filenames below the selected model root and keep
+                    those paths unchanged in S3. Omit only for the legacy
+                    metadata-only registration path, which has no capability claims.
                   items: { type: string, format: binary }
                 metadata:
                   type: string
@@ -651,6 +835,116 @@ paths:
               schema: { $ref: '#/components/schemas/ModelUploadError' }
         '404':
           description: Model not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+
+  /models/{model_name}/version-imports/preview:
+    post:
+      tags: [models]
+      summary: Preview a HuggingFace, ModelScope, NF S3, or direct NFS model import
+      description: >-
+        Lists and validates the complete source manifest without copying model
+        bytes. HuggingFace and ModelScope repositories are resolved to a commit
+        SHA; the create call should send that SHA as revision. S3 imports accept
+        one object or all objects below an object/prefix in the configured NF
+        bucket, not arbitrary external endpoints or credentials. NFS imports
+        accept only nfs://<configured-root-id>/<relative-model-directory> and
+        register the existing files in place without copying them to S3.
+        Model imports
+        allow at most 1000 files and default to a 256 GiB total source-byte budget
+        controlled by storage.model_import_max_bytes. HuggingFace requires root
+        config.json and at least one .safetensors or .bin weight; GGUF requires
+        one selected .gguf primary and multiple quantizations require an explicit
+        primary_file. The token is write-only and is never returned.
+      operationId: previewModelVersionImport
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - in: path
+          name: model_name
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ModelImportPreviewRequest' }
+      responses:
+        '200':
+          description: Resolved revision and validated artifact manifest
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelImportPreviewResponse' }
+        '400':
+          description: >-
+            Invalid source, revision, token, path, byte/file budget, or artifact
+            manifest. Ambiguous primary selection also returns safe relative
+            primary_candidates values for an explicit retry.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelImportError' }
+        '404':
+          description: Model not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+        '502':
+          description: Hub/S3 provider transport or response failure
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+
+  /models/{model_name}/version-imports:
+    post:
+      tags: [models]
+      summary: Create an asynchronous model-version import
+      description: >-
+        Performs the same listing and artifact validation as preview, then enqueues
+        a model_import task. Hub/S3 tasks download each selected file, enforce the
+        remaining byte budget and advertised size, verify available SHA-256
+        metadata, and upload into a unique task-owned NF S3 prefix. The version is
+        created or replaced only after every upload succeeds. Existing version
+        bytes are not deleted. Failed download cleanup is limited to the task-owned
+        prefix. NFS tasks only revalidate the approved directory and register the
+        version in place; they never copy bytes to S3 and never delete NFS data.
+        Poll the existing async-task endpoint and reload versions after
+        completion. A private Hub token is encrypted in stored task parameters
+        and masked by task APIs while active. It is removed when the task reaches
+        the completed, failed, or cancelled terminal state; failed imports are
+        not directly retryable with the retained token, so submit a new import.
+      operationId: createModelVersionImport
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - in: path
+          name: model_name
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ModelImportCreateRequest' }
+      responses:
+        '202':
+          description: Import task accepted after source and manifest validation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelImportTaskResponse' }
+        '400':
+          description: >-
+            Invalid source, revision, token handoff, path, budget, version, or
+            artifact manifest. Ambiguous primary selection also returns safe
+            relative primary_candidates values for an explicit retry.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelImportError' }
+        '404':
+          description: Model not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+        '502':
+          description: Hub/S3 provider transport or response failure
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ModelUploadError' }
@@ -739,6 +1033,8 @@ paths:
       description: >-
         Recursively lists below metadata.bundle_uri for new uploads, or below the
         primary file's parent for legacy versions. Every name is relative to that root.
+        Direct NFS versions list the approved, tenant-authorized model directory
+        through the API's read-only mount; no S3 listing or copy is involved.
       operationId: listModelVersionFiles
       security:
         - bearerAuth: []
@@ -765,6 +1061,11 @@ paths:
     get:
       tags: [models]
       summary: Download the primary artifact or one exact bundle member
+      description: >-
+        Streams S3 artifacts or returns an authorized NFS file through the API's
+        read-only mount. NFS downloads support HTTP range requests and do not
+        copy the file into NF S3. Explicit relative paths must match the live
+        bundle listing and cannot traverse outside the registered model root.
       operationId: downloadModelVersion
       security:
         - bearerAuth: []
@@ -798,13 +1099,30 @@ paths:
   /models/{model_name}/versions/{version}/deploy:
     post:
       tags: [models]
-      summary: Deploy a model version when its artifact capabilities allow it
+      summary: Deploy a model version with explicit compute and runtime settings
       description: >-
         Enqueues asynchronous conversion and KServe rollout. Newly uploaded versions
         whose artifact_capabilities omit deploy are rejected before task creation.
         Legacy versions without that metadata retain their existing behavior.
+        HuggingFace bundles deploy only through the NVIDIA-oriented vLLM path;
+        AMD, Intel, and CPU HuggingFace serving are rejected as unvalidated.
+        GGUF bundles deploy through llama.cpp RPC: the main predictor is CPU-only,
+        gpu_count remains 1, tensor_parallel_size is rejected, and at least one
+        externally managed rpc_servers endpoint is required. NF never creates RPC
+        Workers and does not verify their memory or model fit. max_model_len maps
+        to vLLM --max-model-len or llama.cpp --ctx-size. NF validates resource
+        quantities and single-node tensor-parallel layout, but does not verify
+        VRAM/model fit. A successful vLLM response therefore includes warnings
+        that remain the customer's responsibility to size and monitor.
+        Direct NFS versions use the registered nfs://bundle_uri only after the
+        tenant allowlist is rechecked; predictors mount that export directory
+        read-only and bypass S3 credentials, SigV4 downloads, and ephemeral
+        model-disk requests. Converting a .pt checkpoint directly from NFS and
+        running S3-only image trials on NFS artifacts are unsupported; use a
+        ready ONNX/OpenVINO artifact or import the checkpoint through S3.
       operationId: deployModelVersion
       parameters:
+        - $ref: '#/components/parameters/TenantId'
         - in: path
           name: model_name
           required: true
@@ -816,35 +1134,63 @@ paths:
       requestBody:
         content:
           application/json:
-            schema:
-              type: object
-              properties:
-                target: { type: string, default: cpu }
-                runtime: { type: string }
-                runtime_type: { type: string, example: kserve-openvino }
-                runtime_image: { type: string }
-                gpu: { type: string }
-                domain: { type: string }
-                model_uri: { type: string, format: uri }
+            schema: { $ref: '#/components/schemas/DeployModelVersionRequest' }
       responses:
         '200':
-          description: Deployment task accepted
+          description: Deployment task accepted; inspect warnings for unverified capacity fit
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  task_id: { type: string }
-                  state: { type: string, example: deploying }
-                  service: { type: string }
-                  namespace: { type: string }
-                  runtime: { type: string }
-                  image: { type: string }
-                  domain: { type: string }
-                  url: { type: string }
-                  message: { type: string }
+              schema: { $ref: '#/components/schemas/DeployModelVersionResponse' }
         '400':
-          description: Registration/download-only artifact or incompatible runtime
+          description: >-
+            Version has no deployable artifact, registration/download-only artifact,
+            incompatible runtime or vendor, invalid domain/resource quantity, or
+            impossible tensor-parallel layout
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+        '404':
+          description: Model not found; a missing version without an artifact returns 400
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+        '409':
+          description: A deployment or undeployment transition is already in progress
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+
+  /models/{model_name}/versions/{version}/serving:
+    get:
+      tags: [models]
+      summary: Get model version lifecycle, readiness, and OpenAI endpoint discovery
+      description: >-
+        Combines registry state with best-effort live KServe status. HuggingFace/vLLM
+        and GGUF/llama.cpp responses include an external base URL when a domain exists, the
+        provisional in-cluster Knative default-predictor Service URL, and the served
+        model name `model`. URLs end in `/v1`; append `/chat/completions`,
+        `/completions`, or `/models` as appropriate. The cluster DNS form is derived
+        from the KServe/Knative naming convention and should be verified in each
+        deployment environment.
+      operationId: getModelVersionServingStatus
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - in: path
+          name: model_name
+          required: true
+          schema: { type: string }
+        - in: path
+          name: version
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Serving state and optional OpenAI-compatible endpoints
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelServingStatus' }
+        '404':
+          description: Model not found
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ModelUploadError' }
@@ -1129,6 +1475,13 @@ components:
       required: true
       schema: { type: string }
 
+  responses:
+    UnauthorizedError:
+      description: A valid NF access token is required
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SystemErrorResponse' }
+
   schemas:
     RefreshRequest:
       type: object
@@ -1153,6 +1506,12 @@ components:
       required: [detail]
       properties:
         detail: { type: string, example: invalid refresh token }
+
+    SystemErrorResponse:
+      type: object
+      required: [detail]
+      properties:
+        detail: { type: string, example: the API mount path is not a separate NFS mount }
 
     Dataset:
       type: object
@@ -1493,6 +1852,210 @@ components:
         page_size: { type: integer, minimum: 1 }
         total_pages: { type: integer, minimum: 0 }
 
+    DeployModelVersionRequest:
+      type: object
+      description: >-
+        One predictor pod's requested resources. For HuggingFace/vLLM, gpu must
+        select NVIDIA, gpu_count controls accelerator count, and
+        tensor_parallel_size defaults to gpu_count and cannot exceed it. The
+        optional node is a hard kubernetes.io/hostname predictor constraint for
+        GPU runtimes only; it must identify a ready, schedulable node with enough
+        allocatable vendor devices, but free capacity and VRAM fit remain the
+        scheduler/operator's responsibility. GGUF/llama.cpp RPC requires gpu=cpu,
+        gpu_count=1, no node or tensor_parallel_size, and one to 16 external
+        rpc_servers. vLLM and llama.cpp use CPU/memory defaults 8 and 32Gi; other
+        runtimes retain gpu_count=1, reject node for CPU placement,
+        tensor_parallel_size/max_model_len/rpc_servers, and use CPU/memory defaults
+        1 and 2Gi.
+      properties:
+        target: { type: string, default: cpu, description: Deployment flavor; not the accelerator vendor }
+        runtime: { type: string, description: Alias for runtime_type }
+        runtime_type:
+          type: string
+          description: >-
+            Stable API label. LLM values are kserve-vllm and
+            kserve-llama-cpp-rpc; the corresponding namespaced KServe
+            ServingRuntime object names are nereidforge-vllm and
+            nereidforge-llama-cpp-rpc.
+          example: kserve-vllm
+        runtime_image: { type: string, description: Optional configured-image override }
+        gpu:
+          type: string
+          description: Accelerator vendor/resource selected by the customer; nvidia for HuggingFace/vLLM and cpu for GGUF/llama.cpp RPC
+          example: nvidia
+        node:
+          type: string
+          maxLength: 253
+          description: >-
+            Optional lowercase Kubernetes node DNS subdomain for a hard
+            kubernetes.io/hostname predictor selector. Empty or omitted means
+            automatic scheduling. Requires a non-CPU vendor; the API checks
+            current allocatable vendor capacity but not free devices or VRAM fit.
+          example: gpu-node-a
+        gpu_count:
+          type: integer
+          minimum: 1
+          default: 1
+          description: Accelerator count for one predictor pod; values above one require vLLM
+        cpu_request:
+          type: string
+          description: Positive Kubernetes CPU quantity, such as 8 or 4000m
+          example: "8"
+        memory_request:
+          type: string
+          description: Positive Kubernetes memory quantity, such as 32Gi
+          example: 32Gi
+        tensor_parallel_size:
+          type: integer
+          minimum: 1
+          description: Single-node vLLM tensor-parallel width; defaults to gpu_count and cannot exceed it
+        max_model_len:
+          type: integer
+          minimum: 1
+          description: >-
+            Optional context length in tokens: vLLM --max-model-len or llama.cpp
+            --ctx-size; not a VRAM/RAM-fit guarantee and rejected for other runtimes.
+          example: 32768
+        rpc_servers:
+          type: array
+          maxItems: 16
+          description: >-
+            Externally managed ggml-rpc Worker endpoints for GGUF/llama.cpp only.
+            Each item is literal DNS/IPv4 host:port or bracketed [IPv6]:port;
+            URLs, paths, shell syntax, duplicates, and empty values are rejected.
+            NF never creates or configures these Workers. The upstream RPC protocol
+            is unauthenticated and unencrypted, so use a trusted private network.
+          items: { type: string, example: worker-a.lan:50052 }
+        domain:
+          type: string
+          description: >-
+            Optional bare DNS hostname without scheme, path, port, or wildcard.
+            When omitted, NF may generate a domain from platform_domain.
+          example: llm.example.com
+        model_uri:
+          type: string
+          format: uri
+          description: >-
+            Legacy single-artifact override; ignored for HuggingFace and GGUF
+            bundles, whose metadata.bundle_uri and primary_file are authoritative.
+
+    DeployModelVersionResponse:
+      type: object
+      required: [task_id, state, service, namespace, runtime, image, domain, url, warnings, message]
+      properties:
+        task_id: { type: string }
+        state: { type: string, example: deploying }
+        service: { type: string }
+        namespace: { type: string }
+        runtime: { type: string, example: kserve-vllm }
+        image: { type: string, example: vllm/vllm-openai:v0.20.0 }
+        domain: { type: string, description: Accepted normalized or generated hostname; empty when no ingress domain is configured }
+        url: { type: string, description: External HTTP base URL without /v1; empty when domain is empty }
+        warnings:
+          type: array
+          description: >-
+            Stable non-fatal warning codes. `vllm_vram_fit_not_verified` means
+            acceptance does not prove VRAM/model fit; clients should localize
+            known codes and display unknown codes for forward compatibility.
+          items:
+            type: string
+            enum: [vllm_vram_fit_not_verified]
+        message: { type: string, example: deployment started }
+
+    OpenAIEndpointFields:
+      type: object
+      description: Present for HuggingFace/vLLM and GGUF/llama.cpp RPC services; omitted for other runtimes.
+      properties:
+        openai_base_url:
+          type: string
+          description: External OpenAI-compatible base URL ending in /v1; empty when no external domain exists
+          example: http://llm.example.com/v1
+        openai_cluster_url:
+          type: string
+          description: Provisional in-cluster Knative default-predictor Service URL ending in /v1
+          example: http://model-demo-v1-predictor-default.nereidforge.svc.cluster.local/v1
+        openai_model:
+          type: string
+          description: Model name to send in OpenAI API requests
+          example: model
+
+    ModelServingStatus:
+      allOf:
+        - $ref: '#/components/schemas/OpenAIEndpointFields'
+        - type: object
+          required: [deployed, service, url, domain]
+          properties:
+            deployed: { type: boolean }
+            service: { type: string }
+            url: { type: string, description: External service URL without /v1 }
+            domain: { type: string }
+            state:
+              type: string
+              enum: [deploying, ready, failed, terminating, undeploy_failed]
+            ready: { type: boolean, description: Live KServe readiness when the serving reader is available }
+            error: { type: string }
+
+    DeployedServiceResponse:
+      allOf:
+        - $ref: '#/components/schemas/OpenAIEndpointFields'
+        - type: object
+          required: [name, namespace, ready]
+          properties:
+            name: { type: string }
+            namespace: { type: string }
+            ready: { type: boolean }
+            url: { type: string }
+            domain: { type: string }
+            state: { type: string }
+            runtime: { type: string }
+            image: { type: string }
+            model_uri:
+              type: string
+              description: >-
+                Bundle root for HuggingFace/vLLM and GGUF/llama.cpp; otherwise the single serving artifact.
+            node: { type: string }
+            age: { type: string }
+            error: { type: string }
+            created_at: { type: string }
+            model_id: { type: string }
+            model_name: { type: string }
+            model_version: { type: string }
+            model_type: { type: string, example: HuggingFace }
+            model_framework: { type: string }
+            model_task_type: { type: string }
+
+    ModelDeploymentList:
+      type: object
+      required: [services]
+      properties:
+        services:
+          type: array
+          items: { $ref: '#/components/schemas/DeployedServiceResponse' }
+
+    ModelServingRuntime:
+      type: object
+      required: [name, model_type]
+      properties:
+        name:
+          type: string
+          description: Stable API/UI runtime label
+          example: kserve-vllm
+        model_type: { type: string, example: huggingface }
+        image: { type: string, example: vllm/vllm-openai:v0.20.0 }
+        disabled: { type: boolean }
+        serving_runtime:
+          type: string
+          description: Namespaced KServe ServingRuntime object name for vLLM and llama.cpp RPC
+          example: nereidforge-vllm
+
+    ModelServingRuntimeList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ModelServingRuntime' }
+
     ModelArtifactFormatDescriptor:
       type: object
       required: [id, label, extensions, primary_extensions, capabilities, compiled]
@@ -1501,6 +2064,11 @@ components:
         label: { type: string, example: OpenVINO IR }
         extensions: { type: array, items: { type: string }, example: ['.xml', '.bin'] }
         primary_extensions: { type: array, items: { type: string }, example: ['.xml'] }
+        primary_names:
+          type: array
+          items: { type: string }
+          description: Exact primary file names matched at the bundle root
+          example: [config.json]
         capabilities:
           type: array
           items: { type: string, enum: [download, train, convert, trial, deploy, optimize, package] }
@@ -1524,12 +2092,19 @@ components:
       additionalProperties: true
       properties:
         artifact_format: { type: string, example: openvino-ir }
-        artifact_layout: { type: string, enum: [single-file, multi-file, zip, tar.gz, tgz] }
+        artifact_layout: { type: string, enum: [single-file, multi-file, repository, s3-prefix, zip, tar.gz, tgz] }
         artifact_capabilities:
           type: array
           items: { type: string, enum: [download, train, convert, trial, deploy, optimize, package] }
         bundle_uri: { type: string, format: uri, example: 's3://nereidforge/models/demo/v1/' }
         primary_file: { type: string, example: repository/demo/1/model.xml }
+        import_source:
+          type: object
+          additionalProperties: true
+          description: >-
+            Non-secret provenance for asynchronous imports: source type, repo id,
+            requested/resolved revision, and the original NF S3 URI for S3 imports.
+            Hub tokens are never copied here.
         runtime_requirements:
           type: object
           additionalProperties: true
@@ -1557,11 +2132,256 @@ components:
           items: { $ref: '#/components/schemas/ModelVersionFile' }
         total: { type: integer, minimum: 0 }
 
+    SystemConfig:
+      type: object
+      description: Arbitrary existing global settings plus validated NFS and RPC directory lists
+      additionalProperties: true
+      properties:
+        model_nfs_roots:
+          type: array
+          items: { $ref: '#/components/schemas/ModelNfsRootAdmin' }
+        model_rpc_workers:
+          type: array
+          maxItems: 64
+          description: >-
+            Administrator-maintained GGUF deployment suggestions. Replaces the
+            complete directory when supplied. Entries are not live discoveries,
+            health checks, or proof of GPU/model capacity.
+          items: { $ref: '#/components/schemas/RpcWorkerDirectoryEntry' }
+
+    RpcWorkerDirectoryEntry:
+      type: object
+      required: [endpoint]
+      properties:
+        endpoint:
+          type: string
+          description: Canonical literal host:port or bracketed [IPv6]:port
+          example: rpc-rx9060xt.llm-serving.svc.cluster.local:50052
+        label:
+          type: string
+          maxLength: 120
+          default: ''
+          example: AMD RX 9060 XT RPC
+        node:
+          type: string
+          maxLength: 253
+          default: ''
+          description: Optional descriptive node name; NF does not infer endpoint topology
+          example: amd-9060xt
+
+    ComputeResourcesResponse:
+      type: object
+      required: [resources, rpc_workers]
+      properties:
+        resources:
+          type: array
+          items:
+            type: object
+            required: [device, name, count, unit, nodes]
+            properties:
+              device: { type: string, example: nvidia }
+              name: { type: string, example: NVIDIA CUDA }
+              count: { type: integer, minimum: 0, description: Total allocatable devices across listed ready nodes }
+              unit: { type: string, example: nvidia.com/gpu }
+              nodes:
+                type: array
+                items:
+                  type: object
+                  required: [node, count]
+                  properties:
+                    node: { type: string, example: gpu-node-a }
+                    count: { type: integer, minimum: 0, description: Node allocatable, not currently free, device count }
+                    gpu_model: { type: string, example: NVIDIA RTX 3060 }
+        rpc_workers:
+          type: array
+          items: { $ref: '#/components/schemas/RpcWorkerDirectoryEntry' }
+
+    ModelNfsRootAdmin:
+      type: object
+      required: [id, server, export, mount_path]
+      properties:
+        id:
+          type: string
+          pattern: '^[a-z][a-z0-9-]{0,47}$'
+          example: models
+        label: { type: string, example: Shared model library }
+        server: { type: string, example: nfs.example.com }
+        export: { type: string, example: /exports/models }
+        mount_path: { type: string, example: /mnt/nfs/models }
+        tenants:
+          type: array
+          description: Tenant ids allowed to browse this root; ['*'] allows every tenant and [] denies all
+          items: { type: string }
+          default: ['*']
+
+    NfsConnectionTestRequest:
+      type: object
+      required: [endpoint, mount_path]
+      properties:
+        endpoint:
+          type: string
+          minLength: 3
+          maxLength: 4096
+          example: nfs.example.com:/exports/models
+        mount_path:
+          type: string
+          minLength: 2
+          maxLength: 4096
+          example: /mnt/nfs/models
+
+    NfsConnectionTestResponse:
+      type: object
+      required: [ok, message]
+      properties:
+        ok: { type: boolean, example: true }
+        message:
+          type: string
+          description: API-only verification result; Worker mount readiness is not checked
+          example: The API mount is readable; verify the Worker has the same mount
+
+    ModelNfsRootCatalog:
+      type: object
+      required: [roots]
+      properties:
+        roots:
+          type: array
+          items:
+            type: object
+            required: [id, label]
+            properties:
+              id: { type: string, example: models }
+              label: { type: string, example: Shared model library }
+
+    ModelImportPreviewRequest:
+      type: object
+      required: [source]
+      properties:
+        source:
+          type: string
+          enum: [huggingface, modelscope, s3, nfs]
+          description: Repository provider, configured NF S3 bucket, or approved NFS root
+        repo_id:
+          type: string
+          description: Required for Hub sources; exact owner/name, not a repository URL
+          example: Qwen/Qwen3-8B
+        revision:
+          type: string
+          description: >-
+            Branch, tag, or commit SHA. Empty resolves the provider default branch.
+            Create should use the preview's resolved_revision. ModelScope branches
+            and tags must be listed by the provider or the revision must be a full
+            40–64 character commit SHA.
+        source_uri:
+          type: string
+          description: >-
+            Required for s3: s3://configured-bucket/object-or-prefix. The prefix may
+            be a directory ending in / or a key prefix; sibling keys such as
+            v1-other are excluded. Arbitrary external S3 endpoints are not accepted.
+            Required for nfs: nfs://configured-root-id/relative-model-directory.
+            Absolute paths, parent traversal, arbitrary root ids, and unapproved
+            servers/exports are rejected.
+          example: s3://nereidforge/imports/qwen3-v1/
+        token:
+          type: string
+          format: password
+          writeOnly: true
+          description: Optional private Hub token; never returned by preview, task APIs, or version metadata
+        primary_file:
+          type: string
+          description: Relative path to the selected primary artifact when detection is ambiguous
+          example: q4/model-q4_k_m.gguf
+        artifact_format:
+          type: string
+          description: Optional supported format id; otherwise auto-detected from the manifest
+          example: gguf
+
+    ModelImportCreateRequest:
+      allOf:
+        - $ref: '#/components/schemas/ModelImportPreviewRequest'
+        - type: object
+          required: [version]
+          properties:
+            version: { type: string, minLength: 1, maxLength: 128, example: v1 }
+            description: { type: string, default: '' }
+            metadata:
+              type: object
+              additionalProperties: true
+              description: Optional non-reserved version metadata merged by the existing registration flow
+
+    ModelImportFile:
+      type: object
+      required: [path, size, sha256]
+      properties:
+        path:
+          type: string
+          description: Safe relative path preserved below the version bundle root
+          example: weights/model.safetensors
+        size:
+          oneOf:
+            - { type: integer, format: int64, minimum: 0 }
+            - { type: string, pattern: '^[0-9]+$' }
+        sha256:
+          type: string
+          description: Provider-advertised SHA-256 when available; empty otherwise
+          example: ''
+
+    ModelImportPreviewResponse:
+      type: object
+      required: [source, repo_id, requested_revision, resolved_revision, files, file_count, total_bytes, primary_file, artifact_format, capabilities]
+      properties:
+        source: { type: string, enum: [huggingface, modelscope, s3, nfs] }
+        repo_id: { type: string }
+        requested_revision: { type: string }
+        resolved_revision:
+          type: string
+          description: Immutable Hub commit SHA; empty for S3 and NFS imports
+          example: 0123456789abcdef0123456789abcdef01234567
+        files:
+          type: array
+          items: { $ref: '#/components/schemas/ModelImportFile' }
+        file_count: { type: integer, minimum: 1, maximum: 1000 }
+        total_bytes:
+          oneOf:
+            - { type: integer, format: int64, minimum: 0 }
+            - { type: string, pattern: '^[0-9]+$' }
+        primary_file: { type: string }
+        artifact_format: { type: string, example: huggingface }
+        capabilities:
+          type: array
+          items: { type: string, enum: [download, train, convert, trial, deploy, optimize, package] }
+
+    ModelImportTaskResponse:
+      type: object
+      required: [task_id, status, model_name, version, source, resolved_revision, file_count, total_bytes]
+      properties:
+        task_id: { type: string }
+        status: { type: string, enum: [pending] }
+        model_name: { type: string }
+        version: { type: string }
+        source: { type: string, enum: [huggingface, modelscope, s3, nfs] }
+        resolved_revision: { type: string }
+        file_count: { type: integer, minimum: 1, maximum: 1000 }
+        total_bytes:
+          oneOf:
+            - { type: integer, format: int64, minimum: 0 }
+            - { type: string, pattern: '^[0-9]+$' }
+
     ModelUploadError:
       type: object
       required: [detail]
       properties:
         detail: { type: string, example: 'OpenVINO IR requires a same-basename .bin companion' }
+
+    ModelImportError:
+      type: object
+      required: [detail]
+      properties:
+        detail: { type: string, example: 'multiple primary artifacts found; set primary_file explicitly' }
+        primary_candidates:
+          type: array
+          items: { type: string }
+          description: Recognized safe relative paths when primary_file is ambiguous; otherwise empty or omitted
+          example: [q4/model-q4_k_m.gguf, q8/model-q8_0.gguf]
 
     ModelDeleteResponse:
       type: object
@@ -1579,13 +2399,23 @@ components:
 
     ModelVersion:
       type: object
+      required: [id, model_id, version, status]
       properties:
         id: { type: string }
         model_id: { type: string }
         version: { type: string }
         description: { type: string }
         file_path: { type: string, format: uri, description: Canonical primary artifact URI }
-        size_bytes: { type: integer, minimum: 0, description: Complete bundle size for new uploads }
+        size_bytes:
+          description: >-
+            Complete bundle size for new uploads. Existing PostgreSQL columns
+            must be widened to BIGINT with migration 001 before values above
+            2147483647 bytes are registered. Values up to JavaScript's safe
+            integer limit are JSON numbers; larger int64 values are decimal
+            strings to avoid browser precision loss. Clients must accept both.
+          oneOf:
+            - { type: integer, format: int64, minimum: 0 }
+            - { type: string, pattern: '^[0-9]+$' }
         metadata: { $ref: '#/components/schemas/ModelVersionMetadata' }
         status: { type: string }
         artifacts_count: { type: integer, minimum: 0 }
@@ -1680,7 +2510,7 @@ components:
       required: [mode]
       properties:
         mode: { type: string, enum: [auto, builtin, custom] }
-        decoder_id: { type: string, description: Required for builtin mode, for example yunet or mask_rcnn }
+        decoder_id: { type: string, description: 'Required for builtin mode; for example, yunet or mask_rcnn' }
         task:
           type: string
           enum: [detection, instance_segmentation, semantic_segmentation, classification]

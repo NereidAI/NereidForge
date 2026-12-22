@@ -16,6 +16,8 @@ from fastapi.testclient import TestClient
 
 from app.api.helpers import get_svc
 from app.api.routers.models import router
+from app.core.config import config
+from app.services.models import _json_safe_int64
 
 
 class _MemS3:
@@ -90,12 +92,40 @@ class _RouteModel:
         self.hub.append(args)
         return True
 
+    def mark_deploying(self, *_args) -> None:
+        """Record the lifecycle transition without requiring a database row."""
+        return None
+
+    def list_deployed(self, _tenant: str) -> list[dict]:
+        """Return no deployed rows unless a test supplies a fixture."""
+        return []
+
+
+class _RouteDB:
+    """Capture asynchronous tasks created by the deploy route."""
+
+    def __init__(self) -> None:
+        self.tasks = []
+
+    def add(self, task) -> None:
+        """Persist a task in memory."""
+        self.tasks.append(task)
+
+    def commit(self) -> None:
+        """Simulate the transaction boundary."""
+        return None
+
 
 def _client(model: _RouteModel, s3: _MemS3) -> TestClient:
     """Mount the real model router with only external services doubled."""
     app = FastAPI()
     app.include_router(router, prefix="/api/v1")
-    app.dependency_overrides[get_svc] = lambda: types.SimpleNamespace(model=model, s3=s3)
+    db = _RouteDB()
+    admin = types.SimpleNamespace(get_system_config=lambda: {})
+    app.dependency_overrides[get_svc] = lambda: types.SimpleNamespace(
+        model=model, s3=s3, db=db, admin=admin,
+    )
+    app.state.route_db = db
     return TestClient(app)
 
 
@@ -116,6 +146,61 @@ def test_artifact_catalog_is_public_and_typed() -> None:
     payload = response.json()
     assert ".tar.gz" in payload["archive_suffixes"]
     assert any(item["id"] == "openvino-ir" for item in payload["formats"])
+    huggingface = next(item for item in payload["formats"] if item["id"] == "huggingface")
+    assert huggingface["primary_names"] == ["config.json"]
+    assert all("primary_names" in item for item in payload["formats"])
+
+
+def test_serving_runtime_catalog_preserves_runtime_object_name() -> None:
+    """The response model must not filter the KServe object name from runtime items."""
+    client = _client(_RouteModel(), _MemS3())
+    operation = client.app.openapi()["paths"][
+        "/api/v1/models/serving-runtimes"
+    ]["get"]
+    response_ref = operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+    assert response_ref.endswith("/ServingRuntimeListResponse")
+    item_ref = client.app.openapi()["components"]["schemas"][
+        "ServingRuntimeListResponse"
+    ]["properties"]["items"]["items"]["$ref"]
+    assert item_ref.endswith("/ServingRuntimeResponse")
+
+    client.app.dependency_overrides[get_svc] = lambda: types.SimpleNamespace(
+        k8s=types.SimpleNamespace(list_serving_runtimes=lambda: [{
+            "name": "kserve-vllm",
+            "model_type": "huggingface",
+            "image": "ghcr.io/nereidai/inference-vllm:test",
+            "disabled": False,
+            "serving_runtime": "nereidforge-vllm",
+        }]),
+    )
+    response = client.get("/api/v1/models/serving-runtimes")
+    assert response.status_code == 200, response.text
+    assert response.json()["items"][0]["serving_runtime"] == "nereidforge-vllm"
+
+
+def test_large_version_sizes_survive_typed_response_as_decimal_strings() -> None:
+    """Values beyond JavaScript's safe integer range are not rounded in JSON."""
+    size = 12_000_000_000
+    assert _json_safe_int64(size) == size
+    assert _json_safe_int64(2**53) == str(2**53)
+
+    model = _RouteModel()
+    model.version = {
+        "id": "mv-large",
+        "model_id": "model-id",
+        "version": "large",
+        "file_path": "s3://bucket/models/demo/large/config.json",
+        "size_bytes": str(2**53),
+        "metadata": {},
+        "status": "ready",
+        "artifacts": [],
+        "created_by": "tester",
+        "created_at": "2026-12-20T00:00:00Z",
+    }
+    client = _client(model, _MemS3())
+    response = client.get("/api/v1/models/demo/versions/large")
+    assert response.status_code == 200, response.text
+    assert response.json()["size_bytes"] == str(2**53)
 
 
 def test_multipart_ir_bundle_streams_every_member_and_enriches_metadata() -> None:
@@ -175,6 +260,60 @@ def test_closed_source_cleanup_does_not_mask_storage_failure() -> None:
             data={"version": "v1", "metadata": "{}"},
             files=[("file", ("model.onnx", b"onnx", "application/octet-stream"))],
         )
+
+
+def test_huggingface_bin_bundle_preserves_nested_weight_paths() -> None:
+    """Root config.json selects HF even though a nested .bin could be a checkpoint."""
+    model = _RouteModel()
+    s3 = _MemS3()
+    client = _client(model, s3)
+    response = client.post(
+        "/api/v1/models/demo/versions",
+        data={"version": "llm-bin", "metadata": "{}"},
+        files=[
+            ("file", ("config.json", b'{"model_type":"demo"}', "application/json")),
+            ("file", ("weights/pytorch_model.bin", b"weights", "application/octet-stream")),
+            ("file", ("tokenizer.json", b"{}", "application/json")),
+        ],
+    )
+    assert response.status_code == 200, response.text
+    created = model.created[0]
+    assert created["metadata"]["artifact_format"] == "huggingface"
+    assert created["file_path"].endswith("/config.json")
+    assert set(s3.objects) == {
+        "/buckets/nereidforge/models/demo/llm-bin/config.json",
+        "/buckets/nereidforge/models/demo/llm-bin/weights/pytorch_model.bin",
+        "/buckets/nereidforge/models/demo/llm-bin/tokenizer.json",
+    }
+
+
+def test_model_route_uses_model_count_not_dataset_count(monkeypatch) -> None:
+    """The dataset limit cannot reject a valid multi-file model bundle."""
+    monkeypatch.setattr(config.storage, "upload_max_files", 1)
+    monkeypatch.setattr(config.storage, "model_upload_max_files", 2)
+    model = _RouteModel()
+    s3 = _MemS3()
+    client = _client(model, s3)
+    files = [
+        ("file", ("config.json", b"{}", "application/json")),
+        ("file", ("model.safetensors", b"weights", "application/octet-stream")),
+    ]
+    accepted = client.post(
+        "/api/v1/models/demo/versions",
+        data={"version": "v1", "metadata": "{}"},
+        files=files,
+    )
+    assert accepted.status_code == 200, accepted.text
+
+    monkeypatch.setattr(config.storage, "model_upload_max_files", 1)
+    rejected = client.post(
+        "/api/v1/models/demo/versions",
+        data={"version": "v2", "metadata": "{}"},
+        files=files,
+    )
+    assert rejected.status_code == 400
+    assert "more than 1 files" in rejected.json()["detail"]
+    assert len(model.created) == 1
 
 
 def test_zip_upload_extracts_before_registration() -> None:
@@ -298,3 +437,464 @@ def test_registration_only_artifact_cannot_enter_deploy_task() -> None:
     )
     assert response.status_code == 400
     assert "registration/download only" in response.json()["detail"]
+
+
+def test_deploy_without_a_registered_version_returns_bad_request() -> None:
+    """A hub-only model has no physical NF artifact and is not a missing model."""
+    client = _client(_RouteModel(), _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/missing/deploy",
+        json={"gpu": "nvidia"},
+    )
+    assert response.status_code == 400
+    assert "no deployable artifact" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("version_status", "deploy_status", "expected_message"),
+    [
+        ("deploying", "", "deployment"),
+        ("deployed", "deploying", "deployment"),
+        ("deployed", "terminating", "undeployment"),
+    ],
+)
+def test_deploy_rejects_every_recorded_lifecycle_transition(
+    version_status: str, deploy_status: str, expected_message: str,
+) -> None:
+    """Terminating rows retain status=deployed, so metadata must also be checked."""
+    model = _RouteModel()
+    model.version = {
+        "status": version_status,
+        "file_path": "s3://nereidforge/models/demo/v1/config.json",
+        "metadata": {
+            "artifact_format": "huggingface",
+            "artifact_capabilities": ["download", "deploy"],
+            "bundle_uri": "s3://nereidforge/models/demo/v1/",
+            "deploy_status": deploy_status,
+        },
+    }
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/v1/deploy",
+        json={"gpu": "nvidia"},
+    )
+    assert response.status_code == 409, response.text
+    assert expected_message in response.json()["detail"]
+    assert client.app.state.route_db.tasks == []
+
+
+def test_huggingface_deploy_enqueues_bundle_for_vllm_without_conversion() -> None:
+    """The deploy task carries the S3 directory root and validated HF format."""
+    model = _RouteModel()
+    bundle = "s3://nereidforge/models/demo/llm-v1/"
+    model.version = {
+        "status": "ready",
+        "file_path": bundle + "config.json",
+        "metadata": {
+            "artifact_format": "huggingface",
+            "artifact_capabilities": ["download", "deploy"],
+            "bundle_uri": bundle,
+            "primary_file": "config.json",
+        },
+    }
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/llm-v1/deploy",
+        json={"gpu": "nvidia"},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["runtime"] == "kserve-vllm"
+    assert payload["image"] == "vllm/vllm-openai:v0.20.0"
+    task = client.app.state.route_db.tasks[0]
+    assert task.params["model_uri"] == bundle
+    assert task.params["artifact_format"] == "huggingface"
+    assert task.params["gpu"] == "nvidia"
+
+
+def test_huggingface_deploy_carries_customer_selected_capacity(monkeypatch) -> None:
+    """Large customer models are not constrained by the legacy 1 CPU/2 GiB default."""
+    monkeypatch.setattr(
+        "app.clients.gpu_capacity.gpu_capacity",
+        lambda: {"vendors": {"nvidia": {"nodes": [{"name": "gpu-a", "devices": 2}]}}},
+    )
+    model = _RouteModel()
+    bundle = "s3://nereidforge/models/demo/llm-v2/"
+    model.version = {
+        "status": "ready",
+        "file_path": bundle + "config.json",
+        "metadata": {
+            "artifact_format": "huggingface",
+            "artifact_capabilities": ["download", "deploy"],
+            "bundle_uri": bundle,
+        },
+    }
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/llm-v2/deploy",
+        json={
+            "gpu": "nvidia",
+            "node": "gpu-a",
+            "gpu_count": 2,
+            "cpu_request": "16",
+            "memory_request": "96Gi",
+            "tensor_parallel_size": 2,
+            "max_model_len": 65536,
+            "domain": "LLM.Example.COM",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["warnings"] == ["vllm_vram_fit_not_verified"]
+    assert response.json()["domain"] == "llm.example.com"
+    assert response.json()["url"] == "http://llm.example.com"
+    params = client.app.state.route_db.tasks[0].params
+    assert params["gpu_count"] == 2
+    assert params["node"] == "gpu-a"
+    assert params["cpu_request"] == "16"
+    assert params["memory_request"] == "96Gi"
+    assert params["tensor_parallel_size"] == 2
+    assert params["max_model_len"] == 65536
+
+
+def test_huggingface_deploy_rejects_invalid_capacity_before_enqueue(monkeypatch) -> None:
+    """Malformed quantities and impossible TP layouts are user errors, not KFP jobs."""
+    monkeypatch.setattr(
+        "app.clients.gpu_capacity.gpu_capacity",
+        lambda: {"vendors": {"nvidia": {"nodes": [{"name": "gpu-a", "devices": 1}]}}},
+    )
+    model = _RouteModel()
+    bundle = "s3://nereidforge/models/demo/llm-bad/"
+    model.version = {
+        "status": "ready",
+        "file_path": bundle + "config.json",
+        "metadata": {
+            "artifact_format": "huggingface",
+            "artifact_capabilities": ["download", "deploy"],
+            "bundle_uri": bundle,
+        },
+    }
+    client = _client(model, _MemS3())
+    invalid_quantity = client.post(
+        "/api/v1/models/demo/versions/llm-bad/deploy",
+        json={"gpu": "nvidia", "cpu_request": "sixteen"},
+    )
+    assert invalid_quantity.status_code == 400
+    assert "cpu_request" in invalid_quantity.json()["detail"]
+
+    excessive_tp = client.post(
+        "/api/v1/models/demo/versions/llm-bad/deploy",
+        json={"gpu": "nvidia", "gpu_count": 2, "tensor_parallel_size": 4},
+    )
+    assert excessive_tp.status_code == 400
+    assert "tensor_parallel_size" in excessive_tp.json()["detail"]
+
+    unsupported_vendor = client.post(
+        "/api/v1/models/demo/versions/llm-bad/deploy",
+        json={"gpu": "amd"},
+    )
+    assert unsupported_vendor.status_code == 400
+    assert "NVIDIA" in unsupported_vendor.json()["detail"]
+
+    invalid_domain = client.post(
+        "/api/v1/models/demo/versions/llm-bad/deploy",
+        json={"gpu": "nvidia", "domain": "https://llm.example.com/v1"},
+    )
+    assert invalid_domain.status_code == 400
+    assert "domain" in invalid_domain.json()["detail"]
+
+    malformed_node = client.post(
+        "/api/v1/models/demo/versions/llm-bad/deploy",
+        json={"gpu": "nvidia", "node": "Bad Node"},
+    )
+    assert malformed_node.status_code == 400
+    assert "node must be a valid Kubernetes node name" in malformed_node.json()["detail"]
+
+    unknown_node = client.post(
+        "/api/v1/models/demo/versions/llm-bad/deploy",
+        json={"gpu": "nvidia", "node": "gpu-b"},
+    )
+    assert unknown_node.status_code == 400
+    assert "not ready/schedulable" in unknown_node.json()["detail"]
+
+    insufficient_node = client.post(
+        "/api/v1/models/demo/versions/llm-bad/deploy",
+        json={"gpu": "nvidia", "node": "gpu-a", "gpu_count": 2},
+    )
+    assert insufficient_node.status_code == 400
+    assert "fewer than the requested 2" in insufficient_node.json()["detail"]
+    assert client.app.state.route_db.tasks == []
+
+
+def test_deployment_list_keeps_openai_fields_only_for_llm_rows(monkeypatch) -> None:
+    """The typed list response exposes vLLM discovery without inventing it for CV."""
+    model = _RouteModel()
+    client = _client(model, _MemS3())
+    rows = [
+        {
+            "name": "model-llm-v1",
+            "namespace": "nereidforge",
+            "ready": True,
+            "model_type": "HuggingFace",
+            "openai_base_url": "http://llm.example.com/v1",
+            "openai_cluster_url": (
+                "http://model-llm-v1-predictor-default."
+                "nereidforge.svc.cluster.local/v1"
+            ),
+            "openai_model": "model",
+        },
+        {"name": "model-cv-v1", "namespace": "nereidforge", "ready": True},
+    ]
+    monkeypatch.setattr(model, "list_deployed", lambda _tenant: rows)
+    response = client.get("/api/v1/models/deployments")
+    assert response.status_code == 200, response.text
+    services = response.json()["services"]
+    assert services[0]["openai_model"] == "model"
+    assert services[0]["openai_cluster_url"].endswith("/v1")
+    assert "openai_base_url" not in services[1]
+
+
+def test_serving_status_returns_openai_discovery_while_deploying() -> None:
+    """Clients can discover the eventual endpoint during the first rollout."""
+    model = _RouteModel()
+    model.version = {
+        "status": "deploying",
+        "metadata": {
+            "artifact_format": "huggingface",
+            "runtime": "kserve-vllm",
+            "deploy_status": "deploying",
+        },
+    }
+    client = _client(model, _MemS3())
+    response = client.get("/api/v1/models/demo/versions/llm-v1/serving")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["deployed"] is False
+    assert payload["state"] == "deploying"
+    assert payload["openai_base_url"] == ""
+    assert payload["openai_model"] == "model"
+    assert payload["openai_cluster_url"] == (
+        "http://model-model-id-llm-v1-predictor-default."
+        "nereidforge.svc.cluster.local/v1"
+    )
+
+
+def _gguf_version() -> tuple[_RouteModel, str]:
+    """Build one registered GGUF version with two quantization candidates."""
+    model = _RouteModel()
+    bundle = "s3://nereidforge/models/demo/gguf-v1/"
+    model.version = {
+        "status": "ready",
+        "file_path": bundle + "q4/model-q4.gguf",
+        "metadata": {
+            "artifact_format": "gguf",
+            "artifact_capabilities": ["download", "deploy"],
+            "bundle_uri": bundle,
+            "primary_file": "q4/model-q4.gguf",
+        },
+    }
+    return model, bundle
+
+
+def test_gguf_deploy_enqueues_external_rpc_topology() -> None:
+    """GGUF deploy carries the selected object, context, and RPC endpoints."""
+    model, bundle = _gguf_version()
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy",
+        json={
+            "gpu": "cpu",
+            "cpu_request": "12",
+            "memory_request": "48Gi",
+            "max_model_len": 16384,
+            "rpc_servers": ["worker-a.lan:50052", "10.0.0.9:50052"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["runtime"] == "kserve-llama-cpp-rpc"
+    assert "inference-model-server-llama-cpp" in payload["image"]
+    assert payload["warnings"] == []
+    params = client.app.state.route_db.tasks[0].params
+    assert params["model_uri"] == bundle
+    assert params["artifact_format"] == "gguf"
+    assert params["primary_file"] == "q4/model-q4.gguf"
+    assert params["rpc_servers"] == ["worker-a.lan:50052", "10.0.0.9:50052"]
+    assert params["max_model_len"] == 16384
+    assert params["cpu_request"] == "12"
+    assert params["memory_request"] == "48Gi"
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"rpc_servers": []}, "at least one"),
+        ({"rpc_servers": ["http://worker:50052"]}, "invalid RPC"),
+        ({"gpu": "nvidia"}, "CPU-only"),
+        ({"node": "amd-9060xt"}, "non-CPU accelerator vendor"),
+        ({"gpu_count": 2}, "does not request GPUs"),
+        ({"tensor_parallel_size": 2}, "tensor_parallel_size"),
+        ({"runtime_type": "kserve-vllm"}, "GGUF artifacts require"),
+    ],
+)
+def test_gguf_deploy_rejects_invalid_runtime_and_rpc_before_enqueue(
+    changes: dict, message: str,
+) -> None:
+    """Invalid RPC/GPU/TP/artifact combinations never create a task."""
+    model, _bundle = _gguf_version()
+    client = _client(model, _MemS3())
+    payload = {
+        "gpu": "cpu",
+        "rpc_servers": ["worker:50052"],
+        **changes,
+    }
+    response = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy", json=payload,
+    )
+    assert response.status_code == 400, response.text
+    assert message in response.json()["detail"]
+    assert client.app.state.route_db.tasks == []
+
+
+def test_gguf_status_and_openapi_include_openai_and_rpc_contract() -> None:
+    """GGUF gets OpenAI discovery and the deploy schema exposes RPC endpoints."""
+    model, _bundle = _gguf_version()
+    model.version["metadata"]["deploy_status"] = "deploying"
+    client = _client(model, _MemS3())
+    response = client.get("/api/v1/models/demo/versions/gguf-v1/serving")
+    assert response.status_code == 200, response.text
+    assert response.json()["openai_model"] == "model"
+    assert response.json()["openai_cluster_url"].endswith("/v1")
+
+    schema = client.app.openapi()
+    deploy = schema["paths"][
+        "/api/v1/models/{model_name}/versions/{version}/deploy"
+    ]["post"]
+    assert deploy["operationId"] == "deployModelVersion"
+    request_ref = deploy["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+    properties = schema["components"]["schemas"][request_ref.rsplit("/", 1)[-1]]["properties"]
+    assert "rpc_servers" in properties
+    assert "node" in properties
+
+
+def _hf_import_snapshot():
+    """Return one valid remote HF inventory for route tests."""
+    from app.services.model_import import ImportFile, ImportSnapshot
+
+    return ImportSnapshot(
+        source="huggingface",
+        repo_id="owner/demo",
+        requested_revision="main",
+        resolved_revision="abc123",
+        files=[
+            ImportFile(path="config.json", size=100),
+            ImportFile(path="model.safetensors", size=200),
+        ],
+    )
+
+
+def test_model_import_preview_returns_resolved_revision_and_manifest(monkeypatch) -> None:
+    """Preview uses the same typed artifact manifest as registration."""
+    model = _RouteModel()
+    client = _client(model, _MemS3())
+    monkeypatch.setattr(
+        "app.services.model_import.list_import_snapshot",
+        lambda **_kwargs: _hf_import_snapshot(),
+    )
+    response = client.post(
+        "/api/v1/models/demo/version-imports/preview",
+        json={
+            "source": "huggingface",
+            "repo_id": "owner/demo",
+            "revision": "main",
+            "token": "hf_secret",
+        },
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["resolved_revision"] == "abc123"
+    assert payload["primary_file"] == "config.json"
+    assert payload["artifact_format"] == "huggingface"
+    assert payload["file_count"] == 2
+    assert payload["total_bytes"] == 300
+    assert all("token" not in item for item in payload["files"])
+
+
+def test_model_import_ambiguous_primary_returns_safe_candidates(monkeypatch) -> None:
+    """A failed GGUF preview still gives the UI exact paths for an explicit retry."""
+    from app.services.model_import import ImportFile, ImportSnapshot
+
+    snapshot = ImportSnapshot(
+        source="huggingface",
+        repo_id="owner/demo",
+        resolved_revision="abc123",
+        files=[
+            ImportFile(path="q8/model-q8.gguf", size=200),
+            ImportFile(path="q4/model-q4.gguf", size=100),
+        ],
+    )
+    monkeypatch.setattr(
+        "app.services.model_import.list_import_snapshot",
+        lambda **_kwargs: snapshot,
+    )
+    client = _client(_RouteModel(), _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/version-imports/preview",
+        json={"source": "huggingface", "repo_id": "owner/demo"},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json() == {
+        "detail": "multiple primary artifacts found; set primary_file explicitly",
+        "primary_candidates": ["q4/model-q4.gguf", "q8/model-q8.gguf"],
+    }
+
+
+def test_model_import_create_enqueues_with_encrypted_one_time_token(monkeypatch) -> None:
+    """The 202 response and task params never expose the raw Hub token."""
+    monkeypatch.setattr(config.auth, "jwt_secret", "route-test-secret")
+    monkeypatch.setattr(
+        "app.services.model_import.list_import_snapshot",
+        lambda **_kwargs: _hf_import_snapshot(),
+    )
+    model = _RouteModel()
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/version-imports",
+        json={
+            "source": "huggingface",
+            "repo_id": "owner/demo",
+            "revision": "abc123",
+            "token": "hf_secret",
+            "version": "imported-v1",
+            "description": "imported",
+        },
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["status"] == "pending"
+    assert body["resolved_revision"] == "abc123"
+    task = client.app.state.route_db.tasks[0]
+    assert task.type == "model_import"
+    assert task.params["resolved_revision"] == "abc123"
+    assert task.params["primary_file"] == "config.json"
+    assert task.params["bundle_uri"].endswith(f"/imports/{task.id}/")
+    assert task.params["source_token_encrypted"].startswith("v1:")
+    assert "hf_secret" not in json.dumps(task.params)
+
+    from app.services.dataset import _async_task_dict
+
+    public = _async_task_dict(task)
+    assert public["params"]["source_token_encrypted"] == "***"
+
+
+def test_model_import_routes_have_typed_openapi_contract() -> None:
+    """Both import operations and their write-only token are present in OpenAPI."""
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+    schema = app.openapi()
+    preview = schema["paths"]["/api/v1/models/{model_name}/version-imports/preview"]["post"]
+    create = schema["paths"]["/api/v1/models/{model_name}/version-imports"]["post"]
+    assert preview["operationId"] == "previewModelVersionImport"
+    assert create["operationId"] == "createModelVersionImport"
+    assert create["responses"]["202"]
+    token = schema["components"]["schemas"]["ModelImportCreateRequest"]["properties"]["token"]
+    assert token.get("writeOnly") is True

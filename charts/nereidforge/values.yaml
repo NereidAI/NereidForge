@@ -212,6 +212,57 @@ config:
       state_ttl: 600
       frontchannel_logout: true
 
+  storage:
+    backend: "seaweedfs"
+    endpoint: "http://seaweedfs-filer.nereidforge:8888"
+    s3_endpoint: "http://seaweedfs-s3.nereidforge:8333"
+    bucket: "nereidforge"
+    # Empty-string placeholders: config.py only applies the NEREIDFORGE_*
+    # env override (NEREIDFORGE_STORAGE_S3_ACCESS_KEY/SECRET_KEY injected from
+    # secrets) to keys present in the rendered yaml, so these must exist here.
+    s3_access_key: ""
+    s3_secret_key: ""
+    upload_max_files: 200
+    upload_max_bytes: 1073741824
+    model_upload_max_files: 1000
+    model_import_max_bytes: 274877906944
+    # Direct NFS model imports are disabled by default. Each entry also creates
+    # a read-only NFS volume in the API and Worker at mount_path. Users choose
+    # only the public root id and a relative directory, never a server/path.
+    model_nfs_roots: []
+    # - id: models
+    #   label: Shared model library
+    #   server: nfs.example.com
+    #   export: /exports/models
+    #   mount_path: /mnt/nfs/models
+    #   tenants: ["*"]
+
+  serving:
+    namespace: "nereidforge"
+    download_url_base: "http://seaweedfs-s3.nereidforge.svc.cluster.local:8333"
+    # Empty values inherit the shared s3.existingSecret and key names below.
+    # Set these only when predictor pods must reference another existing
+    # Secret in the target deployment namespace.
+    model_s3_secret_name: ""
+    model_s3_access_key_key: ""
+    model_s3_secret_key_key: ""
+    runtime_images:
+      openvino: "openvino/model_server:latest"
+      openvino_xpu: "ghcr.io/nereidai/inference-model-server-openvino-xpu:0.0.0-dev"
+      triton: "nvcr.io/nvidia/tritonserver:26.01-py3"
+      torch: "pytorch/pytorch:2.1.2-cuda12.1-cudnn8-runtime"
+      vllm: "vllm/vllm-openai:v0.20.0"
+      llama_cpp_rpc: "ghcr.io/nereidai/inference-model-server-llama-cpp:0.0.0-dev"
+    triton_config_pbtxt: |
+      name: "model"
+      platform: "onnxruntime_onnx"
+      max_batch_size: 0
+      default_model_filename: "model.onnx"
+    serving_port: 8080
+    llm_rollout_timeout_minutes: 120
+    ingress_class: "traefik"
+    domain_suffix: "inference"
+
 auth:
   enabled: true
   jwt_secret: ""  # MUST be set via secret
@@ -250,35 +301,6 @@ labelstudio:
     host: "http://cvat-backend-service.nereidforge.svc.cluster.local:8080"
     public_host: ""  # required browser-facing URL; set by the deployment values
     timeout: 30
-
-  storage:
-    backend: "seaweedfs"
-    endpoint: "http://seaweedfs-filer.nereidforge:8888"
-    s3_endpoint: "http://seaweedfs-s3.nereidforge:8333"
-    bucket: "nereidforge"
-    # Empty-string placeholders: config.py only applies the NEREIDFORGE_*
-    # env override (NEREIDFORGE_STORAGE_S3_ACCESS_KEY/SECRET_KEY injected from
-    # secrets) to keys present in the rendered yaml, so these must exist here.
-    s3_access_key: ""
-    s3_secret_key: ""
-
-  serving:
-      namespace: "nereidforge"
-      download_url_base: "http://seaweedfs-s3.nereidforge.svc.cluster.local:8333"
-      runtime_images:
-        openvino: "openvino/model_server:latest"
-        openvino_xpu: "ghcr.io/nereidai/inference-model-server-openvino-xpu:0.0.0-dev"
-        triton: "nvcr.io/nvidia/tritonserver:26.01-py3"
-        torch: "pytorch/pytorch:2.1.2-cuda12.1-cudnn8-runtime"
-        huggingface: "ghcr.io/huggingface/text-generation-inference:latest"
-      triton_config_pbtxt: |
-      name: "model"
-      platform: "onnxruntime_onnx"
-      max_batch_size: 0
-      default_model_filename: "model.onnx"
-      serving_port: 8080
-      ingress_class: "traefik"
-      domain_suffix: "inference"
 
   worker:
     enabled: true

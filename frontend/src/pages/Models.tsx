@@ -1,16 +1,30 @@
 // Copyright (C) 2026 YIQISOFT
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useState, useEffect } from 'react';
-import { Table, Button, Space, Modal, Form, Input, Select, Card, Upload, Tag, Tooltip, Typography, Progress, Spin, Empty, Alert, Popconfirm } from 'antd';
+import React, { useState, useEffect, useRef } from 'react';
+import { Table, Button, Space, Modal, Form, Input, Select, AutoComplete, Card, Upload, Tag, Tooltip, Typography, Progress, Spin, Empty, Alert, Popconfirm } from 'antd';
 import { DownOutlined, CloudServerOutlined, UploadOutlined, StopOutlined, EyeOutlined, ExperimentOutlined, InboxOutlined, DeleteOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { message } from 'antd';
 import { useAuth } from '../hooks/useAuth';
-import { modelApi, settingsApi } from '../api/endpoints';
+import { asyncTaskApi, modelApi, settingsApi } from '../api/endpoints';
+import type { ComputeResource, RpcWorkerDirectoryEntry } from '../api/endpoints';
 import { useAuthStore } from '../store/authStore';
-import { ArtifactFormatCatalog, Model, ModelVersion, ModelVersionFile } from '../types/api';
+import {
+  ArtifactFormatCatalog,
+  Model,
+  ModelArtifactUpload,
+  ModelImportFile,
+  ModelImportPreview,
+  ModelImportRequest,
+  ModelImportSource,
+  ModelNfsRoot,
+  ModelVersion,
+  ModelVersionFile,
+  ServingRuntime,
+  ServingStatus,
+} from '../types/api';
 import PageHeader from '@components/PageHeader';
 import FilterSearchBar from '@components/FilterSearchBar';
 import { HelpButton } from '@components/HelpDrawer';
@@ -19,7 +33,15 @@ import { useServerTable } from '@hooks/useServerTable';
 import { useDebounce } from '@hooks/useDebounce';
 import TryModelModal from '../components/TryModelModal';
 import EdgePackageModal from '../components/EdgePackageModal';
-import { formatDateTime } from '../utils/format';
+import ServingCapacityFields, { showDeployWarnings } from '@components/ServingCapacityFields';
+import EndpointLinks from '@components/EndpointLinks';
+import { apiErrorMessage, primaryCandidatesFromError } from '../utils/apiErrors';
+import { formatBytes, formatDateTime } from '../utils/format';
+import {
+  buildServingDeployOptions,
+  runtimeLabelForMode,
+  servingModeForArtifact,
+} from '../utils/serving';
 
 // Single source of truth for selectable model task types in the upload forms.
 // `sam` = interactive segmentation (Segment Anything) chosen in the video
@@ -30,6 +52,12 @@ const TASK_TYPE_OPTIONS = ['detection', 'classification', 'segmentation', 'sam',
 // repository exporters stay unavailable; explicit torch and torchvision remain
 // distinct so deployment never guesses a checkpoint's framework semantics.
 const SOURCE_OPTIONS = ['auto', 'torchvision', 'torch', 'custom'];
+
+// Any edit to these fields invalidates a resolved revision/manifest preview.
+const IMPORT_PREVIEW_FIELDS = new Set([
+  'import_source', 'repo_id', 'revision', 'source_uri', 'nfs_root', 'nfs_path',
+  'import_token', 'primary_file', 'artifact_format',
+]);
 
 const Models: React.FC = () => {
   const { t } = useTranslation();
@@ -48,7 +76,7 @@ const Models: React.FC = () => {
   const { reload: loadModels } = modelsTable;
   const [selectedModel, setSelectedModel] = useState<Model | null>(null);
   // Deployment status lookup (per version)
-  const [servingMap, setServingMap] = useState<Record<string, any>>({});
+  const [servingMap, setServingMap] = useState<Record<string, ServingStatus>>({});
 
   // Fetch the serving state (not-deployed / deploying / ready / failed) for
   // every displayed version. Deploy is async: conversion can take 5-10 min,
@@ -58,7 +86,7 @@ const Models: React.FC = () => {
       const results = await Promise.allSettled(
         vers.map((v) => modelApi.servingStatus(modelName, v.version)),
       );
-      const map: Record<string, any> = {};
+      const map: Record<string, ServingStatus> = {};
       vers.forEach((v, i) => {
         const r = results[i];
         map[v.version] = r.status === 'fulfilled' ? r.value.data : { deployed: false };
@@ -96,13 +124,19 @@ const Models: React.FC = () => {
   const [modalVisible, setModalVisible] = useState(false);
   const [uploadVisible, setUploadVisible] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [previewingImport, setPreviewingImport] = useState(false);
+  const [importPreview, setImportPreview] = useState<ModelImportPreview | null>(null);
+  const [importPreviewError, setImportPreviewError] = useState<string | null>(null);
+  const [importPrimaryCandidates, setImportPrimaryCandidates] = useState<string[]>([]);
   const [deployTarget, setDeployTarget] = useState<{ name: string; version: string } | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [artifactCatalog, setArtifactCatalog] = useState<ArtifactFormatCatalog | null>(null);
-  const [runtimes, setRuntimes] = useState<Array<{ name: string; model_type: string; image: string }>>([]);
+  const [nfsRoots, setNfsRoots] = useState<ModelNfsRoot[]>([]);
+  const [runtimes, setRuntimes] = useState<ServingRuntime[]>([]);
   const [deploying, setDeploying] = useState(false);
   const [deletingKey, setDeletingKey] = useState<string | null>(null);
-  const [computeResources, setComputeResources] = useState<any[]>([]);
+  const [computeResources, setComputeResources] = useState<ComputeResource[]>([]);
+  const [rpcWorkers, setRpcWorkers] = useState<RpcWorkerDirectoryEntry[]>([]);
   // URL loaded into the embedded Netron viewer modal (null = closed).
   const [netronUrl, setNetronUrl] = useState<string | null>(null);
   // Registry version selected for the ad-hoc single-image trial modal.
@@ -117,9 +151,29 @@ const Models: React.FC = () => {
   const [expandedVersionKeys, setExpandedVersionKeys] = useState<string[]>([]);
   const [deployForm] = Form.useForm();
   const deployRuntimeValue = Form.useWatch('runtime_type', deployForm);
+  const deployVersion = deployTarget
+    ? versions.find(item => item.version === deployTarget.version)
+    : undefined;
+  const deployMode = servingModeForArtifact(
+    deployVersion?.metadata?.artifact_format,
+    deployVersion?.file_path,
+  );
   const [registerForm] = Form.useForm();
   const [uploadForm] = Form.useForm();
   const uploadArtifactFormat = Form.useWatch('artifact_format', uploadForm);
+  const uploadImportSource = Form.useWatch('import_source', uploadForm) || 'local';
+  const isRemoteImport = uploadImportSource !== 'local';
+  // Each import task gets an independent canceller so closing the page stops
+  // polling and destroys its persistent progress message.
+  const importPollers = useRef(new Map<string, () => void>());
+  const importPreviewSequence = useRef(0);
+  // A submission belongs to one dialog generation. Closing, reopening, or
+  // unmounting invalidates its late response so it cannot mutate the new form.
+  const uploadSession = useRef(0);
+  const uploadMounted = useRef(true);
+  const selectedModelName = selectedModel?.name || '';
+  const selectedModelNameRef = useRef(selectedModelName);
+  selectedModelNameRef.current = selectedModelName;
   const acceptedArtifactSuffixes = artifactCatalog ? Array.from(new Set([
     ...artifactCatalog.formats.flatMap(format => format.extensions),
     ...artifactCatalog.archive_suffixes,
@@ -127,11 +181,46 @@ const Models: React.FC = () => {
   const selectedArtifactDescriptor = artifactCatalog?.formats.find(
     format => format.id === uploadArtifactFormat,
   );
+  // Offer only exact root primary names and primary suffixes recognized by the
+  // backend; free-form entry remains available when an ambiguous preview fails.
+  const selectedPrimaryFormats = uploadArtifactFormat && uploadArtifactFormat !== 'auto'
+    ? (selectedArtifactDescriptor ? [selectedArtifactDescriptor] : [])
+    : (artifactCatalog?.formats || []);
+  const primarySuffixes = selectedPrimaryFormats.flatMap(format => format.primary_extensions);
+  const primaryNames = selectedPrimaryFormats.flatMap(format => format.primary_names || []);
+  const importPrimaryOptions = Array.from(new Set(
+    (importPreview?.files || [])
+      .filter((file) => {
+        const lowered = file.path.toLowerCase();
+        return primaryNames.some(name => lowered === name.toLowerCase())
+          || primarySuffixes.some(suffix => lowered.endsWith(suffix.toLowerCase()));
+      })
+      .map(file => file.path)
+      .concat(importPreview?.primary_file ? [importPreview.primary_file] : [])
+      .concat(importPrimaryCandidates),
+  )).map(path => ({ value: path }));
 
   useEffect(() => {
     modelApi.getServingRuntimes().then((res) => setRuntimes(res.data.items ?? [])).catch(() => {});
     modelApi.getArtifactFormats().then((res) => setArtifactCatalog(res.data)).catch(() => {});
+    modelApi.getImportNfsRoots().then((res) => setNfsRoots(res.data.roots ?? [])).catch(() => {
+      setNfsRoots([]);
+    });
   }, [tenantId]);
+
+  useEffect(() => {
+    const pollers = importPollers.current;
+    uploadMounted.current = true;
+    return () => {
+      uploadMounted.current = false;
+      uploadSession.current += 1;
+      importPreviewSequence.current += 1;
+      // Navigation unmounts the page without going through closeUploadModal.
+      uploadForm.setFieldValue('import_token', '');
+      pollers.forEach(stop => stop());
+      pollers.clear();
+    };
+  }, [uploadForm]);
 
   const handleRowClick = (record: Model) => {
     // Reset the per-version deployment status lookup before the new model's
@@ -159,12 +248,261 @@ const Models: React.FC = () => {
     }
   };
 
+  // clearUploadForm removes the write-only Hub token from the form store as
+  // soon as the dialog closes; it is never copied to localStorage or metadata.
+  const clearUploadForm = () => {
+    uploadSession.current += 1;
+    importPreviewSequence.current += 1;
+    uploadForm.resetFields();
+    uploadForm.setFieldsValue({
+      import_source: 'local',
+      source: 'auto',
+      artifact_format: 'auto',
+      repo_id: '',
+      revision: '',
+      source_uri: '',
+      nfs_root: undefined,
+      nfs_path: '',
+      import_token: '',
+      primary_file: '',
+    });
+    setImportPreview(null);
+    setImportPreviewError(null);
+    setImportPrimaryCandidates([]);
+    setPreviewingImport(false);
+    setUploading(false);
+    setUploadProgress(0);
+  };
+
+  /** openUploadModal resets stale source/token state before showing the dialog. */
+  const openUploadModal = () => {
+    clearUploadForm();
+    setUploadVisible(true);
+  };
+
+  /** closeUploadModal clears the token/preview; accepted task polling continues. */
+  const closeUploadModal = () => {
+    clearUploadForm();
+    setUploadVisible(false);
+  };
+
+  /** handleUploadValuesChange invalidates a manifest preview after any source edit. */
+  const handleUploadValuesChange = (changedValues: Record<string, unknown>) => {
+    const changedKeys = Object.keys(changedValues).filter(key => IMPORT_PREVIEW_FIELDS.has(key));
+    if (!changedKeys.length) return;
+    // A primary selection only resolves the ambiguity. Source, revision, or
+    // format edits invalidate the candidate list itself.
+    if (changedKeys.some(key => key !== 'primary_file')) {
+      setImportPrimaryCandidates([]);
+    }
+    // Invalidate both the visible summary and an in-flight preview response.
+    importPreviewSequence.current += 1;
+    setImportPreview(null);
+    setImportPreviewError(null);
+    setPreviewingImport(false);
+  };
+
+  // buildImportRequest keeps source-specific empty fields explicit and never
+  // puts the Hub token into registry metadata.
+  const buildImportRequest = (values: any, revision?: string): ModelImportRequest => {
+    const source = values.import_source as ModelImportSource;
+    const isHub = source === 'huggingface' || source === 'modelscope';
+    const nfsPath = String(values.nfs_path || '').trim();
+    const nfsUri = nfsPath
+      ? `nfs://${String(values.nfs_root || '').trim()}/${nfsPath
+        .split('/').map(segment => encodeURIComponent(segment)).join('/')}`
+      : '';
+    return {
+      source,
+      repo_id: isHub ? String(values.repo_id || '').trim() : '',
+      revision: isHub
+        ? (revision !== undefined ? revision : String(values.revision || '').trim())
+        : '',
+      source_uri: source === 's3'
+        ? String(values.source_uri || '').trim()
+        : source === 'nfs' ? nfsUri : '',
+      token: isHub ? String(values.import_token || '').trim() : '',
+      primary_file: String(values.primary_file || '').trim(),
+      artifact_format: values.artifact_format && values.artifact_format !== 'auto'
+        ? String(values.artifact_format)
+        : '',
+    };
+  };
+
+  /** handleImportPreview validates only the active source and races edits safely. */
+  const handleImportPreview = async () => {
+    if (!selectedModel) return;
+    const source = uploadForm.getFieldValue('import_source');
+    const sourceFields = source === 's3'
+      ? ['source_uri']
+      : source === 'nfs' ? ['nfs_root', 'nfs_path'] : ['repo_id'];
+    try {
+      await uploadForm.validateFields(sourceFields);
+    } catch {
+      return;
+    }
+    const values = uploadForm.getFieldsValue(true);
+    const sequence = importPreviewSequence.current + 1;
+    importPreviewSequence.current = sequence;
+    setPreviewingImport(true);
+    setImportPreview(null);
+    setImportPreviewError(null);
+    try {
+      const response = await modelApi.previewVersionImport(
+        selectedModel.name,
+        buildImportRequest(values),
+      );
+      if (sequence !== importPreviewSequence.current) return;
+      setImportPreview(response.data);
+      setImportPrimaryCandidates([]);
+    } catch (e: unknown) {
+      if (sequence !== importPreviewSequence.current) return;
+      setImportPreviewError(apiErrorMessage(e, t('pages.models.uploadFailed')));
+      const candidates = primaryCandidatesFromError(e);
+      if (candidates.length) setImportPrimaryCandidates(candidates);
+    } finally {
+      if (sequence === importPreviewSequence.current) setPreviewingImport(false);
+    }
+  };
+
+  // pollImportTask follows the existing async-task endpoint. Completion is the
+  // only point at which the new registry version is guaranteed to exist.
+  const pollImportTask = (taskId: string, modelName: string) => {
+    const messageKey = `model-import-${taskId}`;
+    let cancelled = false;
+    let timer: number | undefined;
+    let failures = 0;
+
+    const stop = () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+      message.destroy(messageKey);
+    };
+    importPollers.current.set(taskId, stop);
+    message.loading({
+      key: messageKey,
+      content: t('pages.models.importTaskRunning'),
+      duration: 0,
+    });
+
+    const finish = (type: 'success' | 'error', content: string) => {
+      stop();
+      importPollers.current.delete(taskId);
+      if (type === 'success') {
+        message.success({ key: messageKey, content, duration: 5 });
+      } else {
+        message.error({ key: messageKey, content, duration: 12 });
+      }
+    };
+
+    const poll = async () => {
+      if (cancelled) return;
+      try {
+        const response = await asyncTaskApi.get(taskId);
+        if (cancelled) return;
+        failures = 0;
+        const task = response.data;
+        if (task.status === 'completed') {
+          finish('success', t('pages.models.importTaskCompleted'));
+          if (selectedModelNameRef.current === modelName) reloadVersions();
+          loadModels();
+          return;
+        }
+        if (task.status === 'failed' || task.status === 'cancelled') {
+          finish('error', task.error_message
+            || t('pages.models.importTaskStatusFailed', { status: task.status }));
+          return;
+        }
+        message.loading({
+          key: messageKey,
+          content: t('pages.models.importTaskProgress', { progress: task.progress ?? 0 }),
+          duration: 0,
+        });
+      } catch {
+        failures += 1;
+        if (failures >= 5) {
+          finish('error', t('pages.models.importTaskPollFailed'));
+          return;
+        }
+      }
+      if (!cancelled) timer = window.setTimeout(poll, 3000);
+    };
+
+    void poll();
+  };
+
+  /** handleRemoteImport submits the reviewed revision and starts task polling. */
+  const handleRemoteImport = async (values: any) => {
+    if (!selectedModel) return;
+    if (!importPreview) {
+      message.warning(t('pages.models.importPreviewRequired'));
+      return;
+    }
+    const modelName = selectedModel.name;
+    const session = uploadSession.current;
+    const isCurrentSession = () => (
+      uploadMounted.current && session === uploadSession.current
+    );
+    setUploading(true);
+    try {
+      const response = await modelApi.createVersionImport(modelName, {
+        ...buildImportRequest(values, importPreview.resolved_revision),
+        version: String(values.version || '').trim(),
+        description: values.description || '',
+        metadata: {
+          framework: selectedModel.framework || 'pytorch',
+          task_type: selectedModel.task_type || 'detection',
+          description: values.description || '',
+        },
+      });
+      if (!isCurrentSession()) return;
+      closeUploadModal();
+      message.success(t('pages.models.importTaskAccepted'));
+      pollImportTask(response.data.task_id, modelName);
+    } catch (e: unknown) {
+      if (!isCurrentSession()) return;
+      // Never log the Axios error: its config.data contains the Hub token.
+      message.error(apiErrorMessage(e, t('pages.models.uploadFailed')));
+      const candidates = primaryCandidatesFromError(e);
+      if (candidates.length) setImportPrimaryCandidates(candidates);
+    } finally {
+      if (isCurrentSession()) setUploading(false);
+    }
+  };
+
   // Manually upload one file, an IR-style file group, or one safe archive.
   const handleUpload = async (values: any) => {
-    const files = (values.files?.fileList || [])
-      .map((entry: any) => entry.originFileObj)
-      .filter(Boolean) as File[];
-    if (!files.length || !selectedModel) return;
+    if (!selectedModel) return;
+    if (values.import_source && values.import_source !== 'local') {
+      await handleRemoteImport(values);
+      return;
+    }
+    const looseEntries = (values.files?.fileList || []) as any[];
+    const directoryEntries = (values.directoryFiles?.fileList || []) as any[];
+    if (!looseEntries.length && !directoryEntries.length) {
+      message.error(t('pages.models.uploadFilesRequired'));
+      return;
+    }
+    if (looseEntries.length && directoryEntries.length) {
+      message.error(t('pages.models.uploadChooseOneSource'));
+      return;
+    }
+    const files = (looseEntries.length ? looseEntries : directoryEntries)
+      .map((entry: any): ModelArtifactUpload | null => {
+        const blob = entry.originFileObj as File | undefined;
+        if (!blob) return null;
+        if (!directoryEntries.length) {
+          return { blob, relativePath: blob.name };
+        }
+        // Chromium/Firefox expose the selected folder as the first segment.
+        // Remove that picker wrapper only; all remaining directories are
+        // meaningful model paths and must arrive at the backend unchanged.
+        const selectedPath = String(entry.webkitRelativePath || blob.webkitRelativePath || blob.name);
+        const pathParts = selectedPath.split('/').filter(Boolean);
+        if (pathParts.length > 1) pathParts.shift();
+        return { blob, relativePath: pathParts.join('/') };
+      })
+      .filter((file): file is ModelArtifactUpload => file !== null && !!file.relativePath);
     let runtimeRequirements: Record<string, unknown> | undefined;
     const rawRequirements = String(values.runtime_requirements || '').trim();
     if (rawRequirements) {
@@ -177,6 +515,10 @@ const Models: React.FC = () => {
         return;
       }
     }
+    const session = uploadSession.current;
+    const isCurrentSession = () => (
+      uploadMounted.current && session === uploadSession.current
+    );
     setUploading(true);
     setUploadProgress(0);
     try {
@@ -200,17 +542,22 @@ const Models: React.FC = () => {
         description: values.description,
         files,
         metadata,
-      }, setUploadProgress);
+      }, (progress: number) => {
+        if (isCurrentSession()) setUploadProgress(progress);
+      });
+      if (!isCurrentSession()) return;
       message.success(t('pages.models.versionUploaded'));
-      setUploadVisible(false);
-      uploadForm.resetFields();
+      closeUploadModal();
       reloadVersions();
-    } catch (e: any) {
+    } catch (e: unknown) {
+      if (!isCurrentSession()) return;
       console.error(e);
-      message.error(e?.response?.data?.detail || t('pages.models.uploadFailed'));
+      message.error(apiErrorMessage(e, t('pages.models.uploadFailed')));
     } finally {
-      setUploading(false);
-      setUploadProgress(0);
+      if (isCurrentSession()) {
+        setUploading(false);
+        setUploadProgress(0);
+      }
     }
   };
 
@@ -276,13 +623,16 @@ const Models: React.FC = () => {
   };
 
   const handleDeploy = async (modelName: string, version: string) => {
+    deployForm.resetFields();
     setDeployTarget({ name: modelName, version });
     // Load cluster compute resources (select based on available hardware)
     try {
       const res = await settingsApi.getComputeResources();
       setComputeResources(res.data.resources ?? []);
+      setRpcWorkers(res.data.rpc_workers ?? []);
     } catch {
       setComputeResources([]);
+      setRpcWorkers([]);
     }
   };
 
@@ -290,19 +640,19 @@ const Models: React.FC = () => {
     if (!deployTarget) return;
     setDeploying(true);
     try {
-      await modelApi.deploy(deployTarget.name, deployTarget.version, 'kserve', {
+      const response = await modelApi.deploy(deployTarget.name, deployTarget.version, 'kserve', {
         runtime_type: values.runtime_type,
-        gpu: values.gpu || '0',
+        ...buildServingDeployOptions(values, deployMode),
         domain: values.domain || undefined,
       });
       // Async: the request only enqueues the conversion + rollout task.
       message.success(t('pages.models.deployStarted'));
+      showDeployWarnings(response.data.warnings, t('pages.models.deployWarningsTitle'), t);
       setDeployTarget(null);
       reloadVersions();
-    } catch (e: any) {
+    } catch (e: unknown) {
       console.error(e);
-      const detail = e?.response?.data?.message || t('pages.models.deployFailed');
-      message.error(detail);
+      message.error(apiErrorMessage(e, t('pages.models.deployFailed')));
     } finally {
       setDeploying(false);
     }
@@ -318,7 +668,7 @@ const Models: React.FC = () => {
       message.error(t('pages.models.deleteLiveConflict'));
       return;
     }
-    message.error(e?.response?.data?.detail || fallback);
+    message.error(apiErrorMessage(e, fallback));
   };
 
   const handleDeleteModel = async (record: Model) => {
@@ -439,7 +789,7 @@ const Models: React.FC = () => {
         scroll={{ x: 'max-content' }}
       />
       <Modal
-        title={<span>{selectedModel?.name || ''} - {t('pages.models.versions')} <Button type="primary" size="small" icon={<UploadOutlined />} onClick={() => { uploadForm.resetFields(); setUploadVisible(true); }}>{t('pages.models.uploadVersion')}</Button></span>}
+        title={<span>{selectedModel?.name || ''} - {t('pages.models.versions')} <Button type="primary" size="small" icon={<UploadOutlined />} onClick={openUploadModal}>{t('pages.models.uploadVersion')}</Button></span>}
         open={!!selectedModel}
         onCancel={() => setSelectedModel(null)}
         footer={null}
@@ -518,10 +868,14 @@ const Models: React.FC = () => {
               key: 'endpoint',
               render: (_: unknown, r: ModelVersion) => {
                 const st = servingMap[r.version];
-                if (st?.url && (st.deployed || st.state === 'deploying')) {
-                  return <Typography.Text copyable={{ text: st.url }} ellipsis style={{ maxWidth: 200, fontSize: 12, color: st.state === 'deploying' ? '#faad14' : undefined }}>{st.url}</Typography.Text>;
-                }
-                return '-';
+                if (!st || !(st.deployed || st.state === 'deploying')) return '-';
+                return (
+                  <EndpointLinks
+                    openaiBaseUrl={st.openai_base_url}
+                    openaiClusterUrl={st.openai_cluster_url}
+                    serviceUrl={st.url}
+                  />
+                );
               },
             },
             {
@@ -695,50 +1049,192 @@ const Models: React.FC = () => {
         </Form>
       </Modal>
 
-      <Modal title={t('pages.models.uploadVersion')} open={uploadVisible} onCancel={() => setUploadVisible(false)} footer={null} destroyOnHidden zIndex={1200}>
-        <Form form={uploadForm} onFinish={handleUpload} layout="vertical">
+      <Modal
+        title={t('pages.models.uploadVersion')}
+        open={uploadVisible}
+        onCancel={() => { if (!uploading) closeUploadModal(); }}
+        closable={!uploading}
+        maskClosable={!uploading}
+        keyboard={!uploading}
+        footer={null}
+        destroyOnHidden
+        width={720}
+        zIndex={1200}
+      >
+        <Form
+          form={uploadForm}
+          onFinish={handleUpload}
+          onValuesChange={handleUploadValuesChange}
+          layout="vertical"
+          preserve={false}
+          disabled={uploading}
+        >
           <Alert
             type="info"
             showIcon
             style={{ marginBottom: 16 }}
-            message={t('pages.models.uploadBundleHint')}
+            message={isRemoteImport
+              ? (uploadImportSource === 'nfs'
+                ? t('pages.models.importNfsHint')
+                : t('pages.models.importRemoteHint'))
+              : t('pages.models.uploadBundleHint')}
           />
+          <Form.Item
+            name="import_source"
+            label={t('pages.models.importSource')}
+            initialValue="local"
+          >
+            <Select
+              options={[
+                { value: 'local', label: t('pages.models.importSourceLocal') },
+                { value: 'huggingface', label: t('pages.models.importSourceHuggingface') },
+                { value: 'modelscope', label: t('pages.models.importSourceModelscope') },
+                { value: 's3', label: t('pages.models.importSourceS3') },
+                { value: 'nfs', label: t('pages.models.importSourceNfs') },
+              ]}
+              onChange={() => {
+                // Never carry a credential between providers: a Hugging Face
+                // token must not be sent to ModelScope (or an S3 request).
+                uploadForm.setFieldValue('import_token', '');
+              }}
+            />
+          </Form.Item>
           <Form.Item name="version" label={t('pages.models.version')} rules={[{ required: true }]}>
             <Input placeholder="v1.0.0" />
           </Form.Item>
           <Form.Item name="description" label={t('pages.models.description')}>
             <Input.TextArea rows={2} />
           </Form.Item>
-          <Form.Item
-            name="input_shape"
-            label={t('pages.models.inputShape')}
-            tooltip={t('pages.models.inputShapeHint')}
-          >
-            <Input placeholder="1,3,640,640" />
-          </Form.Item>
-          <Form.Item
-            name="source"
-            label={t('pages.models.source')}
-            initialValue="auto"
-            tooltip={t('pages.models.sourceHint')}
-          >
-            <Select
-              options={(SOURCE_OPTIONS || []).map(s => ({ label: s, value: s }))}
-              placeholder={t('pages.models.selectSource')}
-            />
-          </Form.Item>
-          <Form.Item
-            noStyle
-            shouldUpdate={(prev, cur) => prev.source !== cur.source}
-          >
-            {({ getFieldValue }) => (
-              getFieldValue('source') === 'torchvision' ? (
-                <Form.Item name="architecture" label={t('pages.models.architecture')}>
-                  <Input placeholder="resnet18, efficientnet_b0, ..." />
-                </Form.Item>
-              ) : null
-            )}
-          </Form.Item>
+
+          {!isRemoteImport && (
+            <>
+              <Form.Item
+                name="input_shape"
+                label={t('pages.models.inputShape')}
+                tooltip={t('pages.models.inputShapeHint')}
+              >
+                <Input placeholder="1,3,640,640" />
+              </Form.Item>
+              <Form.Item
+                name="source"
+                label={t('pages.models.source')}
+                initialValue="auto"
+                tooltip={t('pages.models.sourceHint')}
+              >
+                <Select
+                  options={(SOURCE_OPTIONS || []).map(s => ({ label: s, value: s }))}
+                  placeholder={t('pages.models.selectSource')}
+                />
+              </Form.Item>
+              <Form.Item
+                noStyle
+                shouldUpdate={(prev, cur) => prev.source !== cur.source}
+              >
+                {({ getFieldValue }) => (
+                  getFieldValue('source') === 'torchvision' ? (
+                    <Form.Item name="architecture" label={t('pages.models.architecture')}>
+                      <Input placeholder="resnet18, efficientnet_b0, ..." />
+                    </Form.Item>
+                  ) : null
+                )}
+              </Form.Item>
+            </>
+          )}
+
+          {isRemoteImport && (uploadImportSource === 'huggingface' || uploadImportSource === 'modelscope') && (
+            <>
+              <Form.Item
+                name="repo_id"
+                label={t('pages.models.repoId')}
+                extra={t('pages.models.repoIdHint')}
+                rules={[
+                  { required: true, message: t('pages.models.repoIdRequired') },
+                  {
+                    pattern: /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/,
+                    message: t('pages.models.repoIdInvalid'),
+                  },
+                ]}
+              >
+                <Input placeholder={t('pages.models.repoIdPlaceholder')} autoComplete="off" />
+              </Form.Item>
+              <Form.Item
+                name="revision"
+                label={`${t('pages.models.revision')} (${t('pages.models.optional')})`}
+                extra={t('pages.models.revisionHint')}
+              >
+                <Input placeholder="main" autoComplete="off" />
+              </Form.Item>
+              <Form.Item
+                name="import_token"
+                label={`${t('pages.models.importToken')} (${t('pages.models.optional')})`}
+                extra={t('pages.models.importTokenHint')}
+              >
+                <Input.Password autoComplete="new-password" spellCheck={false} />
+              </Form.Item>
+            </>
+          )}
+          {isRemoteImport && uploadImportSource === 'nfs' && (
+            <>
+              <Form.Item
+                name="nfs_root"
+                label={t('pages.models.nfsRoot')}
+                extra={t('pages.models.nfsRootHint')}
+                rules={[{ required: true, message: t('pages.models.nfsRootRequired') }]}
+              >
+                <Select
+                  showSearch
+                  options={nfsRoots.map(root => ({ value: root.id, label: root.label }))}
+                  placeholder={t('pages.models.nfsRootPlaceholder')}
+                  notFoundContent={t('pages.models.nfsRootEmpty')}
+                />
+              </Form.Item>
+              <Form.Item
+                name="nfs_path"
+                label={t('pages.models.nfsPath')}
+                extra={t('pages.models.nfsPathHint')}
+                rules={[
+                  {
+                    required: true,
+                    whitespace: true,
+                    message: t('pages.models.nfsPathRequired'),
+                  },
+                  {
+                    validator: (_, value) => {
+                      const path = String(value ?? '').trim();
+                      if (!path) return Promise.resolve();
+                      const valid = !path.startsWith('/')
+                        && !path.includes('\\')
+                        && !path.includes('\0')
+                        && path !== '.'
+                        && !path.split('/').includes('..');
+                      return valid
+                        ? Promise.resolve()
+                        : Promise.reject(new Error(t('pages.models.nfsPathInvalid')));
+                    },
+                  },
+                ]}
+              >
+                <Input placeholder="models/Qwen3.5-0.8B" autoComplete="off" />
+              </Form.Item>
+            </>
+          )}
+          {isRemoteImport && uploadImportSource === 's3' && (
+            <Form.Item
+              name="source_uri"
+              label={t('pages.models.sourceUri')}
+              extra={t('pages.models.sourceUriHint')}
+              rules={[
+                { required: true, message: t('pages.models.sourceUriRequired') },
+                {
+                  pattern: /^s3:\/\/[^/]+\/.+$/,
+                  message: t('pages.models.sourceUriInvalid'),
+                },
+              ]}
+            >
+              <Input placeholder="s3://bucket/models/example" autoComplete="off" />
+            </Form.Item>
+          )}
+
           <Form.Item
             name="artifact_format"
             label={t('pages.models.artifactFormat')}
@@ -767,27 +1263,151 @@ const Models: React.FC = () => {
           <Form.Item
             name="primary_file"
             label={`${t('pages.models.primaryFile')} (${t('pages.models.optional')})`}
-            tooltip={t('pages.models.primaryFileHint')}
+            tooltip={isRemoteImport
+              ? t('pages.models.importPrimaryFileHint')
+              : t('pages.models.primaryFileHint')}
           >
-            <Input placeholder="repository/demo/1/model.xml" />
+            {isRemoteImport ? (
+              <AutoComplete
+                options={importPrimaryOptions}
+                filterOption={(input, option) => String(option?.value || '')
+                  .toLowerCase()
+                  .includes(input.toLowerCase())}
+                placeholder="repository/demo/1/model.gguf"
+              />
+            ) : (
+              <Input placeholder="repository/demo/1/model.xml" />
+            )}
           </Form.Item>
-          <Form.Item
-            name="runtime_requirements"
-            label={`${t('pages.models.runtimeRequirements')} (${t('pages.models.optional')})`}
-            tooltip={t('pages.models.runtimeRequirementsHint')}
-          >
-            <Input.TextArea rows={2} placeholder='{"tensorrt":"8.6","gpu_compute_cap":"8.6"}' />
-          </Form.Item>
-          <Form.Item
-            name="files"
-            label={t('pages.models.files')}
-            extra={acceptedArtifactSuffixes}
-            rules={[{ required: true }]}
-          >
-            <Upload beforeUpload={() => false} multiple accept={acceptedArtifactSuffixes}>
-              <Button icon={<UploadOutlined />}>{t('pages.models.chooseFiles')}</Button>
-            </Upload>
-          </Form.Item>
+
+          {!isRemoteImport && (
+            <>
+              <Form.Item
+                name="runtime_requirements"
+                label={`${t('pages.models.runtimeRequirements')} (${t('pages.models.optional')})`}
+                tooltip={t('pages.models.runtimeRequirementsHint')}
+              >
+                <Input.TextArea rows={2} placeholder='{"tensorrt":"8.6","gpu_compute_cap":"8.6"}' />
+              </Form.Item>
+              <Form.Item
+                name="files"
+                label={t('pages.models.files')}
+                extra={`${acceptedArtifactSuffixes}. ${t('pages.models.modelFolderHint')}`}
+                dependencies={['directoryFiles']}
+                rules={[
+                  ({ getFieldValue }) => ({
+                    validator(_rule, value) {
+                      const looseCount = value?.fileList?.length || 0;
+                      const directoryCount = getFieldValue('directoryFiles')?.fileList?.length || 0;
+                      if (looseCount && directoryCount) {
+                        return Promise.reject(new Error(t('pages.models.uploadChooseOneSource')));
+                      }
+                      if (!looseCount && !directoryCount) {
+                        return Promise.reject(new Error(t('pages.models.uploadFilesRequired')));
+                      }
+                      return Promise.resolve();
+                    },
+                  }),
+                ]}
+              >
+                <Upload beforeUpload={() => false} multiple accept={acceptedArtifactSuffixes}>
+                  <Button icon={<UploadOutlined />}>{t('pages.models.chooseFiles')}</Button>
+                </Upload>
+              </Form.Item>
+              <Form.Item
+                name="directoryFiles"
+                label={t('pages.models.chooseModelFolder')}
+                extra={t('pages.models.modelFolderPathHint')}
+              >
+                <Upload beforeUpload={() => false} directory multiple>
+                  <Button icon={<UploadOutlined />}>{t('pages.models.chooseModelFolder')}</Button>
+                </Upload>
+              </Form.Item>
+            </>
+          )}
+
+          {isRemoteImport && (
+            <Form.Item>
+              <Button
+                htmlType="button"
+                onClick={handleImportPreview}
+                loading={previewingImport}
+              >
+                {previewingImport
+                  ? t('pages.models.previewingImport')
+                  : t('pages.models.previewImport')}
+              </Button>
+            </Form.Item>
+          )}
+          {isRemoteImport && importPreviewError && (
+            <Alert
+              type="error"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message={importPreviewError}
+            />
+          )}
+          {isRemoteImport && importPreview && (
+            <Card
+              size="small"
+              style={{ marginBottom: 16 }}
+              title={(
+                <Space wrap>
+                  <span>{t('pages.models.importPreviewReady')}</span>
+                  <Tag color="green">{importPreview.artifact_format}</Tag>
+                </Space>
+              )}
+            >
+              <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                <Typography.Text>
+                  {t('pages.models.importPreviewSummary', {
+                    fileCount: importPreview.file_count,
+                    size: formatBytes(importPreview.total_bytes),
+                    format: importPreview.artifact_format,
+                  })}
+                </Typography.Text>
+                {importPreview.resolved_revision && (
+                  <Typography.Text
+                    copyable={{ text: importPreview.resolved_revision }}
+                    style={{ fontSize: 12, wordBreak: 'break-all' }}
+                  >
+                    {t('pages.models.resolvedRevision')}: {importPreview.resolved_revision}
+                  </Typography.Text>
+                )}
+                {importPreview.primary_file && (
+                  <Typography.Text style={{ fontSize: 12, wordBreak: 'break-all' }}>
+                    {t('pages.models.primaryFile')}: {importPreview.primary_file}
+                  </Typography.Text>
+                )}
+                <Table<ModelImportFile>
+                  rowKey="path"
+                  size="small"
+                  dataSource={importPreview.files}
+                  pagination={{ pageSize: 5, showSizeChanger: false, size: 'small' }}
+                  scroll={{ x: 'max-content' }}
+                  columns={[
+                    {
+                      title: t('pages.models.artifactFile'),
+                      dataIndex: 'path',
+                      key: 'path',
+                      ellipsis: true,
+                      render: (path: string) => (
+                        <span style={{ wordBreak: 'break-all' }}>{path}</span>
+                      ),
+                    },
+                    {
+                      title: t('pages.models.artifactSize'),
+                      dataIndex: 'size',
+                      key: 'size',
+                      width: 110,
+                      render: (size: number | string) => formatBytes(size),
+                    },
+                  ]}
+                />
+              </Space>
+            </Card>
+          )}
+
           {uploadProgress > 0 && (
             <Form.Item>
               <Progress percent={uploadProgress} status={uploadProgress >= 100 ? 'success' : 'active'} />
@@ -795,8 +1415,22 @@ const Models: React.FC = () => {
           )}
           <Form.Item>
             <Space>
-              <Button type="primary" htmlType="submit" loading={uploading}>{t('common.confirm')}</Button>
-              <Button onClick={() => setUploadVisible(false)} disabled={uploadProgress > 0 && uploadProgress < 100}>{t('common.cancel')}</Button>
+              <Button
+                type="primary"
+                htmlType="submit"
+                loading={uploading}
+                disabled={isRemoteImport && previewingImport}
+              >
+                {isRemoteImport
+                  ? t('pages.models.startImport')
+                  : t('common.confirm')}
+              </Button>
+              <Button
+                onClick={closeUploadModal}
+                disabled={uploading || (uploadProgress > 0 && uploadProgress < 100)}
+              >
+                {t('common.cancel')}
+              </Button>
             </Space>
           </Form.Item>
         </Form>
@@ -808,12 +1442,7 @@ const Models: React.FC = () => {
           const fp = v?.file_path || '';
           const fname = fp.split('/').pop() || '-';
           const ext = fname.includes('.') ? fname.split('.').pop()?.toUpperCase() : '-';
-          const size = v?.size_bytes ?? 0;
-          const sizeStr = size >= 1e6
-            ? `${(size / 1e6).toFixed(2)} MB`
-            : size >= 1e3
-              ? `${(size / 1e3).toFixed(1)} KB`
-              : `${size} B`;
+          const sizeStr = formatBytes(v?.size_bytes ?? 0);
           return (
             <Card size="small" style={{ marginBottom: 16 }}>
               <Space direction="vertical" size={2}>
@@ -825,23 +1454,34 @@ const Models: React.FC = () => {
             </Card>
           );
         })()}
-        <Form form={deployForm} key={deployTarget ? deployTarget.version : 'closed'} onFinish={handleDeploySubmit} layout="vertical">
+        <Form
+          form={deployForm}
+          key={deployTarget ? deployTarget.version : 'closed'}
+          onFinish={handleDeploySubmit}
+          layout="vertical"
+          preserve={false}
+        >
           {(() => {
             const dv = deployTarget ? versions.find(x => x.version === deployTarget.version) : undefined;
-            const isIR = /\.xml$/i.test(dv?.file_path || '');
+            const isIR = dv?.metadata?.artifact_format === 'openvino-ir'
+              || /\.xml$/i.test(dv?.file_path || '');
+            const isLLM = deployMode !== 'vision';
+            const lockedRuntime = runtimeLabelForMode(deployMode)
+              || (isIR ? 'kserve-openvino' : undefined);
             return (
               <>
           <Form.Item
             name="runtime_type"
             label={t('pages.models.runtime')}
             rules={[{ required: true }]}
-            initialValue={isIR ? 'kserve-openvino' : undefined}
+            initialValue={lockedRuntime}
           >
             <Select
               placeholder={t('pages.models.runtime')}
-              disabled={isIR}
+              disabled={isIR || isLLM}
               options={runtimes.map((r) => ({
                 value: r.name,
+                disabled: r.disabled,
                 label: `${r.name.replace(/^kserve-/, '')}${r.model_type ? ` (${r.model_type})` : ''}`,
               }))}
             />
@@ -852,6 +1492,16 @@ const Models: React.FC = () => {
               showIcon
               style={{ marginBottom: 16 }}
               message={t('pages.models.irRuntimeLocked')}
+            />
+          )}
+          {isLLM && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message={deployMode === 'llama-rpc'
+                ? t('pages.models.ggufRuntimeHint')
+                : t('pages.models.llmRuntimeHint')}
             />
           )}
           {!isIR && deployRuntimeValue === 'kserve-openvino' && (
@@ -865,17 +1515,34 @@ const Models: React.FC = () => {
               </>
             );
           })()}
-          <Form.Item name="gpu" label={t('pages.models.gpu')} extra={computeResources.length ? t('pages.models.computeResources') : undefined} initialValue="cpu">
-            <Select
-              options={[
-                { value: 'cpu', label: 'CPU' },
-                ...computeResources.filter(r => r.device !== 'cpu').map(r => ({
-                  value: r.device,
-                  label: `${r.name} · ${r.count} ${r.unit}${r.gpu_model ? ` (${r.gpu_model})` : ''}`,
-                })),
-              ]}
-            />
-          </Form.Item>
+          {deployMode !== 'llama-rpc' && (
+            <Form.Item
+              name="gpu"
+              label={t('pages.models.gpu')}
+              extra={computeResources.length ? t('pages.models.computeResources') : undefined}
+              initialValue={deployMode === 'vllm' ? 'nvidia' : 'cpu'}
+            >
+              <Select
+                disabled={deployMode === 'vllm'}
+                onChange={() => deployForm.setFieldValue('node', '')}
+                options={deployMode === 'vllm' ? [
+                  { value: 'nvidia', label: 'NVIDIA CUDA' },
+                ] : [
+                  { value: 'cpu', label: 'CPU' },
+                  ...computeResources.filter(r => r.device !== 'cpu').map(r => ({
+                    value: r.device,
+                    label: `${r.name} · ${r.count} ${r.unit}${r.gpu_model ? ` (${r.gpu_model})` : ''}`,
+                  })),
+                ]}
+              />
+            </Form.Item>
+          )}
+          <ServingCapacityFields
+            mode={deployMode}
+            modelSizeBytes={deployVersion?.size_bytes}
+            computeResources={computeResources}
+            rpcWorkers={rpcWorkers}
+          />
           <Form.Item name="domain" label={`${t('pages.models.domain')} (${t('pages.training.recommended')})`} extra={t('pages.models.domainHint')}>
             <Input placeholder="model-detect.example.com" />
           </Form.Item>
@@ -924,15 +1591,6 @@ const Models: React.FC = () => {
       />
     </Card>
   );
-};
-
-// Human-readable byte size for the version artifact file list.
-const formatBytes = (n: number): string => {
-  if (!n) return '0 B';
-  if (n >= 1e9) return `${(n / 1e9).toFixed(2)} GB`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(2)} MB`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)} KB`;
-  return `${n} B`;
 };
 
 // Expanded row content for the Versions table: lazily lists EVERY file in the

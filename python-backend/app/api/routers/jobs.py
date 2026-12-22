@@ -244,9 +244,9 @@ async def job_action(job_type: str, job_id: str, action: str, request: Request, 
         else:
             raise error(400, "invalid action")
     except ValueError as e:
-        from app.services.jobs import OptimizationSourceError
+        from app.services.jobs import JobArtifactSourceError
 
-        if isinstance(e, OptimizationSourceError):
+        if isinstance(e, JobArtifactSourceError):
             raise error(400, str(e))
         raise not_found() if "not found" in str(e) else error(500, str(e))
     except Exception as e:

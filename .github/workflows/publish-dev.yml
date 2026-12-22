@@ -4,21 +4,21 @@
 # Scoped NereidForge development publication (root treaty §19.5). An explicit
 # manual dispatch on main selects one image profile:
 # - backend-frontend publishes only the two application images;
-# - core publishes the 11 vendor-neutral pipeline images (runtime base,
-#   converters, ml-backend, notebook workbench, optimizer/evaluator and the
-#   CPU trainers);
+# - core publishes the 12 vendor-neutral pipeline images (runtime base,
+#   converters, ml-backend, llama.cpp server, notebook workbench,
+#   optimizer/evaluator and the CPU trainers);
 # - xpu publishes the 5 Intel-XPU images (vendor base, torch/LLM trainers,
 #   XPU evaluator and the OpenVINO model server);
 # - cu publishes the 3 NVIDIA CUDA trainers;
 # - rocm publishes the 2 AMD ROCm trainers;
-# - full publishes all 21 builder images, i.e. the union of the four hardware
+# - full publishes all 22 builder images, i.e. the union of the four hardware
 #   partitions.
 # Profile membership AND build specs are single-sourced in
 # builders/image-inventory.json ("profiles" and per-image "dev_build"). The
 # preflight job composes profile-filtered dynamic matrices through
 # scripts/lib/dev_build_matrix.py, so a rocm dispatch schedules exactly its
-# two rocm runner jobs instead of expanding all 21 static entries and
-# skipping 19 of them at the step level. The two application images
+# two rocm runner jobs instead of expanding every builder entry and
+# skipping all non-rocm jobs at the step level. The two application images
 # (nereidforge-backend/nereidforge-frontend) are unrelated to the hardware
 # builder matrices and are published exclusively by the backend-frontend
 # profile; no hardware profile builds or aliases them.
@@ -104,8 +104,8 @@ jobs:
           test "$GITHUB_REF_TYPE" = branch
           test "$GITHUB_REF_NAME" = main
           case "$IMAGE_PROFILE" in
-            full) expected_count=21 ;;
-            core) expected_count=11 ;;
+            full) expected_count=22 ;;
+            core) expected_count=12 ;;
             xpu) expected_count=5 ;;
             cu) expected_count=3 ;;
             rocm) expected_count=2 ;;

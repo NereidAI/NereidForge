@@ -1,0 +1,666 @@
+# Copyright (C) 2026 YIQISOFT
+# SPDX-License-Identifier: Apache-2.0
+
+"""HuggingFace model-directory deployment through vLLM and KServe.
+
+The public K8sService seam is exercised by inspecting the manifest submitted to
+the cluster-deploy pipeline, so no Kubernetes cluster is required.
+"""
+
+import json
+import types
+
+import pytest
+
+from app.clients.k8s import InferenceServiceSpec, K8sService
+from app.core.config import config
+from app.services.models import openai_endpoint_info
+from app.worker import Worker
+
+
+def _plain_env(container: dict) -> dict[str, str]:
+    """Return literal environment values while ignoring secretKeyRef entries."""
+    return {
+        item["name"]: item["value"]
+        for item in container["env"]
+        if "value" in item
+    }
+
+
+def _isvc_manifest(captured: dict) -> dict:
+    """Select the InferenceService from the runtime-plus-ISVC submission."""
+    manifests = json.loads(captured["params"]["manifests_json"])
+    return next(item for item in manifests if item["kind"] == "InferenceService")
+
+
+def _submitted_manifests(captured: dict) -> list[dict]:
+    """Return every manifest sent to the cluster-deploy pipeline."""
+    return json.loads(captured["params"]["manifests_json"])
+
+
+def test_create_hf_service_submits_complete_vllm_manifest(monkeypatch) -> None:
+    """Every S3 bundle member is downloaded before the OpenAI server starts."""
+    captured = {}
+
+    def fake_submit(pipeline, **kwargs):
+        """Capture the deploy pipeline arguments without contacting KFP."""
+        captured["pipeline"] = pipeline
+        captured.update(kwargs)
+        return "run-llm-1"
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", fake_submit)
+    monkeypatch.setattr(
+        "app.clients.k8s.config.serving.download_url_base", "http://s3.test",
+    )
+    monkeypatch.setitem(
+        config.serving.runtime_images, "vllm", "vllm/vllm-openai:stable-test",
+    )
+    spec = InferenceServiceSpec(
+        name="model-llm-v1",
+        namespace="nereidforge",
+        model_uri="s3://nereidforge/models/demo/llm-v1/",
+        runtime_image="vllm/vllm-openai:v0.20.0",
+        runtime_type="kserve-vllm",
+        gpu="nvidia",
+        cpu_request="8",
+        memory_request="32Gi",
+        model_files=["config.json", "model.safetensors", "tokenizer.json"],
+    )
+
+    result = K8sService("nereidforge").create_inference_service(spec)
+
+    assert result == "deployed via kfp run run-llm-1"
+    assert captured["pipeline"] == "cluster_deploy_pipeline"
+    manifests = _submitted_manifests(captured)
+    assert [item["kind"] for item in manifests] == ["ServingRuntime", "InferenceService"]
+    runtime = manifests[0]
+    assert runtime["metadata"]["name"] == "nereidforge-vllm"
+    assert runtime["metadata"]["namespace"] == "nereidforge"
+    assert runtime["spec"]["containers"][0]["image"] == "vllm/vllm-openai:stable-test"
+    manifest = _isvc_manifest(captured)
+    predictor = manifest["spec"]["predictor"]
+    container = predictor["model"]
+    assert predictor["model"]["runtime"] == "nereidforge-vllm"
+    assert "name" not in predictor["model"]
+    assert container["image"] == "vllm/vllm-openai:v0.20.0"
+    script = container["command"][2]
+    assert "exec python3 -m vllm.entrypoints.openai.api_server" in script
+    assert "exec python -m vllm" not in script
+    assert "--model /mnt/models" in script
+    assert "--served-model-name model" in script
+    assert "--port 8080" in script
+    assert "/ovms/bin/ovms" not in script
+    assert "model.onnx" not in script
+
+    env = _plain_env(container)
+    files = json.loads(env["NF_MODEL_FILES"])
+    assert files == {
+        "config.json": {
+            "url": "http://s3.test/nereidforge/models/demo/llm-v1/config.json",
+            "size": 0,
+            "size_known": False,
+        },
+        "model.safetensors": {
+            "url": "http://s3.test/nereidforge/models/demo/llm-v1/model.safetensors",
+            "size": 0,
+            "size_known": False,
+        },
+        "tokenizer.json": {
+            "url": "http://s3.test/nereidforge/models/demo/llm-v1/tokenizer.json",
+            "size": 0,
+            "size_known": False,
+        },
+    }
+    assert predictor["annotations"]["serving.knative.dev/progress-deadline"] == "120m"
+    assert container["startupProbe"]["failureThreshold"] == 239
+    assert captured["params"]["timeout_minutes"] == 120
+    assert captured["timeout"] == 120 * 60 + 180
+    secret_env = {
+        item["name"]: item["valueFrom"]["secretKeyRef"]["name"]
+        for item in container["env"]
+        if "valueFrom" in item
+    }
+    assert secret_env == {
+        "NF_S3_ACCESS_KEY": "seaweedfs-s3-credentials",
+        "NF_S3_SECRET_KEY": "seaweedfs-s3-credentials",
+    }
+    assert "X-Amz-Date" in script
+    assert "AWS4-HMAC-SHA256" in script
+    assert container["resources"] == {
+        "requests": {
+            "cpu": "8", "memory": "32Gi", "nvidia.com/gpu": "1",
+        },
+        "limits": {
+            "cpu": "8", "memory": "32Gi", "nvidia.com/gpu": "1",
+        },
+    }
+    for probe_name in ("startupProbe", "readinessProbe"):
+        probe = container[probe_name]
+        assert probe["httpGet"]["path"] == "/v1/models"
+        assert probe["httpGet"]["port"] == 8080
+
+
+def test_hf_predictor_uses_configured_secret_name_and_keys(monkeypatch) -> None:
+    """Target-namespace Secret precedence is preserved in both SigV4 env vars."""
+    captured = {}
+
+    def fake_submit(_pipeline, **kwargs):
+        """Capture the generated manifest without contacting KFP."""
+        captured.update(kwargs)
+        return "run-llm-secret"
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", fake_submit)
+    monkeypatch.setattr(
+        "app.clients.k8s.config.serving.model_s3_secret_name", "tenant-s3",
+    )
+    monkeypatch.setattr(
+        "app.clients.k8s.config.serving.model_s3_access_key_key", "AK",
+    )
+    monkeypatch.setattr(
+        "app.clients.k8s.config.serving.model_s3_secret_key_key", "SK",
+    )
+    spec = InferenceServiceSpec(
+        name="model-secret-v1",
+        namespace="tenant-a",
+        model_uri="s3://bucket/models/demo/v1/",
+        runtime_type="kserve-vllm",
+        model_files=["config.json", "model.safetensors"],
+    )
+
+    K8sService("tenant-a").create_inference_service(spec)
+
+    manifest = _isvc_manifest(captured)
+    container = manifest["spec"]["predictor"]["model"]
+    refs = {
+        item["name"]: (
+            item["valueFrom"]["secretKeyRef"]["name"],
+            item["valueFrom"]["secretKeyRef"]["key"],
+        )
+        for item in container["env"]
+        if "valueFrom" in item
+    }
+    assert refs == {
+        "NF_S3_ACCESS_KEY": ("tenant-s3", "AK"),
+        "NF_S3_SECRET_KEY": ("tenant-s3", "SK"),
+    }
+
+
+def test_vllm_capacity_controls_reach_command_and_gpu_resources(monkeypatch) -> None:
+    """Tensor parallelism, context length, and GPU count stay operator-controlled."""
+    captured = {}
+
+    def fake_submit(pipeline, **kwargs):
+        """Capture the generated manifest."""
+        captured.update(kwargs)
+        return "run-llm-2"
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", fake_submit)
+    spec = InferenceServiceSpec(
+        name="model-large-v1",
+        namespace="nereidforge",
+        model_uri="s3://nereidforge/models/demo/large/",
+        runtime_image="vllm/vllm-openai:v0.20.0",
+        runtime_type="kserve-vllm",
+        gpu="nvidia",
+        node="gpu-a",
+        gpu_count=2,
+        tensor_parallel_size=2,
+        max_model_len=65536,
+        model_files=["config.json", "model-00001-of-00002.safetensors"],
+        model_file_sizes={
+            "config.json": 100,
+            "model-00001-of-00002.safetensors": 12_000_000_000,
+        },
+        model_size_bytes=12_000_000_100,
+    )
+
+    K8sService("nereidforge").create_inference_service(spec)
+
+    manifest = _isvc_manifest(captured)
+    predictor = manifest["spec"]["predictor"]
+    container = predictor["model"]
+    assert predictor["nodeSelector"] == {"kubernetes.io/hostname": "gpu-a"}
+    script = container["command"][2]
+    assert "--tensor-parallel-size 2" in script
+    assert "--max-model-len 65536" in script
+    assert container["resources"]["requests"]["nvidia.com/gpu"] == "2"
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == "2"
+    assert container["resources"]["requests"]["ephemeral-storage"] == "12000000100"
+    assert container["volumeMounts"] == [
+        {"name": "devshm", "mountPath": "/dev/shm"},
+        {"name": "model-bundle", "mountPath": "/mnt/models"},
+    ]
+
+
+def test_s3_prefix_is_encoded_before_sigv4_download(monkeypatch) -> None:
+    """User-controlled model/version names cannot break the signed object URL."""
+    captured = {}
+
+    def fake_submit(_pipeline, **kwargs):
+        """Capture the generated manifest without contacting KFP."""
+        captured.update(kwargs)
+        return "run-llm-encoded"
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", fake_submit)
+    monkeypatch.setattr(
+        "app.clients.k8s.config.serving.download_url_base", "http://s3.test",
+    )
+    spec = InferenceServiceSpec(
+        name="model-encoded-v1",
+        namespace="nereidforge",
+        model_uri="s3://nereidforge/models/demo/llm #?/",
+        runtime_image="vllm/vllm-openai:v0.20.0",
+        runtime_type="kserve-vllm",
+        gpu="nvidia",
+        model_files=["config.json", "weights/model.safetensors"],
+    )
+
+    K8sService("nereidforge").create_inference_service(spec)
+
+    manifest = _isvc_manifest(captured)
+    container = manifest["spec"]["predictor"]["model"]
+    files = json.loads(_plain_env(container)["NF_MODEL_FILES"])
+    assert files["config.json"]["url"] == (
+        "http://s3.test/nereidforge/models/demo/llm%20%23%3F/config.json"
+    )
+    assert files["weights/model.safetensors"]["url"] == (
+        "http://s3.test/nereidforge/models/demo/llm%20%23%3F/"
+        "weights/model.safetensors"
+    )
+
+
+def test_openai_cluster_url_uses_knative_default_predictor_route() -> None:
+    """In-cluster clients receive the KServe default predictor Service DNS name."""
+    assert openai_endpoint_info(
+        "model-demo-v1", "nereidforge", "llm.example.com", True,
+    ) == {
+        "openai_base_url": "http://llm.example.com/v1",
+        "openai_cluster_url": (
+            "http://model-demo-v1-predictor-default."
+            "nereidforge.svc.cluster.local/v1"
+        ),
+        "openai_model": "model",
+    }
+    assert openai_endpoint_info("model", "nereidforge", "", False) == {}
+
+
+def test_invalid_cpu_quantity_is_rejected_before_kfp_submission(monkeypatch) -> None:
+    """Malformed scheduler quantities fail locally instead of reaching the cluster."""
+    monkeypatch.setattr(
+        "app.clients.k8s.cluster_ops.submit_pipeline",
+        lambda *_args, **_kwargs: pytest.fail("KFP must not receive an invalid manifest"),
+    )
+    spec = InferenceServiceSpec(
+        name="model-bad-resource",
+        namespace="nereidforge",
+        model_uri="s3://nereidforge/models/demo/bad/",
+        runtime_type="kserve-vllm",
+        cpu_request="sixteen",
+        model_files=["config.json", "model.safetensors"],
+    )
+    with pytest.raises(ValueError, match="cpu_request"):
+        K8sService("nereidforge").create_inference_service(spec)
+
+
+def test_worker_expands_s3_bundle_and_records_its_size(monkeypatch) -> None:
+    """The worker passes exact objects and total bytes without ONNX conversion."""
+    captured = {}
+
+    class _Dataset:
+        """Capture task progress without a database or task queue."""
+
+        def set_async_task_progress(self, *_args) -> None:
+            """Accept a progress update."""
+
+        def complete_async_task(self, _task_id) -> None:
+            """Accept terminal task completion."""
+
+    def fake_create(_self, spec) -> str:
+        """Capture the fully resolved deployment spec."""
+        captured["spec"] = spec
+        return "deployed via kfp run run-llm-3"
+
+    monkeypatch.setattr(K8sService, "create_inference_service", fake_create)
+    monkeypatch.setattr(
+        "app.clients.k8s.K8sServingReader.available",
+        property(lambda _self: True),
+    )
+    readiness = {}
+
+    def fake_wait(_self, _name, _namespace, *, timeout, interval):
+        """Capture the independent post-KFP readiness allowance."""
+        readiness["timeout"] = timeout
+        readiness["interval"] = interval
+
+    monkeypatch.setattr(
+        "app.clients.k8s.K8sServingReader.wait_until_ready", fake_wait,
+    )
+    objects = [
+        {"name": "tokenizer.json", "size": 50},
+        {"name": "config.json", "size": 100},
+        {"name": "model.safetensors", "size": 12_000_000_000},
+    ]
+    worker = types.SimpleNamespace(
+        s3=types.SimpleNamespace(list_files_in_dir=lambda _uri: objects),
+        dataset=_Dataset(),
+        models=types.SimpleNamespace(mark_deployed=lambda *_args: None),
+    )
+    params = {
+        "tenant": "default",
+        "model_id": "model-id",
+        "version": "llm-v3",
+        "ns": "nereidforge",
+        "is_name": "model-llm-v3",
+        "runtime_type": "kserve-vllm",
+        "runtime_image": "vllm/vllm-openai:v0.20.0",
+        "model_uri": "s3://nereidforge/models/demo/llm-v3/",
+        "artifact_format": "huggingface",
+        "gpu": "nvidia",
+        "node": "gpu-a",
+    }
+
+    Worker._deploy_model(worker, types.SimpleNamespace(id="task-llm-3"), params)
+
+    spec = captured["spec"]
+    assert spec.model_files == ["config.json", "model.safetensors", "tokenizer.json"]
+    assert spec.model_size_bytes == 12_000_000_150
+    assert spec.model_file_sizes == {
+        "config.json": 100,
+        "model.safetensors": 12_000_000_000,
+        "tokenizer.json": 50,
+    }
+    assert spec.node == "gpu-a"
+    assert spec.cpu_request == "8"
+    assert spec.memory_request == "32Gi"
+    assert readiness == {"timeout": 120 * 60, "interval": 5}
+
+
+def test_rpc_endpoint_normalization_accepts_only_literal_host_ports() -> None:
+    """RPC arguments cannot carry URLs, paths, shell tokens, or duplicates."""
+    from app.services.serving import normalize_rpc_endpoints
+
+    assert normalize_rpc_endpoints([
+        "Worker-A.LAN:50052",
+        "worker-a.lan:50052",
+        "[2001:db8::1]:50052",
+    ]) == ["worker-a.lan:50052", "[2001:db8::1]:50052"]
+    with pytest.raises(ValueError, match="at least one"):
+        normalize_rpc_endpoints([], required=True)
+    for bad in (
+        "http://worker:50052", "worker:50052/path", "worker:0",
+        "worker:65536", "worker:50052 --evil", "10.0.0.1", "[not-ip]:50052",
+    ):
+        with pytest.raises(ValueError):
+            normalize_rpc_endpoints([bad])
+
+
+def test_gguf_rpc_manifest_uses_selected_object_and_external_workers(monkeypatch) -> None:
+    """The RPC main Pod downloads one GGUF and never requests a local GPU."""
+    captured = {}
+
+    def fake_submit(_pipeline, **kwargs):
+        """Capture the GGUF manifest without contacting KFP."""
+        captured.update(kwargs)
+        return "run-gguf-1"
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", fake_submit)
+    monkeypatch.setattr(
+        "app.clients.k8s.config.serving.download_url_base", "http://s3.test",
+    )
+    spec = InferenceServiceSpec(
+        name="model-gguf-v1",
+        namespace="tenant-a",
+        model_uri="s3://nereidforge/models/demo/gguf-v1/",
+        runtime_type="kserve-llama-cpp-rpc",
+        artifact_format="gguf",
+        rpc_servers=["worker-a.lan:50052", "10.0.0.8:50052"],
+        max_model_len=8192,
+        cpu_request="8",
+        memory_request="32Gi",
+        model_files=["nested/model-q4.gguf"],
+        model_file_sizes={"nested/model-q4.gguf": 4_000_000_000},
+        model_size_bytes=4_000_000_000,
+    )
+
+    K8sService("tenant-a").create_inference_service(spec)
+
+    manifests = _submitted_manifests(captured)
+    runtime = next(item for item in manifests if item["kind"] == "ServingRuntime")
+    assert runtime["metadata"]["name"] == "nereidforge-llama-cpp-rpc"
+    assert runtime["spec"]["supportedModelFormats"] == [{
+        "name": "gguf", "autoSelect": False,
+    }]
+    manifest = _isvc_manifest(captured)
+    predictor = manifest["spec"]["predictor"]
+    model = predictor["model"]
+    assert model["runtime"] == "nereidforge-llama-cpp-rpc"
+    assert model["modelFormat"]["name"] == "gguf"
+    assert model["resources"] == {
+        "requests": {
+            "cpu": "8", "memory": "32Gi", "ephemeral-storage": "4000000000",
+        },
+        "limits": {"cpu": "8", "memory": "32Gi"},
+    }
+    env = _plain_env(model)
+    assert env["NF_MODEL_RELATIVE_PATH"] == "nested/model-q4.gguf"
+    assert env["NF_RPC_SERVERS"] == "worker-a.lan:50052,10.0.0.8:50052"
+    assert env["NF_MAX_MODEL_LEN"] == "8192"
+    files = json.loads(env["NF_MODEL_FILES"])
+    assert files["nested/model-q4.gguf"]["url"] == (
+        "http://s3.test/nereidforge/models/demo/gguf-v1/nested/model-q4.gguf"
+    )
+    assert files["nested/model-q4.gguf"]["size"] == 4_000_000_000
+    script = model["command"][2]
+    assert "/app/llama-server" in script
+    assert '--rpc "$NF_RPC_SERVERS"' in script
+    assert "--n-gpu-layers 99" in script
+    assert '--ctx-size "$NF_MAX_MODEL_LEN"' in script
+    assert "--tensor-parallel-size" not in script
+    assert predictor["annotations"]["serving.knative.dev/progress-deadline"] == "120m"
+
+
+def test_direct_gguf_uri_downloads_from_its_parent_prefix(monkeypatch) -> None:
+    """Legacy direct-file versions still produce a safe object download root."""
+    monkeypatch.setattr(
+        "app.clients.k8s.config.serving.download_url_base", "http://s3.test",
+    )
+    spec = InferenceServiceSpec(
+        name="model-gguf-direct",
+        namespace="nereidforge",
+        model_uri="s3://bucket/models/demo/model.gguf",
+        runtime_type="kserve-llama-cpp-rpc",
+        artifact_format="gguf",
+        rpc_servers=["worker:50052"],
+        model_files=["model.gguf"],
+        model_file_sizes={"model.gguf": 123},
+        model_size_bytes=123,
+    )
+
+    manifest = K8sService("nereidforge")._isvc_manifest(spec)
+    env = _plain_env(manifest["spec"]["predictor"]["model"])
+    files = json.loads(env["NF_MODEL_FILES"])
+    assert files["model.gguf"]["url"] == (
+        "http://s3.test/bucket/models/demo/model.gguf"
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"rpc_servers": []},
+        {"rpc_servers": ["bad endpoint"]},
+        {"gpu": "nvidia"},
+        {"node": "gpu-a"},
+        {"gpu_count": 2},
+        {"tensor_parallel_size": 1},
+        {"artifact_format": "huggingface"},
+    ],
+)
+def test_invalid_gguf_rpc_layout_is_rejected_before_submission(changes) -> None:
+    """RPC topology and artifact mismatches fail locally with no KFP run."""
+    base = dict(
+        name="model-gguf-invalid",
+        namespace="nereidforge",
+        model_uri="s3://bucket/models/demo/v1/",
+        runtime_type="kserve-llama-cpp-rpc",
+        artifact_format="gguf",
+        rpc_servers=["worker:50052"],
+        model_files=["model.gguf"],
+    )
+    base.update(changes)
+    spec = InferenceServiceSpec(**base)
+    with pytest.raises(ValueError):
+        K8sService("nereidforge")._isvc_manifest(spec)
+
+
+def test_invalid_predictor_node_name_is_rejected_before_submission() -> None:
+    """Node selector text cannot bypass DNS-subdomain validation."""
+    spec = InferenceServiceSpec(
+        name="model-vllm-node",
+        namespace="nereidforge",
+        model_uri="s3://bucket/models/demo/v1/",
+        runtime_type="kserve-vllm",
+        artifact_format="huggingface",
+        gpu="nvidia",
+        node="gpu-a/../../etc",
+        model_files=["config.json"],
+    )
+    with pytest.raises(ValueError, match="valid Kubernetes node name"):
+        K8sService("nereidforge")._isvc_manifest(spec)
+
+
+def test_rpc_worker_directory_is_normalized_and_validated() -> None:
+    """Administrator suggestions use the same endpoint grammar as deployment."""
+    from app.services.serving import normalize_rpc_worker_directory
+
+    assert normalize_rpc_worker_directory([{
+        "endpoint": "Worker-A.LAN:50052",
+        "label": "RTX box",
+        "node": "gpu-a",
+    }]) == [{
+        "endpoint": "worker-a.lan:50052",
+        "label": "RTX box",
+        "node": "gpu-a",
+    }]
+    with pytest.raises(ValueError, match="duplicate RPC Worker"):
+        normalize_rpc_worker_directory([
+            {"endpoint": "worker:50052"},
+            {"endpoint": "worker:50052"},
+        ])
+    with pytest.raises(ValueError, match="must be a list"):
+        normalize_rpc_worker_directory("worker:50052")
+
+
+def test_rpc_worker_directory_system_config_is_validated_before_save() -> None:
+    """Invalid directory entries never replace the persisted platform config."""
+    from app.services.admin import AdminService
+
+    class Row:
+        """Hold the platform JSON value."""
+
+        value = {"name": "Platform"}
+
+    row = Row()
+
+    class DB:
+        """Return the platform row and record commits."""
+
+        def __init__(self) -> None:
+            self.commits = 0
+
+        def get(self, _model, key):
+            """Return the row only for the platform settings key."""
+            return row if key == "platform" else None
+
+        def commit(self) -> None:
+            """Record a successful save."""
+            self.commits += 1
+
+    db = DB()
+    service = AdminService(db)
+    saved = service.update_system_config({"model_rpc_workers": [{
+        "endpoint": "worker-a.lan:50052", "label": "RTX", "node": "gpu-a",
+    }]})
+    assert saved["model_rpc_workers"][0]["endpoint"] == "worker-a.lan:50052"
+    assert db.commits == 1
+    with pytest.raises(ValueError, match="invalid RPC endpoint"):
+        service.update_system_config({"model_rpc_workers": [{
+            "endpoint": "https://worker-a.lan:50052",
+        }]})
+    assert row.value["model_rpc_workers"][0]["endpoint"] == "worker-a.lan:50052"
+    assert db.commits == 1
+
+
+def test_vllm_rejects_gguf_before_submission() -> None:
+    """A GGUF file cannot be sent through the HuggingFace/vLLM launch contract."""
+    spec = InferenceServiceSpec(
+        name="model-vllm-gguf",
+        namespace="nereidforge",
+        model_uri="s3://bucket/models/demo/model.gguf",
+        runtime_type="kserve-vllm",
+        artifact_format="gguf",
+        gpu="nvidia",
+        model_files=["model.gguf"],
+    )
+    with pytest.raises(ValueError, match="GGUF"):
+        K8sService("nereidforge")._isvc_manifest(spec)
+
+
+def test_worker_gguf_deploy_downloads_only_primary_and_passes_rpc(monkeypatch) -> None:
+    """A repository with several GGUF quantizations deploys just the chosen one."""
+    captured = {}
+
+    class _Dataset:
+        """Accept worker progress updates without a task database."""
+
+        def set_async_task_progress(self, *_args) -> None:
+            """Accept progress."""
+
+        def complete_async_task(self, _task_id) -> None:
+            """Accept completion."""
+
+    def fake_create(_self, spec) -> str:
+        """Capture the resolved deployment spec."""
+        captured["spec"] = spec
+        return "deployed via kfp run run-gguf-worker"
+
+    monkeypatch.setattr(K8sService, "create_inference_service", fake_create)
+    monkeypatch.setattr(
+        "app.clients.k8s.K8sServingReader.available", property(lambda _self: True),
+    )
+    monkeypatch.setattr(
+        "app.clients.k8s.K8sServingReader.wait_until_ready",
+        lambda *_args, **_kwargs: None,
+    )
+    objects = [
+        {"name": "q8/model-q8.gguf", "size": 8_000_000_000},
+        {"name": "q4/model-q4.gguf", "size": 4_000_000_000},
+        {"name": "README.md", "size": 200},
+    ]
+    worker = types.SimpleNamespace(
+        s3=types.SimpleNamespace(list_files_in_dir=lambda _uri: objects),
+        dataset=_Dataset(),
+        models=types.SimpleNamespace(mark_deployed=lambda *_args: None),
+    )
+    params = {
+        "tenant": "default",
+        "model_id": "model-id",
+        "version": "gguf-v1",
+        "ns": "nereidforge",
+        "is_name": "model-gguf-v1",
+        "runtime_type": "kserve-llama-cpp-rpc",
+        "model_uri": "s3://nereidforge/models/demo/gguf-v1/",
+        "artifact_format": "gguf",
+        "primary_file": "q4/model-q4.gguf",
+        "rpc_servers": ["worker:50052"],
+        "gpu": "cpu",
+    }
+
+    Worker._deploy_model(worker, types.SimpleNamespace(id="task-gguf-1"), params)
+
+    spec = captured["spec"]
+    assert spec.model_files == ["q4/model-q4.gguf"]
+    assert spec.model_size_bytes == 4_000_000_000
+    assert spec.model_file_sizes == {"q4/model-q4.gguf": 4_000_000_000}
+    assert spec.artifact_format == "gguf"
+    assert spec.rpc_servers == ["worker:50052"]

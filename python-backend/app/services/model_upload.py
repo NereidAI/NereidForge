@@ -19,23 +19,34 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator
+from typing import Any, BinaryIO, Iterable, Iterator
 
 from starlette.datastructures import UploadFile
 
 from app.core.config import config
 from app.services.model_format import (
     ARCHIVE_SUFFIXES,
+    FORMAT_HUGGINGFACE,
     FORMAT_OPENVINO_IR,
     FORMAT_PADDLE,
     artifact_format_definition,
     artifact_format_for_primary,
     normalize_artifact_relative_path,
+    validate_huggingface_bundle_files,
 )
 
 
 class ArtifactUploadError(ValueError):
     """ArtifactUploadError reports a user-correctable artifact or archive contract failure."""
+
+
+class AmbiguousPrimaryArtifactError(ArtifactUploadError):
+    """AmbiguousPrimaryArtifactError carries safe relative choices for the API selector."""
+
+    def __init__(self, candidates: Iterable[str]) -> None:
+        """Retain sorted primary candidates without weakening the explicit-path requirement."""
+        self.primary_candidates = sorted(set(candidates))
+        super().__init__("multiple primary artifacts found; set primary_file explicitly")
 
 
 @dataclass
@@ -262,10 +273,18 @@ def _select_primary(
     elif not candidates:
         raise ArtifactUploadError("unsupported model artifact: upload contains no supported primary artifact")
     else:
-        raise ArtifactUploadError("multiple primary artifacts found; set primary_file explicitly")
+        raise AmbiguousPrimaryArtifactError(
+            item.relative_path for item, _definition in candidates
+        )
 
     if selected is None or selected_definition is None:
         raise ArtifactUploadError("unable to resolve a primary model artifact")
+
+    if selected_definition["id"] == FORMAT_HUGGINGFACE:
+        try:
+            validate_huggingface_bundle_files(by_path)
+        except ValueError as exc:
+            raise ArtifactUploadError(str(exc)) from exc
 
     companion_suffix = None
     if selected_definition["id"] == FORMAT_OPENVINO_IR:
@@ -279,6 +298,52 @@ def _select_primary(
                 f"{selected_definition['label']} requires a same-basename {companion_suffix} companion"
             )
     return selected, selected_definition
+
+
+def prepare_artifact_manifest(
+    files: Iterable[tuple[str, int]],
+    metadata: dict[str, Any] | None = None,
+    *,
+    layout: str = "repository",
+    max_files: int | None = None,
+) -> PreparedArtifactUpload:
+    """Validate a remote/S3 file inventory without local upload streams.
+
+    Repository import and S3-to-S3 import use exactly the same path, duplicate,
+    primary-artifact, HuggingFace, GGUF, and companion-file rules as multipart
+    upload. Callers materialize the returned files and retain their sizes.
+    """
+    metadata = metadata or {}
+    runtime_requirements = metadata.get("runtime_requirements") or {}
+    if not isinstance(runtime_requirements, dict):
+        raise ArtifactUploadError("runtime_requirements must be a JSON object")
+    maximum = int(
+        config.storage.model_upload_max_files if max_files is None else max_files
+    )
+    prepared: list[PreparedArtifactFile] = []
+    for raw_path, raw_size in files:
+        if len(prepared) >= maximum:
+            raise ArtifactUploadError(f"repository contains more than {maximum} files")
+        try:
+            relative = normalize_artifact_relative_path(raw_path)
+            size = int(raw_size or 0)
+        except (ValueError, TypeError) as exc:
+            raise ArtifactUploadError(f"unsafe or invalid artifact path: {raw_path}") from exc
+        if size < 0:
+            raise ArtifactUploadError(f"negative size for artifact: {relative}")
+        prepared.append(PreparedArtifactFile(relative, size))
+    if not prepared:
+        raise ArtifactUploadError("model repository contains no files")
+    _deduplicate(prepared)
+    primary, definition = _select_primary(prepared, metadata)
+    return PreparedArtifactUpload(
+        files=sorted(prepared, key=lambda item: item.relative_path),
+        primary_path=primary.relative_path,
+        format_id=definition["id"],
+        capabilities=list(definition["capabilities"]),
+        layout=layout,
+        runtime_requirements=deepcopy(runtime_requirements),
+    )
 
 
 @contextmanager

@@ -8,6 +8,7 @@ optimization pipeline produces (.xml, .bin) IR versions, deployment must
 download the pair into OVMS, and such versions are named/marked as IR.
 """
 
+import re
 import types
 
 import pytest
@@ -46,6 +47,40 @@ def test_serving_isvc_name_short_pair_unchanged():
     from app.clients.k8s import serving_isvc_name
 
     assert serving_isvc_name("m-abc", "v1") == "model-m-abc-v1"
+
+
+@pytest.mark.parametrize("version", ["v0.0.1", "1.2.3-rc.1", "v1..2_"])
+def test_serving_isvc_name_is_dns1035_label(version):
+    """Semantic-version dots and other punctuation cannot reach metadata.name."""
+    from app.clients.k8s import ISVC_NAME_MAX, serving_isvc_name
+
+    name = serving_isvc_name("m-66d5061e45f6-42999", version)
+
+    assert name == serving_isvc_name("m-66d5061e45f6-42999", version)
+    assert len(name) <= ISVC_NAME_MAX
+    assert re.fullmatch(r"[a-z]([-a-z0-9]*[a-z0-9])?", name)
+    assert not name.endswith(("-", "."))
+
+
+def test_serving_isvc_name_semantic_version_has_no_dots():
+    """Pin the exact name used by deploy, undeploy, status, and IngressRoute."""
+    from app.clients.k8s import serving_isvc_name
+
+    assert serving_isvc_name("m-abc", "v0.0.1") == "model-m-abc-v0-0-1"
+
+
+def test_isvc_manifest_rejects_non_dns1035_name_before_kfp():
+    """Invalid user-version punctuation fails locally instead of in KFP admission."""
+    svc = K8sService("nereidforge")
+    spec = InferenceServiceSpec(
+        name="model-m-abc-v0.0.1",
+        namespace="nereidforge",
+        model_uri="s3://nereidforge/models/m/model.onnx",
+        runtime_type="kserve-openvino",
+    )
+
+    with pytest.raises(ValueError, match="DNS-1035"):
+        svc._isvc_manifest(spec)
 
 
 def test_serving_isvc_name_bounded_to_53_and_predictor_dns_ok():
@@ -124,6 +159,20 @@ def test_validate_optimization_source_rejects_ir():
     with pytest.raises(OptimizationSourceError, match="OpenVINO IR"):
         svc.validate_optimization_source(
             "default", {"source_model_id": "m1", "source_version": "job-x-ir-fp32"})
+
+
+def test_validate_optimization_source_rejects_nfs_onnx():
+    """The S3-only optimizer rejects a registered NFS ONNX model at creation."""
+    from app.services.jobs import OptimizationSourceError
+
+    row = types.SimpleNamespace(
+        version="nfs-onnx",
+        file_path="nfs://models/demo/model.onnx",
+        metadata_={"artifact_format": "onnx", "artifact_capabilities": ["optimize"]},
+    )
+    with pytest.raises(OptimizationSourceError, match="S3-only optimizer"):
+        _source_svc(row).validate_optimization_source(
+            "default", {"source_model_id": "m1", "source_version": "nfs-onnx"})
 
 
 def test_validate_optimization_source_accepts_onnx():

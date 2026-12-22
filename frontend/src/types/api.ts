@@ -640,6 +640,8 @@ export interface ArtifactFormatDescriptor {
   label: string;
   extensions: string[];
   primary_extensions: string[];
+  // Exact root-level primary names, currently config.json for HuggingFace.
+  primary_names?: string[];
   capabilities: string[];
   compiled: boolean;
 }
@@ -655,7 +657,8 @@ export interface ModelVersion {
   version: string;
   description?: string;
   file_path: string;
-  size_bytes: number;
+  // PostgreSQL BIGINT may be serialized as a JSON number or numeric string.
+  size_bytes: number | string;
   metadata: ModelMetadata;
   status: ModelVersionStatus;
   artifacts?: Artifact[];
@@ -670,6 +673,138 @@ export interface ModelVersionFile {
   size: number;
   uri: string;
   modified_at?: string;
+}
+
+/** ModelArtifactUpload is a multipart blob with its exact relative object key. */
+export interface ModelArtifactUpload {
+  blob: Blob;
+  relativePath: string;
+}
+
+/** ModelImportSource identifies a provider read by the version-import API. */
+export type ModelImportSource = 'huggingface' | 'modelscope' | 's3' | 'nfs';
+
+/** ModelNfsRoot is one administrator-approved direct model library alias. */
+export interface ModelNfsRoot {
+  id: string;
+  label: string;
+}
+
+/** ModelImportRequest is the secret-bearing preview/create contract. */
+export interface ModelImportRequest {
+  source: ModelImportSource;
+  repo_id?: string;
+  revision?: string;
+  source_uri?: string;
+  token?: string;
+  primary_file?: string;
+  artifact_format?: string;
+}
+
+/** ModelImportCreateRequest adds registry metadata to a pinned import request. */
+export interface ModelImportCreateRequest extends ModelImportRequest {
+  version: string;
+  description?: string;
+  metadata: ModelVersion['metadata'];
+}
+
+/** ModelImportFile describes one validated file in an import preview. */
+export interface ModelImportFile {
+  path: string;
+  size: number | string;
+  sha256: string;
+}
+
+/** ModelImportPreview is the bounded manifest returned before bytes are copied. */
+export interface ModelImportPreview {
+  source: ModelImportSource;
+  repo_id: string;
+  requested_revision: string;
+  resolved_revision: string;
+  files: ModelImportFile[];
+  file_count: number;
+  total_bytes: number | string;
+  primary_file: string;
+  artifact_format: string;
+  capabilities: string[];
+}
+
+/** ModelImportTask confirms that an asynchronous, revision-pinned import was queued. */
+export interface ModelImportTask {
+  task_id: string;
+  status: string;
+  model_name: string;
+  version: string;
+  source: ModelImportSource;
+  resolved_revision: string;
+  file_count: number;
+  total_bytes: number | string;
+}
+
+/** OpenAIEndpointInfo contains optional OpenAI-compatible LLM endpoint fields. */
+export interface OpenAIEndpointInfo {
+  openai_base_url?: string;
+  openai_cluster_url?: string;
+  openai_model?: string;
+}
+
+/** ServingStatus combines version lifecycle, live readiness, and LLM endpoints. */
+export interface ServingStatus extends OpenAIEndpointInfo {
+  deployed: boolean;
+  ready?: boolean;
+  state?: 'deploying' | 'ready' | 'failed' | 'terminating' | 'undeploy_failed' | string;
+  error?: string;
+  url?: string;
+  domain?: string;
+  service?: string;
+}
+
+/** ServingRuntime is one selectable API runtime label and its public image. */
+export interface ServingRuntime {
+  /** API/UI selection label, for example kserve-llama-cpp-rpc. */
+  name: string;
+  model_type: string;
+  image: string;
+  disabled?: boolean;
+  /** Kubernetes ServingRuntime object name; never submit this as runtime_type. */
+  serving_runtime?: string;
+}
+
+/** DeployResponse confirms asynchronous task creation and returns warning codes. */
+export interface DeployResponse {
+  task_id: string;
+  state: string;
+  service: string;
+  namespace: string;
+  runtime: string;
+  image: string;
+  domain?: string;
+  url?: string;
+  warnings?: string[];
+  message?: string;
+}
+
+/** DeployedService is one DB-registered deployment enriched with live status. */
+export interface DeployedService extends OpenAIEndpointInfo {
+  name: string;
+  namespace: string;
+  state?: string;
+  ready: boolean;
+  url: string;
+  domain: string;
+  runtime?: string;
+  image?: string;
+  model_uri?: string;
+  model_type?: string;
+  node?: string;
+  age?: string;
+  error?: string;
+  created_at?: string;
+  model_id?: string;
+  model_name?: string;
+  model_version?: string;
+  model_framework?: string;
+  model_task_type?: string;
 }
 
 // EdgePackageSummary is one precision row from GET .../versions/v/packages.
@@ -749,6 +884,10 @@ export interface ModelDeployment {
   runtime: string;
   image: string;
   model_uri: string;
+  domain?: string;
+  openai_base_url?: string;
+  openai_cluster_url?: string;
+  openai_model?: string;
   node: string;
   age: string;
   error: string;

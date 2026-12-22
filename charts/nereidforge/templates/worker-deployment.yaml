@@ -100,6 +100,11 @@ spec:
               subPath: ca.crt
               readOnly: true
             {{- end }}
+            {{- range .Values.config.storage.model_nfs_roots }}
+            - name: nfs-{{ .id }}
+              mountPath: {{ .mount_path | quote }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -111,6 +116,13 @@ spec:
             items:
               - key: ca.crt
                 path: ca.crt
+        {{- end }}
+        {{- range .Values.config.storage.model_nfs_roots }}
+        - name: nfs-{{ .id }}
+          nfs:
+            server: {{ .server | quote }}
+            path: {{ .export | quote }}
+            readOnly: true
         {{- end }}
       {{- with .Values.worker.nodeSelector }}
       nodeSelector:

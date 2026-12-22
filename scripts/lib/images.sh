@@ -115,12 +115,13 @@ ghcr.io/kubeflow/katib/pytorch-mnist-cpu:v0.19.0
 "
 
     ["inference"]="
+$(nf_ref inference/model-server-llama-cpp "$RELEASE_TAG")
 $(nf_ref inference/model-server-openvino-xpu "$RELEASE_TAG")
 $IMG_OPENVINO
 openvino/model_server:2025.1
 $IMG_TRITONSERVER
 $IMG_PYTORCH
-$IMG_TGI
+$IMG_VLLM
 "
 
     ["annotation"]="

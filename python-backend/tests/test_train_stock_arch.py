@@ -15,7 +15,9 @@ checkpoint names keep the old fallback behaviour.
 import json
 import types
 
-from app.services.jobs import JobService
+import pytest
+
+from app.services.jobs import JobArtifactSourceError, JobService
 
 
 class _FakeS3:
@@ -76,6 +78,22 @@ def test_pool_stock_weights_derive_model_arch():
 
     assert cfg["model"] == "yolov8n"
     assert cfg["base_weights_uri"] == "s3://nereidforge/base-models/cv/yolov8n.pt"
+
+
+def test_nfs_base_weights_are_rejected_before_trainer_config_is_written():
+    """NFS initialization cannot disappear into the trainer's pretrained fallback."""
+    svc = _service()
+    job = types.SimpleNamespace(
+        id="j-nfs", tenant_id="default", params={"dataset_id": "ds"},
+        config={
+            "accelerator": "cpu",
+            "base_weights_uri": "nfs://models/demo/model.pt",
+        },
+    )
+
+    with pytest.raises(JobArtifactSourceError, match="direct NFS checkpoints"):
+        svc.training_pipeline_params("default", dict(job.params), job)
+    assert svc.s3.objects == {}
 
 
 def test_bare_legacy_stock_name_derives_model_arch():

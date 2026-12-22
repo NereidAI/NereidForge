@@ -87,7 +87,7 @@ nereidforge:
       namespace: kubeflow
       object_store_access_key: ""  # production pods use seaweedfs-s3-credentials
       object_store_bucket: mlpipeline
-      object_store_endpoint: http://seaweedfs.nereidforge:9000
+      object_store_endpoint: http://seaweedfs-s3.nereidforge:9000
       object_store_namespace: nereidforge
       object_store_secret_key: ""  # production pods use seaweedfs-s3-credentials
       poll_interval: 10
@@ -139,15 +139,20 @@ nereidforge:
       write_timeout: 30s
     serving:
       domain_suffix: inference
-      download_url_base: http://seaweedfs.nereidforge.svc.cluster.local:8333
+      download_url_base: http://seaweedfs-s3.nereidforge.svc.cluster.local:8333
       ingress_class: traefik
       namespace: nereidforge
+      model_s3_secret_name: seaweedfs-s3-credentials
+      model_s3_access_key_key: accessKey
+      model_s3_secret_key_key: secretKey
       runtime_images:
-        huggingface: docker.io/huggingface/text-generation-inference:latest
+        vllm: vllm/vllm-openai:v0.20.0
+        llama_cpp_rpc: ghcr.io/nereidai/inference-model-server-llama-cpp:0.0.0-dev
         openvino: openvino/model_server:latest
         torch: pytorch/pytorch:2.1.0-cuda12.1-cudnn8-runtime
         triton: nvcr.io/nvidia/tritonserver:26.01-py3
       serving_port: 8080
+      llm_rollout_timeout_minutes: 120
       triton_config_pbtxt: 'name: "model"
   
         platform: "onnxruntime_onnx"
@@ -160,8 +165,13 @@ nereidforge:
     storage:
       backend: seaweedfs
       bucket: nereidforge
-      endpoint: http://seaweedfs.nereidforge:8888
-      s3_endpoint: http://seaweedfs.nereidforge:8333
+      endpoint: http://seaweedfs-filer.nereidforge:8888
+      s3_endpoint: http://seaweedfs-s3.nereidforge:8333
+      upload_max_files: 200
+      upload_max_bytes: 1073741824
+      model_upload_max_files: 1000
+      model_import_max_bytes: 274877906944
+      model_nfs_roots: []
     tracing:
       enabled: false
     trainer:

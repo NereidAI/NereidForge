@@ -1,0 +1,62 @@
+{{/*
+Copyright (C) 2026 YIQISOFT
+SPDX-License-Identifier: Apache-2.0
+*/}}
+
+{{- /*
+Namespace-scoped permissions for the KFP cluster-deploy step. LLM rollouts
+create an NF-owned ServingRuntime before the InferenceService, in addition to
+the ISVC and Traefik IngressRoute already managed by that pipeline. Both KFP
+executor identities used by Kubeflow configurations are bound here; the Role
+grants no access to Secrets, model data, or other namespaces. Tenant namespaces
+created outside this release need the same namespaced Role/Binding supplied by
+their profile provisioning.
+*/ -}}
+{{- $servingNamespace := .Values.config.serving.namespace | default .Release.Namespace }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "nereidforge.fullname" . }}-serving-deploy
+  namespace: {{ $servingNamespace }}
+  labels:
+    {{- include "nereidforge.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["serving.kserve.io"]
+    resources: ["inferenceservices"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Runtimes are applied before each ISVC and retained for later revisions;
+  # neither deploy nor undeploy needs permission to delete them.
+  - apiGroups: ["serving.kserve.io"]
+    resources: ["servingruntimes"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["traefik.io"]
+    resources: ["ingressroutes"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # The apply step waits for the new Knative Revision and locates its private
+  # Service/Endpoints before repointing the IngressRoute.
+  - apiGroups: [""]
+    resources: ["services", "endpoints"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["serving.knative.dev"]
+    resources: ["revisions", "routes"]
+    verbs: ["get", "list", "watch"]
+{{- $kfpNamespace := .Values.kfp.namespace | default "kubeflow" }}
+{{- range $serviceAccount := list "pipeline-runner" "default-editor" }}
+{{- $subjectNamespace := ternary $kfpNamespace $servingNamespace (eq $serviceAccount "pipeline-runner") }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "nereidforge.fullname" $ }}-serving-deploy-{{ $serviceAccount }}
+  namespace: {{ $servingNamespace }}
+  labels:
+    {{- include "nereidforge.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "nereidforge.fullname" $ }}-serving-deploy
+subjects:
+  - kind: ServiceAccount
+    name: {{ $serviceAccount }}
+    namespace: {{ $subjectNamespace }}
+{{- end }}

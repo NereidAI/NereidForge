@@ -181,9 +181,13 @@ cvat:
 storage:
   backend: "seaweedfs"
   bucket: "nereidforge"
-  # Per-request dataset upload limits; NEREIDFORGE_STORAGE_UPLOAD_MAX_* overrides them.
+  # Dataset and archive safety limits; model versions use model_upload_max_files.
+  # NEREIDFORGE_STORAGE_UPLOAD_MAX_* overrides the shared dataset/archive limits.
   upload_max_files: 200
   upload_max_bytes: 1073741824
+  model_upload_max_files: 1000
+  model_import_max_bytes: 274877906944
+  model_nfs_roots: []
 {% if env == "dev" %}
   endpoint: "http://127.0.0.1:8884"
   s3_endpoint: "http://127.0.0.1:8833"
@@ -208,18 +212,23 @@ storage:
 serving:
   namespace: "nereidforge"
   download_url_base: "http://seaweedfs-s3.nereidforge.svc.cluster.local:8333"
+  model_s3_secret_name: "seaweedfs-s3-credentials"
+  model_s3_access_key_key: "accessKey"
+  model_s3_secret_key_key: "secretKey"
   runtime_images:
     openvino: "openvino/model_server:latest"
     openvino_xpu: "ghcr.io/nereidai/inference-model-server-openvino-xpu:0.0.0-dev"
     triton: "nvcr.io/nvidia/tritonserver:26.01-py3"
     torch: "pytorch/pytorch:2.1.2-cuda12.1-cudnn8-runtime"
-    huggingface: "ghcr.io/huggingface/text-generation-inference:latest"
+    vllm: "vllm/vllm-openai:v0.20.0"
+    llama_cpp_rpc: "ghcr.io/nereidai/inference-model-server-llama-cpp:0.0.0-dev"
   triton_config_pbtxt: |
     name: "model"
     platform: "onnxruntime_onnx"
     max_batch_size: 0
     default_model_filename: "model.onnx"
   serving_port: 8080
+  llm_rollout_timeout_minutes: 120
   ingress_class: "traefik"
   domain_suffix: "inference"
   platform_domain: "{% if env == "dev" %}localhost{% endif %}"

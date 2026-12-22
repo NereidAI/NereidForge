@@ -182,7 +182,8 @@ class ModelVersion(Base):
     version: Mapped[str] = mapped_column(String, nullable=False)
     description: Mapped[str] = mapped_column(Text, default="")
     file_path: Mapped[str] = mapped_column(String, default="")
-    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    # HuggingFace weight shards routinely exceed the PostgreSQL INTEGER limit.
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
     # "metadata" is reserved by SQLAlchemy Declarative, so the attribute is
     # named metadata_ but maps to the physical "metadata" column.
     metadata_: Mapped[dict] = mapped_column("metadata", JSONB, default=dict)

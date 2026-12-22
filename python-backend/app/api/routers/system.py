@@ -4,12 +4,12 @@
 """System routes: tenants, users, roles, system config, audit, dashboard, ml-backends."""
 from __future__ import annotations
 
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.api.helpers import error, get_svc, not_found
+from app.api.helpers import error, get_svc, not_found, require_platform_admin
 from app.core.util import iso, paginate, page_bounds
 from app.models.orm import AuditLog as AuditLogORM
 from app.services import Services
@@ -71,7 +71,28 @@ class RoleUpdate(BaseModel):
 
 class SystemConfigUpdate(BaseModel):
     """Update system config request body (merge into platform JSON)."""
-    data: dict
+
+    data: dict[str, Any]
+
+
+class SystemErrorResponse(BaseModel):
+    """Return one safe configuration or connection error to an administrator."""
+
+    detail: str
+
+
+class NfsConnectionTestRequest(BaseModel):
+    """Validate one administrator NFS endpoint and its API mount path."""
+
+    endpoint: str = Field(min_length=3, max_length=4096)
+    mount_path: str = Field(min_length=2, max_length=4096)
+
+
+class NfsConnectionTestResponse(BaseModel):
+    """Report whether the API mount matches and can read the NFS export."""
+
+    ok: bool
+    message: str = ""
 
 
 class MLBackendCreate(BaseModel):
@@ -304,16 +325,86 @@ async def delete_role(name: str, svc: Services = Depends(get_svc)):
 # -- system config ----------------------------------------------------------
 
 
-@router.get("/system/config")
-async def get_system_config(svc: Services = Depends(get_svc)):
-    """Get the platform system config."""
+@router.get(
+    "/system/config",
+    response_model=dict[str, Any],
+    dependencies=[Depends(require_platform_admin)],
+    summary="Read platform system configuration",
+    operation_id="getSystemConfig",
+    responses={403: {"model": SystemErrorResponse}},
+)
+async def get_system_config(svc: Services = Depends(get_svc)) -> dict[str, Any]:
+    """Return global settings, including administrator-only NFS mount details."""
     return svc.admin.get_system_config()
 
 
-@router.put("/system/config")
-async def update_system_config(req: SystemConfigUpdate, svc: Services = Depends(get_svc)):
-    """Update the platform system config (merge)."""
-    return svc.admin.update_system_config(req.data)
+@router.put(
+    "/system/config",
+    response_model=dict[str, Any],
+    dependencies=[Depends(require_platform_admin)],
+    summary="Merge platform system configuration",
+    operation_id="updateSystemConfig",
+    responses={
+        400: {"model": SystemErrorResponse},
+        403: {"model": SystemErrorResponse},
+    },
+)
+async def update_system_config(
+    req: SystemConfigUpdate, svc: Services = Depends(get_svc),
+) -> dict[str, Any]:
+    """Merge and validate global settings without replacing unrelated keys."""
+    try:
+        return svc.admin.update_system_config(req.data)
+    except ValueError as exc:
+        raise error(400, str(exc)) from exc
+
+
+@router.post(
+    "/system/nfs/test",
+    response_model=NfsConnectionTestResponse,
+    dependencies=[Depends(require_platform_admin)],
+    summary="Test an NFS model-root mount before saving",
+    operation_id="testNfsModelConnection",
+    responses={
+        400: {"model": SystemErrorResponse},
+        403: {"model": SystemErrorResponse},
+    },
+)
+async def test_nfs_connection(req: NfsConnectionTestRequest) -> NfsConnectionTestResponse:
+    """Verify that the API has the expected read-only NFS export mounted.
+
+    Saving database configuration cannot attach a new volume to a running Pod.
+    Helm deployments must first declare the root and roll out API and Worker;
+    standalone deployments must mount it in both namespaces. This check cannot
+    inspect the Worker and therefore never claims Worker readiness.
+    """
+    from fastapi.concurrency import run_in_threadpool
+
+    from app.core.config import ModelNfsRootConfig
+    from app.services.model_import import split_nfs_endpoint, verify_nfs_root_mount
+
+    def _inspect() -> None:
+        """Validate the unsaved endpoint against this process's mount table."""
+        server, export = split_nfs_endpoint(req.endpoint)
+        root = ModelNfsRootConfig(
+            id="test",
+            server=server,
+            export=export,
+            mount_path=req.mount_path,
+        )
+        verify_nfs_root_mount(root)
+
+    try:
+        await run_in_threadpool(_inspect)
+    except (OSError, ValueError) as exc:
+        raise error(400, str(exc)) from exc
+    return NfsConnectionTestResponse(
+        ok=True,
+        message=(
+            "The API has the expected read-only NFS export mounted and can read it; "
+            "verify the Worker has the same mount before importing"
+        ),
+    )
 
 
 @router.get("/system/preflight")
@@ -368,14 +459,17 @@ async def list_audit_logs(
 async def list_compute_resources(svc: Services = Depends(get_svc)):
     """List deployable compute devices (CPU + live cluster GPU capacity).
 
-    Drives the deploy dialog device selector. GPU counts come from node
-    allocatable extended resources (gpu.intel.com/xe, nvidia.com/gpu,
-    amd.com/gpu) via the shared gpu_capacity module; when the cluster API
-    is unreachable the selector still offers CPU.
+    Drives the deploy dialog device and node selectors. GPU counts come from
+    ready, schedulable nodes' allocatable extended resources (gpu.intel.com/xe,
+    nvidia.com/gpu, amd.com/gpu) via the shared gpu_capacity module; when the
+    cluster API is unreachable the selector still offers CPU and automatic
+    placement. The response also exposes the administrator-maintained RPC
+    endpoint directory, never the full platform system configuration.
     """
     import asyncio
 
     from app.clients.gpu_capacity import gpu_capacity
+    from app.services.serving import normalize_rpc_worker_directory
 
     def _collect() -> list[dict]:
         vendors = (gpu_capacity() or {}).get("vendors") or {}
@@ -390,7 +484,11 @@ async def list_compute_resources(svc: Services = Depends(get_svc)):
             if not info:
                 continue
             nodes = [
-                {"node": n["name"], "count": n["devices"], "gpu_model": ""}
+                {
+                    "node": n["name"],
+                    "count": n["devices"],
+                    "gpu_model": n.get("gpu_model", ""),
+                }
                 for n in info.get("nodes", [])
             ]
             out.append({
@@ -399,12 +497,18 @@ async def list_compute_resources(svc: Services = Depends(get_svc)):
             })
         return out
 
-    resources = [{"device": "cpu", "unit": "", "name": "CPU", "count": 1}]
+    resources = [{
+        "device": "cpu", "unit": "", "name": "CPU", "count": 1, "nodes": [],
+    }]
     try:
         resources.extend(await asyncio.to_thread(_collect))
     except Exception:  # noqa: BLE001 - endpoint must answer offline too
         pass
-    return {"resources": resources}
+    system_config = svc.admin.get_system_config()
+    rpc_workers = normalize_rpc_worker_directory(
+        system_config.get("model_rpc_workers") or []
+    )
+    return {"resources": resources, "rpc_workers": rpc_workers}
 
 
 # -- container images (train / prediction) ---------------------------------

@@ -16,21 +16,192 @@ import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from urllib.parse import quote
 
 from app.clients import cluster_ops
 from app.core.config import config, require_s3_credentials
+from app.core.images import nf_image, serving_image
 from app.services.model_format import (
+    FORMAT_GGUF,
+    FORMAT_HUGGINGFACE,
     FORMAT_OPENVINO_IR,
     ir_companion_bin,
+    normalize_artifact_relative_path,
     serving_format,
+)
+from app.services.serving import (
+    RUNTIME_LLAMA_CPP_RPC,
+    RUNTIME_VLLM,
+    is_llama_cpp_runtime,
+    is_llm_runtime,
+    is_vllm_runtime,
+    normalize_node_name,
+    normalize_rpc_endpoints,
+    runtime_object_name,
 )
 
 log = logging.getLogger(__name__)
 
+# Python standard-library SigV4 downloader for LLM predictor images. Neither
+# vLLM nor the minimal llama.cpp image is guaranteed to contain boto3 or curl
+# with AWS signing support. Credentials come from the existing namespace-scoped
+# SeaweedFS Secret referenced by NF config; unlike presigned URLs, they remain
+# valid across predictor restarts and multi-hour model downloads.
+_S3_DOWNLOADER = r"""python3 - <<'PY'
+import datetime
+import hashlib
+import hmac
+import json
+import os
+import pathlib
+import shutil
+import urllib.parse
+import urllib.request
+
+def sign_request(url, access_key, secret_key):
+    parts = urllib.parse.urlsplit(url)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz_date = now.strftime('%Y%m%dT%H%M%SZ')
+    date = now.strftime('%Y%m%d')
+    region = 'us-east-1'
+    service = 's3'
+    payload_hash = hashlib.sha256(b'').hexdigest()
+    canonical_uri = urllib.parse.quote(
+        urllib.parse.unquote(parts.path), safe='/-._~'
+    ) or '/'
+    canonical_headers = (
+        f'host:{parts.netloc}\n'
+        f'x-amz-content-sha256:{payload_hash}\n'
+        f'x-amz-date:{amz_date}\n'
+    )
+    signed_headers = 'host;x-amz-content-sha256;x-amz-date'
+    canonical_request = '\n'.join([
+        'GET', canonical_uri, parts.query, canonical_headers,
+        signed_headers, payload_hash,
+    ])
+    scope = f'{date}/{region}/{service}/aws4_request'
+    string_to_sign = '\n'.join([
+        'AWS4-HMAC-SHA256', amz_date, scope,
+        hashlib.sha256(canonical_request.encode('utf-8')).hexdigest(),
+    ])
+    def sign(key, value):
+        return hmac.new(key, value.encode('utf-8'), hashlib.sha256).digest()
+    date_key = sign(('AWS4' + secret_key).encode('utf-8'), date)
+    region_key = sign(date_key, region)
+    service_key = sign(region_key, service)
+    signing_key = sign(service_key, 'aws4_request')
+    signature = hmac.new(
+        signing_key, string_to_sign.encode('utf-8'), hashlib.sha256
+    ).hexdigest()
+    authorization = (
+        f'AWS4-HMAC-SHA256 Credential={access_key}/{scope}, '
+        f'SignedHeaders={signed_headers}, Signature={signature}'
+    )
+    return urllib.request.Request(url, headers={
+        'Authorization': authorization,
+        'Host': parts.netloc,
+        'X-Amz-Content-Sha256': payload_hash,
+        'X-Amz-Date': amz_date,
+    })
+
+root = pathlib.Path('/mnt/models')
+access_key = os.environ['NF_S3_ACCESS_KEY']
+secret_key = os.environ['NF_S3_SECRET_KEY']
+for relative, artifact in json.loads(os.environ['NF_MODEL_FILES']).items():
+    target = root / relative
+    expected = int(artifact.get('size') or 0)
+    size_known = bool(artifact.get('size_known'))
+    if target.is_file() and size_known and target.stat().st_size == expected:
+        continue
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + '.part')
+    request = sign_request(artifact['url'], access_key, secret_key)
+    with urllib.request.urlopen(request) as response, temporary.open('wb') as output:
+        shutil.copyfileobj(response, output, length=1024 * 1024)
+    actual = temporary.stat().st_size
+    if size_known and actual != expected:
+        raise RuntimeError(
+            f'{relative}: downloaded {actual} bytes, expected {expected}'
+        )
+    temporary.replace(target)
+PY
+"""
+
+
+def validate_resource_quantity(value: str, field_name: str) -> str:
+    """Validate one positive Kubernetes CPU/memory/storage quantity.
+
+    The Kubernetes API rejects malformed resource declarations only after NF
+    has submitted a KFP run. Validating with the client's canonical quantity
+    parser turns operator input errors into immediate API/worker failures and
+    rejects zero or negative requests that could produce unschedulable pods.
+    """
+    from kubernetes.utils.quantity import parse_quantity
+
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError(f"{field_name} must be a positive Kubernetes quantity")
+    try:
+        parsed = parse_quantity(raw)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} is not a valid Kubernetes quantity: {raw}") from exc
+    if parsed <= 0:
+        raise ValueError(f"{field_name} must be greater than zero")
+    return raw
+
+
+def llm_rollout_timeout_minutes() -> int:
+    """Return the validated shared vLLM/Knative/KFP rollout allowance in minutes.
+
+    The same value bounds startupProbe retries and the Knative revision progress
+    deadline. Keeping those below or equal to the KFP wait prevents the platform
+    default ten-minute revision deadline from killing a large model download.
+    """
+    minutes = int(config.serving.llm_rollout_timeout_minutes or 120)
+    if minutes < 1:
+        raise ValueError("serving.llm_rollout_timeout_minutes must be at least 1")
+    return minutes
+
+
+def validate_serving_domain(value: str) -> str:
+    """Validate and normalize one customer-supplied ingress hostname.
+
+    Only a bare DNS hostname is accepted; schemes, paths, ports, whitespace,
+    and wildcard labels would otherwise produce invalid or ambiguous Traefik
+    match rules. The returned lowercase value is safe to persist in metadata
+    and use to construct the external OpenAI base URL.
+    """
+    domain = str(value or "").strip().lower()
+    if domain.endswith("."):
+        domain = domain[:-1]
+    if (
+        not domain
+        or len(domain) > 253
+        or any(
+            len(label) > 63
+            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+            for label in domain.split(".")
+        )
+    ):
+        raise ValueError(
+            "domain must be a valid DNS hostname without scheme, path, port, or wildcard"
+        )
+    return domain
+
 
 def sanitize_k8s_name(s: str) -> str:
-    """Sanitize a string into a valid Kubernetes name."""
+    """Sanitize a string into a valid Kubernetes DNS subdomain name."""
     return re.sub(r"[^a-zA-Z0-9.-]", "-", s).lower()
+
+
+def sanitize_k8s_label(s: str) -> str:
+    """Normalize text for one DNS-1035 label component.
+
+    KServe metadata.name and the first IngressRoute hostname label forbid dots.
+    Callers compose the returned component after an alphabetic service prefix;
+    leading/trailing dashes are removed so the complete label can end cleanly.
+    """
+    return re.sub(r"[^a-z0-9-]+", "-", str(s or "").lower()).strip("-")
 
 
 # Knative derives the Configuration "<isvc>-predictor" from the
@@ -52,16 +223,16 @@ def serving_isvc_name(model_id: str, version: str) -> str:
     """
     import hashlib
 
-    mid = sanitize_k8s_name(model_id)
-    ver = sanitize_k8s_name(version)
+    mid = sanitize_k8s_label(model_id) or "model"
+    ver = sanitize_k8s_label(version) or "version"
     name = f"model-{mid}-{ver}"
     if len(name) <= ISVC_NAME_MAX:
         return name
     digest = hashlib.sha1(f"{mid}/{ver}".encode()).hexdigest()[:8]
     # Fixed pieces: "model-" 6, two separators 2, hash 8 -> 16 chars.
-    ver_tail = ver[-12:]
+    ver_tail = ver[-12:].strip("-") or "v"
     mid_max = ISVC_NAME_MAX - 16 - len(ver_tail)
-    mid_part = mid[:max(1, mid_max)].rstrip(".-")
+    mid_part = mid[:max(1, mid_max)].rstrip("-") or "m"
     return f"model-{mid_part}-{ver_tail}-{digest}"
 
 
@@ -322,11 +493,36 @@ class InferenceServiceSpec:
     model_uri: str
     runtime_image: str = ""
     runtime_type: str = "openvino"
+    # Authoritative registered format avoids losing GGUF/HF detection when the
+    # worker normalizes a direct artifact URI into its download-prefix root.
+    artifact_format: str = ""
+    # Externally managed ggml-rpc Worker endpoints for llama.cpp only.
+    rpc_servers: list[str] = field(default_factory=list)
     gpu: str = "0"
+    # Optional Kubernetes hostname pin; empty preserves scheduler placement.
+    node: str = ""
+    gpu_count: int = 1
+    tensor_parallel_size: Optional[int] = None
+    max_model_len: Optional[int] = None
     cpu_request: str = "1"
     memory_request: str = "2Gi"
     replicas: int = 1
     env: dict = field(default_factory=dict)
+    # Relative paths of every object in a HuggingFace model directory. The
+    # worker lists the S3 prefix because predictors do not receive List permission.
+    model_files: list[str] = field(default_factory=list)
+    # Exact object sizes keyed by normalized relative path, used to verify
+    # completed downloads and skip intact files after a container restart.
+    model_file_sizes: dict[str, int] = field(default_factory=dict)
+    # Total LIST size in bytes; scheduler ephemeral-storage requests use it so
+    # a large S3 bundle cannot land on a node without enough writable disk.
+    model_size_bytes: int = 0
+    # Primary relative artifact for non-LLM NFS bundles and GGUF selection.
+    model_primary_file: str = ""
+    # Administrator-approved direct NFS source. nfs_path is the absolute export
+    # directory containing this version; when set, no S3 copy or download exists.
+    nfs_server: str = ""
+    nfs_path: str = ""
     domain: str = ""
     ingress_class: str = "traefik"
     convert_to_onnx: bool = False  # True when the model is a .pt needing ONNX export
@@ -349,25 +545,99 @@ class K8sService:
         ns = spec.namespace or self.namespace
         if not spec.name:
             raise ValueError("name is required")
-        cpu_req = spec.cpu_request or "1"
-        mem_req = spec.memory_request or "2Gi"
+        if len(spec.name) > ISVC_NAME_MAX or not re.fullmatch(
+            r"[a-z]([-a-z0-9]*[a-z0-9])?", spec.name
+        ):
+            raise ValueError(
+                "InferenceService name must be a DNS-1035 label of at most "
+                f"{ISVC_NAME_MAX} characters; use serving_isvc_name()"
+            )
+        cpu_req = validate_resource_quantity(spec.cpu_request or "1", "cpu_request")
+        mem_req = validate_resource_quantity(spec.memory_request or "2Gi", "memory_request")
         gpu = spec.gpu or "0"
+        node = normalize_node_name(spec.node)
         runtime_type = spec.runtime_type or "openvino"
         rt_lower = runtime_type.lower()
         is_triton = "triton" in rt_lower
         is_openvino = "openvino" in rt_lower
+        artifact_fmt = spec.artifact_format or serving_format(spec.model_uri)
+        is_llama = is_llama_cpp_runtime(runtime_type)
+        is_vllm = is_vllm_runtime(runtime_type) or artifact_fmt == FORMAT_HUGGINGFACE
+        is_llm = is_vllm or is_llama
+        rpc_servers = normalize_rpc_endpoints(spec.rpc_servers, required=is_llama)
+        if is_llama and artifact_fmt and artifact_fmt != FORMAT_GGUF:
+            raise ValueError("llama.cpp RPC supports only GGUF model artifacts")
+        if artifact_fmt == FORMAT_GGUF and not is_llama:
+            raise ValueError("GGUF artifacts require the llama.cpp RPC runtime")
+        if is_vllm and artifact_fmt == FORMAT_GGUF:
+            raise ValueError("vLLM deployment requires a HuggingFace model directory, not GGUF")
+        gpu_count = int(spec.gpu_count or 1)
+        if gpu_count < 1:
+            raise ValueError("gpu_count must be at least 1")
+        tensor_parallel_size = int(spec.tensor_parallel_size or gpu_count)
+        if tensor_parallel_size > gpu_count:
+            raise ValueError("tensor_parallel_size cannot exceed gpu_count")
+        if is_llama and gpu_count != 1:
+            raise ValueError(
+                "the llama.cpp RPC main predictor does not request local GPUs; "
+                "configure accelerators on the external RPC Workers"
+            )
+        if not is_vllm and spec.tensor_parallel_size is not None:
+            raise ValueError("tensor_parallel_size applies only to single-node vLLM")
+        if spec.max_model_len is not None and int(spec.max_model_len) < 1:
+            raise ValueError("max_model_len must be at least 1")
+        if spec.max_model_len is not None and not is_llm:
+            raise ValueError("max_model_len applies only to LLM runtimes")
+        model_size_bytes = int(spec.model_size_bytes or 0)
+        if model_size_bytes < 0:
+            raise ValueError("model_size_bytes cannot be negative")
+        nfs_server = str(spec.nfs_server or "").strip()
+        nfs_path = str(spec.nfs_path or "").strip()
+        direct_nfs = bool(nfs_server or nfs_path)
+        if direct_nfs:
+            if (
+                not nfs_server
+                or any(char.isspace() for char in nfs_server)
+                or "/" in nfs_server
+                or not nfs_path.startswith("/")
+                or "\x00" in nfs_path
+                or ".." in nfs_path.split("/")
+            ):
+                raise ValueError("direct NFS source has an invalid server or export path")
+            nfs_path = re.sub(r"/+", "/", nfs_path).rstrip("/") or "/"
         # Resolve the requested accelerator once for the whole manifest:
         # extended resource (scheduling + /dev injection), OVMS target device
         # and the NEO-enabled XPU image all derive from the same selection.
         from app.services.accelerators import ACCELERATOR_PROFILES, normalize_vendor
 
         vendor = normalize_vendor(gpu) or "cpu"
+        if is_llama and vendor != "cpu":
+            raise ValueError(
+                "llama.cpp RPC's main predictor is CPU-only; select accelerator "
+                "resources on the external RPC Workers instead"
+            )
         accel = ACCELERATOR_PROFILES.get(vendor, ACCELERATOR_PROFILES["cpu"])
         gpu_resource = accel["resource"]
+        if node and not gpu_resource:
+            raise ValueError(
+                "node selection requires an accelerator vendor; the llama.cpp "
+                "RPC main predictor and CPU runtimes use automatic placement"
+            )
+        node_selector = dict(accel.get("node_selector") or {})
+        if node:
+            # This is a hard scheduling constraint. The API validates that the
+            # node currently advertises the requested resource, while Kubernetes
+            # remains responsible for free-device and all other Pod scheduling.
+            node_selector["kubernetes.io/hostname"] = node
         is_intel_gpu = vendor == "intel" and is_openvino and gpu_resource
         image = spec.runtime_image or ""
         if not image:
-            img_key = "triton" if is_triton else ("openvino" if is_openvino else rt_lower)
+            if is_llama:
+                img_key = "llama_cpp_rpc"
+            elif is_vllm:
+                img_key = "vllm"
+            else:
+                img_key = "triton" if is_triton else ("openvino" if is_openvino else rt_lower)
             image = config.serving.runtime_images.get(img_key) or list(config.serving.runtime_images.values())[0]
         if is_intel_gpu:
             image = config.serving.runtime_images.get("openvino_xpu") or image
@@ -376,10 +646,17 @@ class K8sService:
         def _to_http(uri: str) -> str:
             if not uri.startswith("s3://"):
                 return uri
-            return config.serving.download_url_base.rstrip("/") + "/" + uri[len("s3://"):]
+            rest = uri[len("s3://"):]
+            bucket, separator, key = rest.partition("/")
+            # Model/version names are user-controlled, so encode spaces, '#',
+            # '?' and similar characters before the URL is signed. Preserve '/'
+            # in object keys; each HF member is appended and encoded separately.
+            encoded = quote(bucket, safe="")
+            if separator:
+                encoded += "/" + quote(key, safe="/")
+            return config.serving.download_url_base.rstrip("/") + "/" + encoded
 
         download_url = _to_http(spec.model_uri)
-        artifact_fmt = serving_format(spec.model_uri)
         if artifact_fmt == FORMAT_OPENVINO_IR and is_triton:
             raise ValueError(
                 "OpenVINO IR (.xml/.bin) artifacts require the openvino runtime, "
@@ -389,13 +666,176 @@ class K8sService:
         # OVMS device selection: the OpenVINO GPU plugin requires an explicit
         # --target_device; CPU is the OVMS default.
         ov_device = " --target_device GPU" if is_intel_gpu else ""
-        if is_triton:
+        serving_port = int(config.serving.serving_port or 8080)
+        rollout_minutes = llm_rollout_timeout_minutes() if is_llm else 0
+        predictor_annotations: dict[str, str] = {}
+        if is_llm:
+            # KServe copies spec.predictor.annotations onto its Knative Service
+            # (verified in KServe's predictor controller); setting this on the
+            # top-level ISVC metadata would not override the 600s global default.
+            predictor_annotations["serving.knative.dev/progress-deadline"] = (
+                f"{rollout_minutes}m"
+            )
+        container_env = {str(key): str(value) for key, value in spec.env.items()}
+        secret_env: list[dict] = []
+        probes: dict = {}
+        volume_mounts: list[dict] = []
+        volumes: list[dict] = []
+        if is_llm:
+            if not spec.model_files:
+                raise ValueError(
+                    "LLM deployment requires the exact S3 model file list"
+                )
+            relative_files = [
+                normalize_artifact_relative_path(raw_path)
+                for raw_path in spec.model_files
+            ]
+            model_root_uri = spec.model_uri
+            if is_llama:
+                if len(relative_files) != 1 or not relative_files[0].lower().endswith(".gguf"):
+                    raise ValueError("llama.cpp RPC requires exactly one primary .gguf object")
+                # The worker passes the parent prefix after listing the object;
+                # accepting a direct .gguf URI here also keeps the manifest
+                # builder safe for focused callers and older task payloads.
+                if model_root_uri.split("?", 1)[0].rstrip("/").lower().endswith(".gguf"):
+                    model_root_uri = model_root_uri.rstrip("/").rsplit("/", 1)[0] + "/"
+            if is_llama:
+                container_env["NF_MODEL_RELATIVE_PATH"] = relative_files[0]
+            if not direct_nfs:
+                model_root = _to_http(model_root_uri).rstrip("/")
+                files = {}
+                for relative in relative_files:
+                    files[relative] = {
+                        "url": f"{model_root}/{quote(relative, safe='/')}",
+                        "size": int(spec.model_file_sizes.get(relative, 0) or 0),
+                        # A zero-byte object is valid and must be reusable too; an
+                        # absent size means unknown, not a known empty object.
+                        "size_known": relative in spec.model_file_sizes,
+                    }
+                secret_name = config.serving.model_s3_secret_name
+                secret_env = [
+                    {
+                        "name": "NF_S3_ACCESS_KEY",
+                        "valueFrom": {"secretKeyRef": {
+                            "name": secret_name,
+                            "key": config.serving.model_s3_access_key_key,
+                        }},
+                    },
+                    {
+                        "name": "NF_S3_SECRET_KEY",
+                        "valueFrom": {"secretKeyRef": {
+                            "name": secret_name,
+                            "key": config.serving.model_s3_secret_key_key,
+                        }},
+                    },
+                ]
+                container_env["NF_MODEL_FILES"] = json.dumps(files, sort_keys=True)
+            # S3 bundles authenticate every GET through SigV4 before starting
+            # the server. Existing full-size files survive process restarts.
+            # Direct NFS starts immediately against the read-only mount.
+            download_prefix = "" if direct_nfs else _S3_DOWNLOADER
+            if is_vllm:
+                container_env.update({
+                    "HF_HOME": "/tmp",
+                    "HF_HUB_OFFLINE": "1",
+                    "TRANSFORMERS_OFFLINE": "1",
+                    "VLLM_CONFIG_ROOT": "/tmp",
+                    "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+                })
+                # The official vLLM image provides python3 but no python alias.
+                serve_cmd = (
+                    download_prefix
+                    + "exec python3 -m vllm.entrypoints.openai.api_server"
+                    " --model /mnt/models --served-model-name model"
+                    f" --host 0.0.0.0 --port {serving_port}"
+                    f" --tensor-parallel-size {tensor_parallel_size}"
+                    + (f" --max-model-len {int(spec.max_model_len)}" if spec.max_model_len else "")
+                )
+            else:
+                container_env.update({
+                    "NF_RPC_SERVERS": ",".join(rpc_servers),
+                    "NF_MAX_MODEL_LEN": str(int(spec.max_model_len or 0)),
+                })
+                # RPC endpoints and the relative filename are passed through
+                # the environment after strict validation, never interpolated
+                # into shell syntax. llama.cpp distributes layers across the
+                # external devices according to its upstream memory policy.
+                serve_cmd = (
+                    download_prefix
+                    + "set -- /app/llama-server"
+                    ' --model "/mnt/models/$NF_MODEL_RELATIVE_PATH"'
+                    " --alias model"
+                    f" --host 0.0.0.0 --port {serving_port}"
+                    ' --rpc "$NF_RPC_SERVERS" --n-gpu-layers 99\n'
+                    'if [ "$NF_MAX_MODEL_LEN" -gt 0 ]; then'
+                    ' set -- "$@" --ctx-size "$NF_MAX_MODEL_LEN"; fi\n'
+                    'exec "$@"'
+                )
+            http_probe = {
+                "httpGet": {"path": "/v1/models", "port": serving_port},
+                "timeoutSeconds": 10,
+            }
+            startup_initial_delay = 30
+            startup_period = 30
+            probes = {
+                "startupProbe": {
+                    **http_probe,
+                    "initialDelaySeconds": startup_initial_delay,
+                    "periodSeconds": startup_period,
+                    # Keep the probe allowance within the Knative progress
+                    # deadline instead of letting a fixed threshold race it.
+                    "failureThreshold": max(1, (
+                        rollout_minutes * 60 - startup_initial_delay
+                    ) // startup_period),
+                    "successThreshold": 1,
+                },
+                "readinessProbe": {
+                    **http_probe,
+                    "periodSeconds": 10,
+                    "failureThreshold": 3,
+                    "successThreshold": 1,
+                    "timeoutSeconds": 5,
+                },
+            }
+            volume_mounts = [
+                {"name": "devshm", "mountPath": "/dev/shm"},
+                {
+                    "name": "model-bundle",
+                    "mountPath": "/mnt/models",
+                    **({"readOnly": True} if direct_nfs else {}),
+                },
+            ]
+            volumes = [
+                {"name": "devshm", "emptyDir": {"medium": "Memory"}},
+                (
+                    {
+                        "name": "model-bundle",
+                        "nfs": {
+                            "server": nfs_server,
+                            "path": nfs_path,
+                            "readOnly": True,
+                        },
+                    }
+                    if direct_nfs
+                    else {"name": "model-bundle", "emptyDir": {}}
+                ),
+            ]
+        elif is_triton:
             pbtxt = config.serving.triton_config_pbtxt
             esc = pbtxt.replace("\\", "\\\\").replace("'", "'\"'\"'")
             esc = "\\n".join(line for line in esc.split("\n"))
+            if direct_nfs:
+                primary = normalize_artifact_relative_path(spec.model_primary_file)
+                container_env["NF_MODEL_PRIMARY_PATH"] = primary
+                model_fetch = (
+                    'ln -s "/mnt/models/$NF_MODEL_PRIMARY_PATH" '
+                    "/models/model/1/model.onnx"
+                )
+            else:
+                model_fetch = f'curl -sf -o /models/model/1/model.onnx "{download_url}"'
             serve_cmd = (
                 "mkdir -p /models/model/1 && "
-                f'curl -sf -o /models/model/1/model.onnx "{download_url}" && '
+                f"{model_fetch} && "
                 f'printf \'{esc}\' > /models/model/config.pbtxt && '
                 f"ls -la /models/model/1/ && "
                 f"exec tritonserver --model-repository=/models --model-control-mode=explicit"
@@ -403,32 +843,120 @@ class K8sService:
             )
         elif artifact_fmt == FORMAT_OPENVINO_IR:
             # IR is a (model.xml graph, model.bin weights) pair -- OVMS loads
-            # an IR directory when both files share a basename; both must be
-            # fetched (the .bin URI is the same-basename S3 companion).
-            bin_url = _to_http(ir_companion_bin(spec.model_uri) or spec.model_uri)
+            # an IR directory when both files share a basename. S3 fetches both;
+            # direct NFS links the registered pair into OVMS's local directory.
+            if direct_nfs:
+                primary = normalize_artifact_relative_path(spec.model_primary_file)
+                bin_relative = ir_companion_bin(primary)
+                if not bin_relative:
+                    raise ValueError("OpenVINO IR deployment requires one primary .xml file")
+                container_env["NF_MODEL_PRIMARY_PATH"] = primary
+                container_env["NF_MODEL_BIN_PATH"] = bin_relative
+                model_fetch = (
+                    'ln -s "/mnt/models/$NF_MODEL_PRIMARY_PATH" '
+                    "/tmp/models/model/1/model.xml && "
+                    'ln -s "/mnt/models/$NF_MODEL_BIN_PATH" '
+                    "/tmp/models/model/1/model.bin"
+                )
+            else:
+                bin_url = _to_http(ir_companion_bin(spec.model_uri) or spec.model_uri)
+                model_fetch = (
+                    f'curl -sf -o /tmp/models/model/1/model.xml "{download_url}" && '
+                    f'curl -sf -o /tmp/models/model/1/model.bin "{bin_url}"'
+                )
             serve_cmd = (
                 "mkdir -p /tmp/models/model/1 && "
-                f'curl -sf -o /tmp/models/model/1/model.xml "{download_url}" && '
-                f'curl -sf -o /tmp/models/model/1/model.bin "{bin_url}" && '
+                f"{model_fetch} && "
                 "ls -la /tmp/models/model/1/ && "
                 f"exec /ovms/bin/ovms --model_path=/tmp/models/model --model_name=model"
                 f" --port=9001 --rest_port={config.serving.serving_port}{ov_device}"
             )
         else:
+            if direct_nfs:
+                primary = normalize_artifact_relative_path(spec.model_primary_file)
+                container_env["NF_MODEL_PRIMARY_PATH"] = primary
+                model_fetch = (
+                    'ln -s "/mnt/models/$NF_MODEL_PRIMARY_PATH" '
+                    "/tmp/models/model/1/model.onnx"
+                )
+            else:
+                model_fetch = (
+                    f'curl -sf -o /tmp/models/model/1/model.onnx "{download_url}"'
+                )
             serve_cmd = (
                 "mkdir -p /tmp/models/model/1 && "
-                f'curl -sf -o /tmp/models/model/1/model.onnx "{download_url}" && '
+                f"{model_fetch} && "
                 "ls -la /tmp/models/model/1/ && "
                 f"exec /ovms/bin/ovms --model_path=/tmp/models/model --model_name=model"
                 f" --port=9001 --rest_port={config.serving.serving_port}{ov_device}"
             )
+        if direct_nfs and not is_llm:
+            # Non-LLM runtimes keep their small local config/model directory;
+            # only the registered artifact remains on the read-only NFS mount.
+            volume_mounts = [{
+                "name": "model-bundle",
+                "mountPath": "/mnt/models",
+                "readOnly": True,
+            }]
+            volumes = [{
+                "name": "model-bundle",
+                "nfs": {"server": nfs_server, "path": nfs_path, "readOnly": True},
+            }]
         limits: dict = {"cpu": cpu_req, "memory": mem_req}
         requests: dict = {"cpu": cpu_req, "memory": mem_req}
         if gpu_resource:
-            # Only limits is required for extended resources; KServe/Knative
-            # also copies it to requests for scheduling. The Intel device
-            # plugin injects /dev/dri once gpu.intel.com/xe is granted.
-            limits[gpu_resource] = "1"
+            # Kubernetes defaults an omitted extended-resource request to its
+            # limit; set both explicitly so the submitted manifest itself is
+            # unambiguous. The Intel device plugin injects /dev/dri once
+            # gpu.intel.com/xe is granted.
+            limits[gpu_resource] = str(gpu_count)
+            requests[gpu_resource] = str(gpu_count)
+        if is_llm and not direct_nfs and model_size_bytes > 0:
+            # Request the actual LISTed S3 bundle bytes. This is a scheduling
+            # floor, not a model-size ceiling; no limit is imposed on cache/temp use.
+            requests["ephemeral-storage"] = str(model_size_bytes)
+        container = {
+            "image": image,
+            "command": ["/bin/sh", "-c", serve_cmd],
+            "ports": [{"containerPort": serving_port, "protocol": "TCP"}],
+            "resources": {
+                "requests": requests,
+                "limits": limits,
+            },
+            **({"env": [
+                {"name": key, "value": value}
+                for key, value in container_env.items()
+            ] + secret_env} if container_env or secret_env else {}),
+            **probes,
+            **({"volumeMounts": volume_mounts} if volume_mounts else {}),
+            # See _gpu_security_context: OVMS as uid 5000 makes NEO enumerate
+            # zero GPUs; Intel GPU deploys run root.
+            **self._gpu_security_context(is_intel_gpu),
+        }
+        predictor: dict[str, Any] = {
+            **({"annotations": predictor_annotations} if predictor_annotations else {}),
+            "serviceAccountName": "kserve",
+            **({"nodeSelector": node_selector} if node_selector else {}),
+            **({"volumes": volumes} if volumes else {}),
+        }
+        if is_llm:
+            # ModelSpec deliberately has no container name: KServe reserves the
+            # runtime's "kserve-container" name and rejects it on model itself.
+            predictor["model"] = {
+                "modelFormat": {
+                    "name": "gguf" if is_llama else "huggingface",
+                },
+                "runtime": runtime_object_name(
+                    RUNTIME_LLAMA_CPP_RPC if is_llama else RUNTIME_VLLM
+                ),
+                "protocolVersion": "v1",
+                **container,
+            }
+        else:
+            predictor["containers"] = [{
+                "name": "kserve-container",
+                **container,
+            }]
         return {
             "apiVersion": "serving.kserve.io/v1beta1",
             "kind": "InferenceService",
@@ -437,25 +965,57 @@ class K8sService:
                 "namespace": ns,
                 "labels": {"nereidforge/runtime": runtime_type},
             },
+            "spec": {"predictor": predictor},
+        }
+
+    def _llm_runtime_manifest(self, spec: InferenceServiceSpec) -> dict | None:
+        """Build the namespace-scoped runtime referenced by an LLM ISVC.
+
+        These runtimes contain only stable format selection and the default
+        image. All deployment-specific settings stay in the ISVC model spec so
+        changing resources, context, or RPC endpoints changes the ISVC
+        generation and produces a new Knative revision. Shared runtimes are
+        intentionally retained after an ISVC is deleted.
+        """
+        is_llama = is_llama_cpp_runtime(spec.runtime_type)
+        is_vllm = is_vllm_runtime(spec.runtime_type) or (
+            (spec.artifact_format or "") == FORMAT_HUGGINGFACE
+        )
+        if not (is_llama or is_vllm):
+            return None
+        runtime_name = runtime_object_name(
+            RUNTIME_LLAMA_CPP_RPC if is_llama else RUNTIME_VLLM
+        )
+        model_format = FORMAT_GGUF if is_llama else FORMAT_HUGGINGFACE
+        image_key = "llama_cpp_rpc" if is_llama else "vllm"
+        image = (
+            config.serving.runtime_images.get(image_key)
+            or (
+                nf_image("inference/model-server-llama-cpp")
+                if is_llama
+                else serving_image("vllm")
+            )
+        )
+        return {
+            "apiVersion": "serving.kserve.io/v1alpha1",
+            "kind": "ServingRuntime",
+            "metadata": {
+                "name": runtime_name,
+                "namespace": spec.namespace or self.namespace,
+                "labels": {"app.kubernetes.io/managed-by": "nereidforge"},
+            },
             "spec": {
-                "predictor": {
-                    "serviceAccountName": "kserve",
-                    "containers": [
-                        {
-                            "name": "kserve-container",
-                            "image": image,
-                            "command": ["/bin/sh", "-c", serve_cmd],
-                            "ports": [{"containerPort": 8080, "protocol": "TCP"}],
-                            "resources": {
-                                "requests": requests,
-                                "limits": limits,
-                            },
-                            # See _gpu_security_context: OVMS as uid 5000 makes
-                            # NEO enumerate zero GPUs; Intel GPU deploys run root.
-                            **self._gpu_security_context(is_intel_gpu),
-                        }
-                    ],
-                }
+                "supportedModelFormats": [{
+                    "name": model_format,
+                    # NF always sets model.runtime explicitly; disabling
+                    # autoSelect prevents ambiguous runtime choice for clients.
+                    "autoSelect": False,
+                }],
+                "protocolVersions": ["v1"],
+                "containers": [{
+                    "name": "kserve-container",
+                    "image": image,
+                }],
             },
         }
 
@@ -523,22 +1083,35 @@ class K8sService:
     def create_inference_service(self, spec: InferenceServiceSpec) -> str:
         """Deploy an InferenceService (+ optional Traefik ingress) via KFP."""
         ns = spec.namespace or self.namespace
-        manifests = [self._isvc_manifest(spec)]
+        isvc_manifest = self._isvc_manifest(spec)
+        is_llm = (
+            is_llm_runtime(spec.runtime_type)
+            or spec.artifact_format == FORMAT_HUGGINGFACE
+        )
+        # Apply the namespace runtime before the ISVC. KServe reconciles a
+        # missing runtime by requeuing, but ordering avoids a needless initial
+        # InvalidSpec transition and makes the KFP apply log deterministic.
+        runtime_manifest = self._llm_runtime_manifest(spec)
+        manifests = [runtime_manifest] if runtime_manifest else []
+        manifests.append(isvc_manifest)
         if spec.domain:
             manifests.append(self._ingress_manifest(spec.name, ns, spec.domain))
         log.info("deploy via KFP: name=%s ns=%s manifests=%d", spec.name, ns, len(manifests))
+        timeout_minutes = llm_rollout_timeout_minutes() if is_llm else 30
         run_id = cluster_ops.submit_pipeline(
             "cluster_deploy_pipeline",
             params={
                 "manifests_json": json.dumps(manifests),
                 "wait_isvc_name": spec.name,
                 "wait_isvc_namespace": ns,
-                "timeout_minutes": 30,
+                "timeout_minutes": timeout_minutes,
             },
             run_name=f"deploy-{spec.name}",
             namespace=ns,
             wait=True,
-            timeout=1800,
+            # Leave time for the terminal KFP state and one 20-second poll after
+            # the in-pipeline KServe wait reaches its own deadline.
+            timeout=timeout_minutes * 60 + 180,
             poll_interval=20,
         )
         return f"deployed via kfp run {run_id}"
@@ -638,15 +1211,31 @@ class K8sService:
         items = []
         for name, image in config.serving.runtime_images.items():
             model_type = "onnx" if name in ("openvino", "triton") else (
-                "pytorch" if name in ("torch",) else "huggingface" if name == "huggingface" else ""
+                "pytorch" if name in ("torch",) else
+                "huggingface" if name == "vllm" else
+                "gguf" if name == "llama_cpp_rpc" else ""
             )
-            items.append({"name": f"kserve-{name}", "model_type": model_type, "image": image, "disabled": False})
+            if name == "llama_cpp_rpc":
+                ui_name = RUNTIME_LLAMA_CPP_RPC
+            elif name == "vllm":
+                ui_name = RUNTIME_VLLM
+            else:
+                ui_name = f"kserve-{name}"
+            item = {
+                "name": ui_name,
+                "model_type": model_type,
+                "image": image,
+                "disabled": False,
+            }
+            if name in ("vllm", "llama_cpp_rpc"):
+                item["serving_runtime"] = runtime_object_name(ui_name)
+            items.append(item)
         if items:
             return items
         return [
             {"name": "kserve-tritonserver", "model_type": "tensorrt"},
             {"name": "kserve-torchserve", "model_type": "pytorch"},
-            {"name": "kserve-huggingfaceserver", "model_type": "huggingface"},
+            {"name": "kserve-vllm", "model_type": "huggingface"},
         ]
 
 # ---------------------------------------------------------------------------
@@ -897,8 +1486,8 @@ class K8sServingReader:
         presence = self.isvc_presence(name, ns)
         if presence is False:
             raise K8sServingVerifyError(
-                f"deploy pipeline reported success but InferenceService "
-                f"{ns}/{name} does not exist (apply skipped or object deleted)"
+                f"InferenceService {ns}/{name} does not exist after deployment "
+                "(apply failed or was skipped, or the object was deleted)"
             )
         reason = str(last.get("error", "") or "") or "KServe Ready condition is not True"
         raise K8sServingVerifyError(

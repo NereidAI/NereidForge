@@ -21,6 +21,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 
 EXPECTED_IMAGES = frozenset(
     {
+        "inference-model-server-llama-cpp",
         "inference-model-server-openvino-xpu",
         "ml-backend",
         "ml-backend-custom",
@@ -64,11 +65,12 @@ EXPECTED_DEPENDENCIES = {
     "trainer-llm-xpu": {"trainer-xpu-base"},
 }
 APPLICATION_IMAGES = frozenset({"nereidforge-backend", "nereidforge-frontend"})
-# Hardware dev profiles partition the 21 builder images. Each partition is
+# Hardware dev profiles partition the 22 builder images. Each partition is
 # independently publishable: it contains every NF base its images depend on.
 EXPECTED_PARTITIONS = {
     "core": frozenset(
         {
+            "inference-model-server-llama-cpp",
             "ml-backend",
             "ml-backend-custom",
             "nf-runtime",
@@ -146,7 +148,7 @@ def _dev_matrices() -> dict[str, dict[str, list[dict]]]:
 
 @lru_cache(maxsize=1)
 def _development_entries() -> dict[str, dict]:
-    """All matrix entries of the full profile (the complete 21-image set)."""
+    """All matrix entries of the full profile (the complete 22-image set)."""
     entries: dict[str, dict] = {}
     for tier in ("base", "dependent"):
         for entry in _dev_matrices()["full"][tier]:
@@ -200,14 +202,14 @@ def _assert_build_definition(image: dict, definition: dict) -> None:
 def test_inventory_has_exact_release_and_partition_profile_counts(inventory: dict) -> None:
     assert inventory["schema"] == "nf.builder-image-inventory/1"
     names = [image["name"] for image in inventory["images"]]
-    assert len(names) == 21
-    assert len(set(names)) == 21
+    assert len(names) == 22
+    assert len(set(names)) == 22
     assert set(names) == EXPECTED_IMAGES
     profiles = inventory["profiles"]
     assert set(profiles) == {"full", "core", "xpu", "cu", "rocm"}
-    assert len(profiles["full"]) == 21
+    assert len(profiles["full"]) == 22
     assert set(profiles["full"]) == EXPECTED_IMAGES
-    expected_sizes = {"core": 11, "xpu": 5, "cu": 3, "rocm": 2}
+    expected_sizes = {"core": 12, "xpu": 5, "cu": 3, "rocm": 2}
     for profile_name, expected in EXPECTED_PARTITIONS.items():
         members = profiles[profile_name]
         assert len(members) == expected_sizes[profile_name], profile_name
@@ -238,14 +240,14 @@ def test_hardware_partitions_are_disjoint_self_contained_and_compose_full(
     assert set(profiles["full"]) == seen
 
 
-def test_inventory_declares_17_builder_and_four_kfp_dockerfiles(images: dict) -> None:
+def test_inventory_declares_18_builder_and_four_kfp_dockerfiles(images: dict) -> None:
     builder_images = {
         name
         for name, image in images.items()
         if image["dockerfile"].startswith("builders/")
     }
     kfp_images = set(images) - builder_images
-    assert len(builder_images) == 17
+    assert len(builder_images) == 18
     assert kfp_images == KFP_IMAGES
 
     for name, image in images.items():
@@ -290,7 +292,7 @@ def test_notebook_is_the_only_fixed_version_exception(images: dict) -> None:
 def test_development_build_matrices_match_inventory(images: dict) -> None:
     # Hardware dev profiles publish builder images only; the two application
     # images are exclusive to the backend-frontend profile matrix. The full
-    # profile's composed matrices must therefore cover exactly the 21 builder
+    # profile's composed matrices must therefore cover exactly the 22 builder
     # images with the inventory's own context/file/platforms and dependency
     # references, while every dev_build spec is vocabulary-checked.
     entries = _development_entries()
@@ -355,19 +357,20 @@ def test_dev_matrix_composition_is_profile_exact_and_partition_pure(
         for entry in tier
     }
     assert xpu_names == EXPECTED_PARTITIONS["xpu"]
-    # full is the union of the four disjoint partitions and splits 16 base
+    # full is the union of the four disjoint partitions and splits 17 base
     # images plus 5 NF-dependent images.
     full = _dev_matrices()["full"]
-    assert len(full["base"]) == 16 and len(full["dependent"]) == 5
+    assert len(full["base"]) == 17 and len(full["dependent"]) == 5
 
 
 def test_publish_dev_workflow_uses_dynamic_profile_matrices() -> None:
-    """The workflow must not statically expand all 21 images per dispatch.
+    """The workflow must not statically expand all 22 images per dispatch.
 
-    Static include lists made a rocm dispatch schedule 22 runner jobs and
-    skip 20 at the step level. Both hardware jobs now consume the preflight
-    dynamic matrices, and the only build-step gate is the existing-image
-    check; profile exclusion happens before any runner is scheduled.
+    Static include lists made a narrow rocm dispatch schedule every builder
+    job and skip almost all of them at the step level. Both hardware jobs now
+    consume the preflight dynamic matrices, and the only build-step gate is
+    the existing-image check; profile exclusion happens before any runner is
+    scheduled.
     """
     document = _workflow("publish-dev.yml")
     jobs = document["jobs"]

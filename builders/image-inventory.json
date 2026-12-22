@@ -2,6 +2,16 @@
   "schema": "nf.builder-image-inventory/1",
   "images": [
     {
+      "name": "inference-model-server-llama-cpp",
+      "dockerfile": "builders/inference-model-server-llama-cpp/Dockerfile",
+      "context": "builders/inference-model-server-llama-cpp",
+      "platforms": ["linux/amd64", "linux/arm64"],
+      "dependencies": [],
+      "dev_build": {
+        "args": []
+      }
+    },
+    {
       "name": "inference-model-server-openvino-xpu",
       "dockerfile": "builders/inference-model-server-openvino-xpu/Dockerfile",
       "context": "builders/inference-model-server-openvino-xpu",
@@ -271,6 +281,7 @@
   ],
   "profiles": {
     "full": [
+      "inference-model-server-llama-cpp",
       "inference-model-server-openvino-xpu",
       "ml-backend",
       "ml-backend-custom",
@@ -294,6 +305,7 @@
       "trainer-xpu-base"
     ],
     "core": [
+      "inference-model-server-llama-cpp",
       "ml-backend",
       "ml-backend-custom",
       "nf-runtime",

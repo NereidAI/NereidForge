@@ -15,6 +15,7 @@ CONTEXTS=(
   frontend
   kfp-pipelines/docker
   builders
+  builders/inference-model-server-llama-cpp
   builders/inference-model-server-openvino-xpu
   builders/ml-backend
   builders/ml-backend-custom

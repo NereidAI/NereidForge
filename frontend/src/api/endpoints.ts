@@ -25,6 +25,16 @@ import type {
   Model,
   ModelVersion,
   ModelVersionFile,
+  ModelArtifactUpload,
+  ModelImportRequest,
+  ModelImportCreateRequest,
+  ModelImportPreview,
+  ModelImportTask,
+  ModelNfsRoot,
+  ServingStatus,
+  ServingRuntime,
+  DeployResponse,
+  DeployedService,
   ArtifactFormatCatalog,
   TrialDecoderConfig,
   TrialSchema,
@@ -351,13 +361,25 @@ export const modelApi = {
       timeout: 200_000,
     });
   },
-  createVersion: (modelId: string, data: { version: string; description?: string; files: File[]; metadata: ModelVersion['metadata'] }, onProgress?: (percent: number) => void) => {
+  createVersion: (modelId: string, data: {
+    version: string;
+    description?: string;
+    files: Array<File | ModelArtifactUpload>;
+    metadata: ModelVersion['metadata'];
+  }, onProgress?: (percent: number) => void) => {
     const formData = new FormData();
     formData.append('version', data.version);
     if (data.description) formData.append('description', data.description);
-    // Repeated fields preserve IR companions and other multi-file artifacts;
-    // archives remain one File and are validated/extracted by the backend.
-    data.files.forEach(file => formData.append('file', file));
+    // Repeated fields preserve IR companions and nested HF paths. The third
+    // argument becomes the multipart filename, which the backend validates as
+    // the exact relative object key; archives remain one File.
+    data.files.forEach(file => {
+      if ('blob' in file) {
+        formData.append('file', file.blob, file.relativePath);
+      } else {
+        formData.append('file', file, file.name);
+      }
+    });
     formData.append('metadata', JSON.stringify(data.metadata));
     return apiClient.post<ModelVersion>(`/models/${modelId}/versions`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
@@ -369,19 +391,73 @@ export const modelApi = {
       } : undefined,
     });
   },
+  // getImportNfsRoots returns only the tenant-visible public root aliases.
+  getImportNfsRoots: () =>
+    apiClient.get<{ roots: ModelNfsRoot[] }>('/models/import-nfs-roots'),
+  // previewVersionImport resolves the revision and validates the complete
+  // manifest without copying bytes. Provider/S3/NFS listing can exceed the
+  // normal JSON timeout, so both import calls use a bounded five-minute window.
+  previewVersionImport: (modelName: string, data: ModelImportRequest) =>
+    apiClient.post<ModelImportPreview>(`/models/${modelName}/version-imports/preview`, data, {
+      timeout: 300_000,
+    }),
+  // createVersionImport revalidates the pinned manifest, hands the Hub token
+  // to backend encryption, and returns HTTP 202 plus the async task id.
+  // Callers must never log the token or copy it into registry metadata.
+  createVersionImport: (modelName: string, data: ModelImportCreateRequest) =>
+    apiClient.post<ModelImportTask>(`/models/${modelName}/version-imports`, data, {
+      timeout: 300_000,
+    }),
   // deploy is fully async: it enqueues a model_deploy worker task (ONNX
   // conversion can take 5-10 minutes) and returns in milliseconds with
   // state:"deploying". The UI polls servingStatus until ready/failed.
   // undeploy is also async: it only submits the KFP run and returns in ~1s.
-  deploy: (modelId: string, version: string, target: string, opts?: { runtime_type?: string; runtime_image?: string; gpu?: string; domain?: string; model_uri?: string }) =>
-    apiClient.post(`/models/${modelId}/versions/${version}/deploy`, { target, runtime_type: opts?.runtime_type, runtime_image: opts?.runtime_image, gpu: opts?.gpu, domain: opts?.domain }),
+  deploy: (modelId: string, version: string, target: string, opts?: {
+    runtime_type?: string;
+    runtime_image?: string;
+    gpu?: string;
+    node?: string;
+    gpu_count?: number;
+    cpu_request?: string;
+    memory_request?: string;
+    tensor_parallel_size?: number;
+    max_model_len?: number;
+    rpc_servers?: string[];
+    domain?: string;
+    model_uri?: string;
+  }) => {
+    // Optional controls are omitted rather than serialized as null/undefined so
+    // runtime-specific exclusions (for example TP on llama.cpp RPC) stay absent
+    // from the wire request. rpc_servers is always an array, never null.
+    const payload = {
+      target,
+      runtime_type: opts?.runtime_type,
+      runtime_image: opts?.runtime_image,
+      gpu: opts?.gpu,
+      gpu_count: opts?.gpu_count ?? 1,
+      ...(opts?.node ? { node: opts.node } : {}),
+      rpc_servers: opts?.rpc_servers ?? [],
+      ...(opts?.cpu_request ? { cpu_request: opts.cpu_request } : {}),
+      ...(opts?.memory_request ? { memory_request: opts.memory_request } : {}),
+      ...(opts?.tensor_parallel_size !== undefined
+        ? { tensor_parallel_size: opts.tensor_parallel_size }
+        : {}),
+      ...(opts?.max_model_len !== undefined ? { max_model_len: opts.max_model_len } : {}),
+      ...(opts?.domain ? { domain: opts.domain } : {}),
+      ...(opts?.model_uri ? { model_uri: opts.model_uri } : {}),
+    };
+    return apiClient.post<DeployResponse>(
+      `/models/${modelId}/versions/${version}/deploy`,
+      payload,
+    );
+  },
   undeploy: (modelId: string, version: string) =>
     apiClient.post(`/models/${modelId}/versions/${version}/undeploy`),
   undeployByName: (name: string, namespace?: string) =>
     apiClient.post(`/models/deployments/${name}/undeploy`, undefined, withParams({ namespace })),
   servingStatus: (modelId: string, version: string) =>
-    apiClient.get<{ deployed: boolean; ready?: boolean; state?: string; error?: string; url?: string; service?: string }>(`/models/${modelId}/versions/${version}/serving`),
-  getServingRuntimes: () => apiClient.get<{ items: Array<{ name: string; model_type: string; image: string }> }>('/models/serving-runtimes'),
+    apiClient.get<ServingStatus>(`/models/${modelId}/versions/${version}/serving`),
+  getServingRuntimes: () => apiClient.get<{ items: ServingRuntime[] }>('/models/serving-runtimes'),
   // This read-only API lists structurally validated FP32 ONNX packages and
   // numerically verified FP16/INT8 IR packages; GET /package streams the tar.
   listPackages: (modelId: string, version: string) =>
@@ -427,12 +503,37 @@ export const dashboardApi = {
   }>('/dashboard/stats'),
 };
 
+/** ComputeNodeCapacity is one ready node's allocatable accelerator capacity. */
+export interface ComputeNodeCapacity {
+  node: string;
+  count: number;
+  gpu_model?: string;
+}
+
+/** ComputeResource aggregates one selectable accelerator vendor. */
+export interface ComputeResource {
+  device: string;
+  name: string;
+  count: number;
+  unit: string;
+  trainable?: boolean;
+  gpu_model?: string;
+  nodes?: ComputeNodeCapacity[];
+}
+
+/** RpcWorkerDirectoryEntry is an administrator-maintained GGUF endpoint suggestion. */
+export interface RpcWorkerDirectoryEntry {
+  endpoint: string;
+  label?: string;
+  node?: string;
+}
+
 /** GpuVendorCapacity reports the schedulable devices of one accelerator vendor. */
 export interface GpuVendorCapacity {
   resource: string;
   total: number;
   max_per_node: number;
-  nodes: Array<{ name: string; devices: number }>;
+  nodes: Array<{ name: string; devices: number; gpu_model?: string }>;
 }
 
 // Settings endpoints (admin only)
@@ -453,6 +554,8 @@ export const settingsApi = {
   testRegistry: (data: { host?: string; project?: string; username?: string; password?: string; insecure?: boolean }) =>
     apiClient.post<{ ok: boolean; message?: string; host?: string; project?: string; repo_count?: number; reachable?: boolean; project_exists?: boolean }>('/system/registry/test', data),
   updateSystemConfig: (data: Record<string, unknown>) => apiClient.put('/system/config', { data }),
+  testNfs: (data: { endpoint: string; mount_path: string }) =>
+    apiClient.post<{ ok: boolean; message?: string }>('/system/nfs/test', data),
   preflight: () =>
     apiClient.get<{
       summary: 'ok' | 'warn' | 'error';
@@ -461,11 +564,14 @@ export const settingsApi = {
       warning_count: number;
       checks: Array<{ name: string; status: 'ok' | 'warn' | 'error'; message: string }>;
     }>('/system/preflight'),
-  getComputeResources: () => apiClient.get<{ resources: Array<{ device: string; name: string; count: number; unit: string; trainable: boolean; gpu_model?: string }> }>('/system/compute-resources'),
+  getComputeResources: () => apiClient.get<{
+    resources: ComputeResource[];
+    rpc_workers: RpcWorkerDirectoryEntry[];
+  }>('/system/compute-resources'),
   getHardwareCapabilities: () => apiClient.get<Record<string, { available: boolean; detail?: string }>>('/hardware-capabilities'),
   getGpuCapacity: () => apiClient.get<{ vendors: Record<string, GpuVendorCapacity> }>('/gpu-capacity'),
   getNodes: () => apiClient.get<{ items: Array<{ name: string; status: string }> }>('/nodes'),
-  getDeployments: () => apiClient.get<{ services: Array<{ name: string; namespace: string; ready: boolean; url: string; domain: string }> }>('/models/deployments'),
+  getDeployments: () => apiClient.get<{ services: DeployedService[] }>('/models/deployments'),
   getAuditLogs: (params?: { page?: number; page_size?: number; action?: string; search?: string }) =>
     apiClient.get<PaginatedResponse<{ id: string; tenant_id: string; user_id: string; action: string; resource_type: string; resource_id: string; details: Record<string, unknown>; created_at: string }>>('/system/audit-logs', withParams(params)),
 };

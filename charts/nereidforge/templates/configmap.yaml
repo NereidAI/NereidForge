@@ -26,6 +26,17 @@ metadata:
 data:
   {{- $baseConfig := fromYaml (.Files.Get "config.rendered.yaml") }}
   {{- $mergedConfig := mergeOverwrite (deepCopy $baseConfig) (.Values.config | default dict) }}
+  {{- $servingConfig := $mergedConfig.serving | default dict }}
+  {{- if not $servingConfig.model_s3_secret_name }}
+  {{- $_ := set $servingConfig "model_s3_secret_name" (required "s3.existingSecret is required" .Values.s3.existingSecret) }}
+  {{- end }}
+  {{- if not $servingConfig.model_s3_access_key_key }}
+  {{- $_ := set $servingConfig "model_s3_access_key_key" (.Values.s3.accessKeyKey | default "accessKey") }}
+  {{- end }}
+  {{- if not $servingConfig.model_s3_secret_key_key }}
+  {{- $_ := set $servingConfig "model_s3_secret_key_key" (.Values.s3.secretKeyKey | default "secretKey") }}
+  {{- end }}
+  {{- $_ := set $mergedConfig "serving" $servingConfig }}
   {{- $renderedConfig := toYaml $mergedConfig }}
   {{- $renderedConfig = regexReplaceAll $suiteImagePattern $renderedConfig $suiteImageReplacement }}
   {{- $renderedConfig = regexReplaceAll $suiteImageFieldPattern $renderedConfig $suiteImageFieldReplacement }}
