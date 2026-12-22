@@ -4,6 +4,7 @@
 """Shared utilities: ID generation, pagination, paginated response, datetime helpers."""
 from __future__ import annotations
 
+import re
 import secrets
 import time
 from datetime import datetime, timezone
@@ -11,6 +12,27 @@ from typing import Any
 
 
 _JSON_SAFE_INTEGER_MAX = 2**53 - 1
+_K8S_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+
+
+def normalize_k8s_label(value: object, *, field_name: str) -> str:
+    """Validate an optional Kubernetes DNS-1035 label such as a namespace or Service.
+
+    Empty input means that the binding or override is absent. Namespace and
+    Service names reject dots and are limited to 63 characters, unlike node and
+    Deployment DNS-subdomain names; syntax validation does not prove existence.
+    This helper lives in core.util so configuration validators can use it
+    without importing app.services, which would create an import cycle.
+    """
+    name = str(value or "").strip()
+    if not name:
+        return ""
+    if len(name) > 63 or not _K8S_DNS_LABEL.fullmatch(name):
+        raise ValueError(
+            f"{field_name} must be a valid Kubernetes DNS label "
+            "(lowercase alphanumeric, '-' boundaries, at most 63 characters)"
+        )
+    return name
 
 
 def json_safe_int64(value: Any) -> int | str:

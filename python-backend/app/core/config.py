@@ -468,7 +468,7 @@ class ServingConfig(BaseModel):
     @classmethod
     def _validate_rpc_worker_namespaces(cls, values: object) -> list[str]:
         """Normalize and deduplicate the scale-only Worker namespace allowlist."""
-        from app.services.serving import normalize_k8s_label
+        from app.core.util import normalize_k8s_label
 
         if not isinstance(values, list):
             raise ValueError("serving.rpc_worker_namespaces must be a list")
