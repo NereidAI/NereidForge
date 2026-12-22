@@ -49,7 +49,7 @@ const Deployments: React.FC = () => {
       && (!needle || r.name.toLowerCase().includes(needle)),
     );
   }, [services, statusFilter, searchInput]);
-  const selectedModelName = Form.useWatch('model_name', form);
+  const selectedModelId = Form.useWatch('model_id', form);
   const selectedVersion = Form.useWatch('version', form);
   // Versions are fetched on demand when a model is selected. Do not rely on the
   // versions embedded in the models list: the hub detail call fills them with
@@ -70,11 +70,11 @@ const Deployments: React.FC = () => {
     let cancelled = false;
     setDeployVersions([]);
     setDeployVersionRows([]);
-    if (!selectedModelName) return;
+    if (!selectedModelId) return;
     setLoadingVersions(true);
-    const embeddedRows = models.find((m) => m.name === selectedModelName)?.versions || [];
+    const embeddedRows = models.find((m) => m.id === selectedModelId)?.versions || [];
     const embedded = embeddedRows.map((v) => v.version);
-    modelApi.getVersions(selectedModelName, { page: 1, page_size: 100 })
+    modelApi.getVersions(selectedModelId, { page: 1, page_size: 100 })
       .then((res) => {
         if (!cancelled) {
           const rows = res.data.items || [];
@@ -92,7 +92,7 @@ const Deployments: React.FC = () => {
       })
       .finally(() => { if (!cancelled) setLoadingVersions(false); });
     return () => { cancelled = true; };
-  }, [selectedModelName, models]);
+  }, [selectedModelId, models]);
 
   const handleVersionChange = (version: string) => {
     const row = deployVersionRows.find(v => v.version === version);
@@ -160,7 +160,7 @@ const Deployments: React.FC = () => {
   const handleDeploy = async (values: any) => {
     setDeploying(true);
     try {
-      const response = await modelApi.deploy(values.model_name, values.version, 'kserve', {
+      const response = await modelApi.deploy(values.model_id, values.version, 'kserve', {
         runtime_type: values.runtime_type,
         ...buildServingDeployOptions(values, deployMode),
         domain: values.domain || undefined,
@@ -334,12 +334,12 @@ const Deployments: React.FC = () => {
           layout="vertical"
           preserve={false}
         >
-          <Form.Item name="model_name" label={t('pages.models.name')} rules={[{ required: true }]}>
+          <Form.Item name="model_id" label={t('pages.models.name')} rules={[{ required: true }]}>
             <Select
               showSearch
               optionFilterProp="label"
               placeholder={t('pages.models.name')}
-              options={models.map((m) => ({ value: m.name, label: `${m.name} (${m.task_type || '-'})` }))}
+              options={models.map((m) => ({ value: m.id, label: `${m.name} (${m.task_type || '-'})` }))}
               onChange={() => form.setFieldsValue({
                 version: undefined,
                 runtime_type: undefined,

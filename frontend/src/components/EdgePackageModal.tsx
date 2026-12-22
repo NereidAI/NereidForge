@@ -20,7 +20,7 @@ type Precision = 'fp32' | 'fp16' | 'int8';
 
 interface Props {
   open: boolean;
-  modelName: string;
+  modelId: string;
   version: ModelVersion | null;
   onClose: () => void;
 }
@@ -35,7 +35,7 @@ function deviceStatus(devices: Array<{ device: string; status: string }> | undef
 }
 
 // EdgePackageModal is read-only; builds happen automatically.
-export default function EdgePackageModal({ open, modelName, version, onClose }: Props) {
+export default function EdgePackageModal({ open, modelId, version, onClose }: Props) {
   const { t } = useTranslation();
   const [downloading, setDownloading] = useState<Precision | null>(null);
 
@@ -54,7 +54,7 @@ export default function EdgePackageModal({ open, modelName, version, onClose }: 
   const download = async (precision: Precision) => {
     setDownloading(precision);
     try {
-      const { data } = await modelApi.downloadPackage(modelName, version!.version, precision);
+      const { data } = await modelApi.downloadPackage(modelId, version!.version, precision);
       const url = URL.createObjectURL(data as Blob);
       const a = document.createElement('a');
       a.href = url;
