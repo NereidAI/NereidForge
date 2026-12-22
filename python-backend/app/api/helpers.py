@@ -7,7 +7,7 @@ from __future__ import annotations
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
-from app.core.auth import require_auth, Claims
+from app.core.auth import auth_required, require_auth, Claims
 from app.db.session import SessionLocal
 from app.services import Services
 
@@ -26,16 +26,27 @@ def get_svc(request: Request, db: Session = Depends(get_db)) -> Services:
     return Services(db)
 
 
-def tenant_id(request: Request) -> str:
-    """Resolve the tenant id from the request headers/claims."""
-    if tid := request.headers.get("X-Tenant-Id"):
-        return tid
-    return "default"
+def tenant_id(
+    request: Request,
+    claims: Claims = Depends(require_auth),
+) -> str:
+    """Resolve the authenticated tenant and reject a conflicting tenant header.
+
+    The browser still sends ``X-Tenant-Id`` for consistency with older routes,
+    but it cannot broaden the caller's token scope. Only the unauthenticated
+    development bypass may select another tenant through that header so local
+    multi-tenant fixtures and manual API checks keep working.
+    """
+    claimed = claims.tenant_id or "default"
+    selected = request.headers.get("X-Tenant-Id") or claimed
+    if selected != claimed and (claims.issuer != "dev" or auth_required()):
+        raise error(403, "X-Tenant-Id does not match the authenticated tenant")
+    return selected
 
 
-def username(request: Request) -> str:
-    """Resolve the acting username from claims."""
-    return request.headers.get("X-Username", "anonymous")
+def username(claims: Claims = Depends(require_auth)) -> str:
+    """Resolve the acting user from the verified token, never a spoofable header."""
+    return claims.subject or "anonymous"
 
 
 def require_platform_admin(

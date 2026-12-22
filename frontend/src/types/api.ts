@@ -509,7 +509,7 @@ export interface BaseModelPoolEntry {
   kind: 'cv' | 'llm';
   name: string;
   uri: string;
-  size_bytes: number;
+  size_bytes: number | string;
   framework: string; // pytorch | tensorflow | onnx
   task: string; // detection | segmentation | classification | llm | vlm
   status: string; // original | develop | production

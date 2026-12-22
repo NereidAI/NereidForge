@@ -9,7 +9,13 @@ from typing import Any, Optional, Union
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.api.helpers import error, get_svc, not_found, require_platform_admin
+from app.api.helpers import (
+    error,
+    get_svc,
+    not_found,
+    require_platform_admin,
+    tenant_id,
+)
 from app.core.util import iso, paginate, page_bounds
 from app.models.orm import AuditLog as AuditLogORM
 from app.services import Services
@@ -552,17 +558,22 @@ class TrainingBaseModelListResponse(BaseModel):
 @router.get(
     "/base-models",
     response_model=TrainingBaseModelListResponse,
+    responses={
+        403: {"model": SystemErrorResponse, "description": "Tenant header mismatch"},
+    },
     summary="List LLM base-model options for training",
     operation_id="listTrainingBaseModelOptions",
 )
-async def list_base_models(request: Request, svc: Services = Depends(get_svc)):
+async def list_base_models(
+    tenant: str = Depends(tenant_id),
+    svc: Services = Depends(get_svc),
+):
     """Merge legacy S3 HF directories with tenant-scoped LLM pool references.
 
     Legacy discovery remains necessary for arbitrary pre-existing root folders,
     and the AutoComplete still permits a manually entered S3 URI. Duplicate
     names or normalized URIs are collapsed so one artifact appears once.
     """
-    tenant = request.headers.get("X-Tenant-Id", "default")
     items: list[dict[str, Any]] = []
     seen_uris: set[str] = set()
     seen_names: set[str] = set()

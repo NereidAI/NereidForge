@@ -23,7 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.clients.s3 import SeaweedFSClient
-from app.core.util import new_id, page_bounds
+from app.core.util import json_safe_int64, new_id, page_bounds
 from app.models.orm import BaseModel, Model, ModelVersion
 
 logger = logging.getLogger("nereidforge.basemodels")
@@ -217,12 +217,15 @@ class BaseModelService:
         Both lookups are mandatory: a version whose parent is absent or belongs
         to another tenant must not be published through an orphaned local row.
         """
+        # Lock the source row before checking or changing its publication.
+        # Registry deletion takes the same lock, closing the race where a new
+        # reference could appear after the deletion guard has queried the pool.
         version = self.db.scalar(select(ModelVersion).where(
             and_(
                 ModelVersion.id == version_id,
                 ModelVersion.tenant_id == tenant_id,
             )
-        ))
+        ).with_for_update())
         if version is None:
             raise BasePublicationNotFound("model version not found")
         model = self.db.scalar(select(Model).where(
@@ -734,7 +737,7 @@ class BaseModelService:
             "kind": r.kind,
             "name": r.name,
             "uri": r.uri,
-            "size_bytes": int(r.size_bytes or 0),
+            "size_bytes": json_safe_int64(r.size_bytes),
             "framework": r.framework or "pytorch",
             "task": r.task or "detection",
             "status": r.status or "develop",

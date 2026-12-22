@@ -13,7 +13,14 @@ from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.api.helpers import error, get_svc, not_found, require_platform_super_admin
+from app.api.helpers import (
+    error,
+    get_svc,
+    not_found,
+    require_platform_super_admin,
+    tenant_id,
+    username,
+)
 from app.api.routers.base_models import (
     BaseModelPoolDeleteResponse,
     BaseModelPoolEntryResponse,
@@ -273,6 +280,27 @@ class BasePublicationRequest(BaseModel):
     )
 
 
+class TrainableVersionItem(BaseModel):
+    """Describe one registry version with its resolved continued-training checkpoint."""
+
+    model_id: str
+    model_name: str
+    version: str
+    task_type: str
+    trainable: bool
+    checkpoint_uri: str
+    arch: str = ""
+    size_bytes: int | str = 0
+    created_at: Optional[str] = None
+
+
+class TrainableVersionListResponse(BaseModel):
+    """Return the tenant's trainable registry versions for the training form."""
+
+    items: list[TrainableVersionItem] = Field(default_factory=list)
+    total: int
+
+
 class ModelUploadErrorResponse(BaseModel):
     """ModelUploadErrorResponse reports validation failures before version registration."""
 
@@ -311,7 +339,7 @@ _PUBLICATION_RESPONSES = {
     401: {"model": BaseModelPoolErrorResponse, "description": "Authentication required"},
     403: {
         "model": BaseModelPoolErrorResponse,
-        "description": "Selected-tenant access denied by platform policy",
+        "description": "Tenant header does not match the authenticated tenant",
     },
     400: {
         "model": BaseModelPoolErrorResponse,
@@ -583,18 +611,17 @@ def _trial_error_response(exc: ModelTrialError) -> JSONResponse:
 )
 async def publish_model_version_base(
     version_id: str,
-    request: Request,
     req: Optional[BasePublicationRequest] = None,
+    tenant: str = Depends(tenant_id),
+    user: str = Depends(username),
     svc: Services = Depends(get_svc),
 ):
     """Create or update the idempotent reference for a stable model-version ID.
 
-    Ordinary authenticated users may publish versions in the selected tenant.
-    The artifact URI is resolved only from the database-backed version and its
-    parent model; no artifact bytes are copied.
+    Ordinary authenticated users may publish versions only in the tenant bound
+    to their token. The artifact URI is resolved only from the database-backed
+    version and its parent model; no artifact bytes are copied.
     """
-    tenant = request.headers.get("X-Tenant-Id", "default")
-    user = request.headers.get("X-Username", "anonymous")
     status = req.status if req is not None else None
     description = req.description if req is not None else None
     try:
@@ -619,15 +646,14 @@ async def publish_model_version_base(
 )
 async def unpublish_model_version_base(
     version_id: str,
-    request: Request,
+    tenant: str = Depends(tenant_id),
     svc: Services = Depends(get_svc),
 ):
     """Remove only the tenant-scoped pool reference, never registry or S3 bytes.
 
-    The source version and parent model must belong to the selected tenant.
-    Repeating DELETE for an already-unpublished but valid version returns 200.
+    The source version and parent model must belong to the authenticated
+    tenant. Repeating DELETE for an already-unpublished valid version returns 200.
     """
-    tenant = request.headers.get("X-Tenant-Id", "default")
     try:
         await asyncio.to_thread(svc.base_model.unpublish_version, tenant, version_id)
     except BasePublicationNotFound as exc:
@@ -654,12 +680,21 @@ async def create_model(req: ModelCreate, request: Request, svc: Services = Depen
     return svc.model.create_model(tenant, req.name, req.description or "", req.framework, req.task_type, user)
 
 
-@router.get("/models/trainable-versions")
+@router.get(
+    "/models/trainable-versions",
+    response_model=TrainableVersionListResponse,
+    responses={
+        403: {"model": ModelDeleteErrorResponse, "description": "Tenant header mismatch"},
+    },
+    summary="List registry versions usable as continued-training bases",
+    operation_id="listTrainableModelVersions",
+)
 async def list_trainable_versions(
-    request: Request, task_type: str = "", svc: Services = Depends(get_svc)
+    task_type: str = "",
+    tenant: str = Depends(tenant_id),
+    svc: Services = Depends(get_svc),
 ):
-    """List model versions usable as a base for continued training."""
-    tenant = request.headers.get("X-Tenant-Id", "default")
+    """List trainable checkpoints only in the authenticated tenant."""
     items = svc.model.list_trainable_versions(tenant, task_type)
     return {"items": items, "total": len(items)}
 

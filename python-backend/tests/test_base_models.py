@@ -424,12 +424,13 @@ def _registry_version(
     status: str = "ready",
     file_path: str = "",
     metadata: dict | None = None,
+    tenant: str = "",
 ) -> ModelVersionORM:
     """Create one registry version with DB-derived artifact metadata."""
     uri = file_path or f"s3://nereidforge/models/{model.name}/{version}/best.pt"
     row = ModelVersionORM(
         id=version_id or f"mv-{model.tenant_id}-{model.name}-{version}",
-        model_id=model.id, tenant_id=model.tenant_id, version=version,
+        model_id=model.id, tenant_id=tenant or model.tenant_id, version=version,
         description="", file_path=uri, size_bytes=11,
         metadata_=metadata or {}, status=status, artifacts=[], created_by="alice",
     )
@@ -443,8 +444,10 @@ def _store(mem: _MemS3, uri: str, data: bytes = b"weights") -> None:
     mem.put_object(mem.s3_uri_to_filer_path(uri), data)
 
 
-def _publication_client(svc: BaseModelService, image=None) -> TestClient:
-    """Mount publication/pool/system routes with an ordinary tenant user."""
+def _publication_client(
+    svc: BaseModelService, image=None, claims: Claims | None = None,
+) -> TestClient:
+    """Mount publication/pool/system routes with the supplied authenticated user."""
     app = FastAPI()
     app.include_router(
         models_router, prefix="/api/v1", dependencies=[Depends(require_auth)],
@@ -453,13 +456,14 @@ def _publication_client(svc: BaseModelService, image=None) -> TestClient:
         base_pool_router, prefix="/api/v1", dependencies=[Depends(require_auth)],
     )
     app.include_router(system_router, prefix="/api/v1")
-    claims = Claims(
+    claims = claims or Claims(
         subject="ordinary-user", issuer="nereidforge", tenant_id="default",
         roles=["user"],
     )
     services = types.SimpleNamespace(
         admin=AdminService(svc.db), base_model=svc,
         image=image or types.SimpleNamespace(list_base_models=lambda: []),
+        model=types.SimpleNamespace(list_trainable_versions=lambda tenant, task: []),
     )
     app.dependency_overrides[require_auth] = lambda: claims
     app.dependency_overrides[get_svc] = lambda: services
@@ -682,6 +686,17 @@ def test_cross_tenant_source_and_pool_row_are_denied(ctx):
 
     acme_model = _registry_model(svc, name="acme-model", tenant="acme")
     acme_version = _registry_version(svc, acme_model)
+
+    # A mismatched parent must fail even if the orphan version row itself has
+    # the caller's tenant id; otherwise publication could inherit foreign data.
+    orphan_version = _registry_version(
+        svc, acme_model, version="orphan", tenant="default",
+    )
+    with pytest.raises(BasePublicationNotFound, match="parent model"):
+        svc.publish_version("default", orphan_version.id, "bob")
+    with pytest.raises(BasePublicationNotFound, match="parent model"):
+        svc.unpublish_version("default", orphan_version.id)
+
     foreign_row = BaseModelORM(
         id="bm-default-foreign-lineage", tenant_id="default", kind="cv",
         name="orphan-reference", uri="s3://b/source.pt", size_bytes=1,
@@ -695,12 +710,14 @@ def test_cross_tenant_source_and_pool_row_are_denied(ctx):
     assert svc.db.get(BaseModelORM, foreign_row.id) is not None
 
 
-def test_publication_routes_allow_regular_user_and_cross_tenant_http_404(ctx):
-    """PUT/DELETE need no platform role; tenant misses are ordinary 404 responses."""
+def test_publication_routes_bind_tenant_to_authenticated_claims(ctx):
+    """Ordinary users publish in their claim tenant; header swaps cannot cross it."""
     svc, mem = ctx
     model = _registry_model(svc)
     version = _registry_version(svc, model)
     _store(mem, version.file_path)
+    foreign_model = _registry_model(svc, name="foreign", tenant="acme")
+    foreign_version = _registry_version(svc, foreign_model)
     client = _publication_client(svc)
 
     response = client.put(
@@ -711,17 +728,59 @@ def test_publication_routes_allow_regular_user_and_cross_tenant_http_404(ctx):
     pool_id = response.json()["id"]
     assert response.json()["source_model_name"] == "demo"
 
-    foreign_put = client.put(
+    mismatch_put = client.put(
         f"/api/v1/model-versions/{version.id}/base-publication",
         headers={"X-Tenant-Id": "acme"}, json={},
     )
-    foreign_delete = client.delete(
+    mismatch_delete = client.delete(
         f"/api/v1/model-versions/{version.id}/base-publication",
         headers={"X-Tenant-Id": "acme"},
+    )
+    assert mismatch_put.status_code == 403
+    assert mismatch_delete.status_code == 403
+    assert client.get(
+        "/api/v1/base-model-pool", headers={"X-Tenant-Id": "acme"},
+    ).status_code == 403
+    assert client.get(
+        "/api/v1/base-models", headers={"X-Tenant-Id": "acme"},
+    ).status_code == 403
+    assert client.get(
+        "/api/v1/models/trainable-versions", headers={"X-Tenant-Id": "acme"},
+    ).status_code == 403
+    assert client.get("/api/v1/models/trainable-versions").status_code == 200
+
+    # A Hub-only label has no local stable-version lookup path. The service
+    # container deliberately has no Hub fallback for this operation.
+    hub_only = client.put(
+        "/api/v1/model-versions/hub-demo-v1/base-publication", json={},
+    )
+    assert hub_only.status_code == 404
+    assert client.delete(
+        "/api/v1/model-versions/hub-demo-v1/base-publication",
+    ).status_code == 404
+
+    # A foreign stable ID remains indistinguishable from a missing ID when it
+    # is requested without trying to override the authenticated tenant.
+    foreign_put = client.put(
+        f"/api/v1/model-versions/{foreign_version.id}/base-publication", json={},
+    )
+    foreign_delete = client.delete(
+        f"/api/v1/model-versions/{foreign_version.id}/base-publication",
     )
     assert foreign_put.status_code == 404
     assert foreign_delete.status_code == 404
     assert svc.get("default", pool_id) is not None
+
+    acme_claims = Claims(
+        subject="acme-user", issuer="nereidforge", tenant_id="acme", roles=["user"],
+    )
+    acme_client = _publication_client(svc, claims=acme_claims)
+    assert acme_client.put(
+        f"/api/v1/model-versions/{version.id}/base-publication", json={},
+    ).status_code == 404
+    assert acme_client.delete(
+        f"/api/v1/model-versions/{version.id}/base-publication",
+    ).status_code == 404
 
     assert client.delete(
         f"/api/v1/model-versions/{version.id}/base-publication",
@@ -732,6 +791,24 @@ def test_publication_routes_allow_regular_user_and_cross_tenant_http_404(ctx):
     assert repeated.status_code == 200
     assert repeated.json() == {"deleted": True}
     assert mem.s3_uri_to_filer_path(version.file_path) in mem.objects
+
+
+def test_publication_http_preserves_int64_size_as_a_decimal_string(ctx):
+    """The response model must not convert large string sizes back to JSON numbers."""
+    svc, mem = ctx
+    model = _registry_model(svc)
+    version = _registry_version(svc, model)
+    _store(mem, version.file_path)
+    version.size_bytes = 2**53
+    svc.db.commit()
+    client = _publication_client(svc)
+
+    response = client.put(
+        f"/api/v1/model-versions/{version.id}/base-publication", json={},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["size_bytes"] == str(2**53)
 
 
 def test_manual_pool_writes_still_require_platform_admin(ctx):
@@ -809,8 +886,16 @@ def test_publication_and_pool_routes_match_handwritten_openapi():
             for status in ("200", "400", "404", "409"):
                 assert status in operation["responses"]
 
-    for path in ("/base-model-pool", "/base-model-pool/{row_id}", "/base-models"):
+    for path in (
+        "/base-model-pool", "/base-model-pool/{row_id}", "/base-models",
+        "/models/trainable-versions",
+    ):
         assert path in handwritten["paths"]
     assert "get" in handwritten["paths"]["/base-model-pool"]
     assert "post" in handwritten["paths"]["/base-model-pool"]
     assert "delete" in handwritten["paths"]["/base-model-pool/{row_id}"]
+
+    trainable_generated = generated["paths"]["/api/v1/models/trainable-versions"]["get"]
+    trainable_manual = handwritten["paths"]["/models/trainable-versions"]["get"]
+    assert trainable_generated["operationId"] == "listTrainableModelVersions"
+    assert trainable_manual["operationId"] == trainable_generated["operationId"]

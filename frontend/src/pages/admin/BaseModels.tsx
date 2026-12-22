@@ -17,7 +17,7 @@ import { BaseModelPoolEntry } from '@nftypes/api';
 import PageHeader from '@components/PageHeader';
 import FilterSearchBar from '@components/FilterSearchBar';
 import { HelpButton } from '@components/HelpDrawer';
-import { formatDateTime } from '../../utils/format';
+import { formatBytes, formatDateTime } from '../../utils/format';
 
 // Tag colors for lifecycle statuses.
 const STATUS_COLORS: Record<string, string> = {
@@ -31,19 +31,6 @@ const SOURCE_COLORS: Record<string, string> = {
 const TASK_COLORS: Record<string, string> = {
   detection: 'blue', segmentation: 'green', classification: 'gold', llm: 'purple', vlm: 'magenta',
 };
-
-// Format byte counts for the size column.
-function formatBytes(bytes: number): string {
-  if (!bytes) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB'];
-  let v = bytes;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i += 1;
-  }
-  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
-}
 
 // Base-model pool management: upload cv checkpoints / llm model directories.
 const BaseModels: React.FC = () => {
@@ -200,7 +187,7 @@ const BaseModels: React.FC = () => {
       dataIndex: 'size_bytes',
       key: 'size_bytes',
       width: 110,
-      render: (v: number) => formatBytes(v),
+      render: (v: number | string) => formatBytes(v),
     },
     {
       title: t('pages.baseModels.source'),

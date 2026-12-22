@@ -54,7 +54,7 @@ interface TrainableVersion {
   task_type: string;
   trainable: boolean;
   checkpoint_uri: string;
-  size_bytes: number;
+  size_bytes: number | string;
 }
 
 // Control widgets used by the parameter panel: range sliders, numeric inputs,

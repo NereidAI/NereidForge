@@ -16,7 +16,7 @@ from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
 from app.clients.s3 import SeaweedFSClient
-from app.core.util import iso, new_id, page_bounds
+from app.core.util import iso, json_safe_int64 as _json_safe_int64, new_id, page_bounds
 from app.models.orm import BaseModel as BaseModelORM
 from app.models.orm import Model as ModelORM
 from app.models.orm import ModelVersion as ModelVersionORM
@@ -73,20 +73,6 @@ def _artifact_anchor(file_path: str, metadata: dict[str, Any]) -> str:
     if isinstance(metadata.get("artifact_capabilities"), list) and metadata.get("bundle_uri"):
         return str(metadata["bundle_uri"])
     return str(metadata.get("onnx_uri") or file_path or "")
-
-
-_JSON_SAFE_INTEGER_MAX = 2**53 - 1
-
-
-def _json_safe_int64(value: Any) -> int | str:
-    """_json_safe_int64 preserves int64 precision beyond JavaScript's safe range.
-
-    Small values remain JSON numbers for backward compatibility; larger values
-    become decimal strings that browser clients must parse as BigInt or treat
-    as opaque when formatting bytes.
-    """
-    number = int(value or 0)
-    return str(number) if abs(number) > _JSON_SAFE_INTEGER_MAX else number
 
 
 def _model_dict(m: ModelORM, versions: Optional[list[dict]] = None) -> dict[str, Any]:
@@ -633,7 +619,7 @@ class ModelService:
                     ModelVersionORM.model_id == m.id,
                     ModelVersionORM.tenant_id == tenant_id,
                 )
-            )
+            ).order_by(ModelVersionORM.id).with_for_update()
         ).all()) if m else []
         self._ensure_versions_not_live(versions)
         self._ensure_versions_not_published(tenant_id, versions)
@@ -753,7 +739,7 @@ class ModelService:
                     "trainable": bool(checkpoint),
                     "checkpoint_uri": checkpoint,
                     "arch": arch,
-                    "size_bytes": int(v.size_bytes or 0),
+                    "size_bytes": _json_safe_int64(v.size_bytes),
                     "created_at": iso(v.created_at),
                 })
         # Version labels are now job ids (not chronologically sortable), so
@@ -1204,7 +1190,7 @@ class ModelService:
                     ModelVersionORM.tenant_id == tenant_id,
                     ModelVersionORM.version == version,
                 )
-            )
+            ).with_for_update()
         )
         if not v:
             return False

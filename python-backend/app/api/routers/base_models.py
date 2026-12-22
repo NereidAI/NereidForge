@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
@@ -22,6 +22,8 @@ from app.api.helpers import (
     get_svc,
     not_found,
     require_platform_admin,
+    tenant_id,
+    username,
 )
 from app.core.util import paginate
 from app.services import Services
@@ -37,7 +39,7 @@ class BaseModelPoolEntryResponse(BaseModel):
     kind: str
     name: str
     uri: str
-    size_bytes: int = 0
+    size_bytes: int | str = 0
     framework: str = "pytorch"
     task: str = "detection"
     status: str = "develop"
@@ -91,20 +93,22 @@ _POOL_WRITE_RESPONSES = {
 @router.get(
     "/base-model-pool",
     response_model=BaseModelPoolListResponse,
+    responses={
+        403: {"model": BaseModelPoolErrorResponse, "description": "Tenant header mismatch"},
+    },
     summary="List training base-model pool entries",
     operation_id="listBaseModelPool",
 )
 async def list_pool(
-    request: Request,
     kind: str = "",
     source: str = "",
     search: str = "",
     page: int = 1,
     page_size: int = 20,
+    tenant: str = Depends(tenant_id),
     svc: Services = Depends(get_svc),
 ):
     """List pool rows newest first, filtered by kind, source, and name search."""
-    tenant = request.headers.get("X-Tenant-Id", "default")
     items, total = svc.base_model.list_paged(
         tenant, kind, search, page, page_size, source,
     )
@@ -120,7 +124,6 @@ async def list_pool(
     dependencies=[Depends(require_platform_admin)],
 )
 async def upload_pool(
-    request: Request,
     kind: str = Form(...),
     name: str = Form(""),
     framework: str = Form(""),
@@ -128,6 +131,8 @@ async def upload_pool(
     status: str = Form("develop"),
     description: str = Form(""),
     files: list[UploadFile] = File(...),
+    tenant: str = Depends(tenant_id),
+    user: str = Depends(username),
     svc: Services = Depends(get_svc),
 ):
     """Upload managed bytes to ``cv/`` or ``llm/`` and upsert their pool rows.
@@ -145,8 +150,6 @@ async def upload_pool(
         BaseModelError,
     )
 
-    tenant = request.headers.get("X-Tenant-Id", "default")
-    user = request.headers.get("X-Username", "anonymous")
     if not files:
         raise error(400, "at least one file is required")
     if status not in STATUSES:
@@ -211,8 +214,8 @@ async def upload_pool(
     dependencies=[Depends(require_platform_admin)],
 )
 async def delete_pool(
-    request: Request,
     row_id: str,
+    tenant: str = Depends(tenant_id),
     svc: Services = Depends(get_svc),
 ):
     """Delete a pool row and, for manual rows, its managed S3 objects.
@@ -221,7 +224,6 @@ async def delete_pool(
     reference. Ordinary users should use the version-scoped unpublish route,
     which performs the same reference removal with tenant-level source checks.
     """
-    tenant = request.headers.get("X-Tenant-Id", "default")
     deleted = await run_in_threadpool(svc.base_model.delete, tenant, row_id)
     if not deleted:
         raise not_found()

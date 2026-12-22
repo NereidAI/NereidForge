@@ -648,8 +648,9 @@ paths:
         model-version ID. Only ready or deployed tenant-local versions with
         supported S3 artifacts are accepted. Publication stores the existing
         checkpoint or HuggingFace directory URI; it never copies artifact bytes.
-        Ordinary authenticated tenant users may call this operation. Omitted
-        status or description values preserve the existing publication metadata.
+        Ordinary authenticated users may call this operation only in the tenant
+        bound to their token; a conflicting X-Tenant-Id header is rejected.
+        Omitted status or description values preserve existing metadata.
       operationId: publishModelVersionToBasePool
       security:
         - bearerAuth: []
@@ -679,7 +680,7 @@ paths:
         '401':
           $ref: '#/components/responses/UnauthorizedError'
         '403':
-          description: Selected-tenant access denied by platform policy
+          description: Tenant header does not match the authenticated tenant
           content:
             application/json:
               schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
@@ -705,8 +706,9 @@ paths:
         Remove only the tenant-scoped pool reference. Registry metadata, S3
         checkpoints, and HuggingFace model directories are preserved. Repeating
         DELETE for a valid version that is already unpublished returns 200.
-        The source version and parent model are checked in the selected tenant
-        before the pool row is accessed.
+        The source version and parent model are checked in the authenticated
+        tenant before the pool row is accessed. A conflicting X-Tenant-Id header
+        is rejected.
       operationId: unpublishModelVersionFromBasePool
       security:
         - bearerAuth: []
@@ -731,7 +733,7 @@ paths:
         '401':
           $ref: '#/components/responses/UnauthorizedError'
         '403':
-          description: Selected-tenant access denied by platform policy
+          description: Tenant header does not match the authenticated tenant
           content:
             application/json:
               schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
@@ -756,9 +758,10 @@ paths:
       tags: [baseModels]
       summary: List training base-model pool entries
       description: >-
-        Return the selected tenant's managed uploads, S3-reconciled rows, and
-        published Model Registry references. All authenticated tenant users
-        may list and select these entries for training.
+        Return the authenticated tenant's managed uploads, S3-reconciled rows,
+        and published Model Registry references. All authenticated tenant users
+        may list and select these entries for training. A conflicting
+        X-Tenant-Id header is rejected.
       operationId: listBaseModelPool
       security:
         - bearerAuth: []
@@ -794,6 +797,11 @@ paths:
               schema: { $ref: '#/components/schemas/BaseModelPoolListResponse' }
         '401':
           $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: X-Tenant-Id does not match the authenticated tenant
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseModelPoolErrorResponse' }
     post:
       tags: [baseModels]
       summary: Upload manual CV checkpoints or an LLM model directory
@@ -904,10 +912,11 @@ paths:
       tags: [baseModels, training]
       summary: List LLM base-model options for training
       description: >-
-        Merge legacy S3-discovered HuggingFace directories with the selected
-        tenant's LLM/VLM pool entries, including published registry references.
-        Entries are deduplicated by normalized URI and name. The training form
-        also accepts an arbitrary operator-entered S3 URI directly.
+        Merge legacy S3-discovered HuggingFace directories with the
+        authenticated tenant's LLM/VLM pool entries, including published
+        registry references. Entries are deduplicated by normalized URI and
+        name. The training form also accepts an arbitrary operator-entered S3
+        URI directly. A conflicting X-Tenant-Id header is rejected.
       operationId: listTrainingBaseModelOptions
       security:
         - bearerAuth: []
@@ -921,6 +930,11 @@ paths:
               schema: { $ref: '#/components/schemas/TrainingBaseModelListResponse' }
         '401':
           $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: X-Tenant-Id does not match the authenticated tenant
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemErrorResponse' }
 
   /models:
     get:
@@ -952,6 +966,38 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ModelPage' }
+
+  /models/trainable-versions:
+    get:
+      tags: [models, training]
+      summary: List registry versions usable as continued-training bases
+      description: >-
+        Return the authenticated tenant's versions with a resolved trainable
+        S3 checkpoint. ONNX-only and other unsupported artifacts remain listed
+        with `trainable: false` and an empty `checkpoint_uri`. A conflicting
+        X-Tenant-Id header is rejected.
+      operationId: listTrainableModelVersions
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - name: task_type
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Trainable-version candidates; items is always an array
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TrainableVersionListResponse' }
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Tenant header does not match the authenticated tenant
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelDeleteErrorResponse' }
 
   /models/deployments:
     get:
@@ -1759,7 +1805,10 @@ components:
       name: X-Tenant-Id
       in: header
       required: false
-      description: Tenant identifier; omission selects the default tenant
+      description: >-
+        Optional tenant hint; omission uses the authenticated claims/default.
+        Base-model pool and publication operations require this value to match
+        the authenticated tenant when supplied.
       schema: { type: string, default: default }
     JobId:
       name: job_id
@@ -2491,7 +2540,7 @@ components:
                   required: [node, count]
                   properties:
                     node: { type: string, example: gpu-node-a }
-                    count: { type: integer, minimum: 0, description: Node allocatable, not currently free, device count }
+                    count: { type: integer, minimum: 0, description: 'Allocatable device count on this node, not the currently free count' }
                     gpu_model: { type: string, example: NVIDIA RTX 3060 }
         rpc_workers:
           type: array
@@ -2712,6 +2761,41 @@ components:
           type: string
           description: Training-pool notes, independent of the registry version description
 
+    TrainableVersionItem:
+      type: object
+      required: [model_id, model_name, version, task_type, trainable, checkpoint_uri, arch, size_bytes]
+      properties:
+        model_id: { type: string, description: Stable local parent-model ID }
+        model_name: { type: string }
+        version: { type: string, description: Registry version label }
+        task_type: { type: string }
+        trainable:
+          type: boolean
+          description: Whether a supported .pt/.pth checkpoint was resolved for continued training
+        checkpoint_uri:
+          type: string
+          description: Resolved S3 checkpoint URI; empty when trainable is false
+        arch:
+          type: string
+          description: Recorded model architecture, required for classification training
+        size_bytes:
+          description: >-
+            Values up to JavaScript's safe integer limit are JSON numbers;
+            larger int64 values are decimal strings to avoid precision loss.
+          oneOf:
+            - { type: integer, format: int64, minimum: 0 }
+            - { type: string, pattern: '^[0-9]+$' }
+        created_at: { type: string, format: date-time, nullable: true }
+
+    TrainableVersionListResponse:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/TrainableVersionItem' }
+        total: { type: integer, minimum: 0 }
+
     BaseModelPoolEntry:
       type: object
       required: [id, kind, name, uri, source]
@@ -2724,7 +2808,13 @@ components:
         uri:
           type: string
           description: Existing managed S3 checkpoint/directory or the registry artifact URI
-        size_bytes: { type: integer, format: int64, minimum: 0 }
+        size_bytes:
+          description: >-
+            Values up to JavaScript's safe integer limit are JSON numbers;
+            larger int64 values are decimal strings to avoid precision loss.
+          oneOf:
+            - { type: integer, format: int64, minimum: 0 }
+            - { type: string, pattern: '^[0-9]+$' }
         framework: { type: string, enum: [pytorch, tensorflow, onnx] }
         task: { type: string, enum: [detection, segmentation, classification, llm, vlm] }
         status: { type: string, enum: [original, develop, production] }
