@@ -92,9 +92,26 @@ labelstudio:
 
 storage:
   backend: "seaweedfs"
-  # Per-request dataset upload limits; NEREIDFORGE_STORAGE_UPLOAD_MAX_* overrides them.
+  # Dataset/archive safety limits; NEREIDFORGE_STORAGE_UPLOAD_MAX_* overrides them.
   upload_max_files: 200
   upload_max_bytes: 1073741824
+  # Model-version bundles may contain more files; archive bytes stay capped above.
+  model_upload_max_files: 1000
+  # Remote Hub/S3 imports stream weights sequentially; this total budget is
+  # intentionally separate from the 1 GiB browser archive-expansion limit.
+  model_import_max_bytes: 274877906944
+  # Administrator-approved direct NFS model roots. Empty disables NFS import.
+  # id: public alias matching [a-z][a-z0-9-]*; server/export: predictor NFS
+  # source; mount_path: read-only API/Worker mount; tenants: allowed ids or ["*"].
+  # Example:
+  # model_nfs_roots:
+  #   - id: models
+  #     label: Shared model library
+  #     server: nfs.example.com
+  #     export: /exports/models
+  #     mount_path: /mnt/nfs/models
+  #     tenants: ["*"]
+  model_nfs_roots: []
   # Required operator credentials; inject through NEREIDFORGE_STORAGE_S3_*.
   s3_access_key: ""
   s3_secret_key: ""
@@ -108,18 +125,23 @@ serving:
   # the KF UI KServe Endpoints page (models-web-app scopes by user ns).
   namespace: "nereidforge"
   download_url_base: "http://seaweedfs-s3.nereidforge.svc.cluster.local:8333"
+  model_s3_secret_name: "seaweedfs-s3-credentials"
+  model_s3_access_key_key: "accessKey"
+  model_s3_secret_key_key: "secretKey"
   runtime_images:
     openvino: "openvino/model_server:latest"
     openvino_xpu: "ghcr.io/nereidai/inference-model-server-openvino-xpu:0.0.0-dev"
     triton: "nvcr.io/nvidia/tritonserver:26.01-py3"
     torch: "pytorch/pytorch:2.1.2-cuda12.1-cudnn8-runtime"
-    huggingface: "docker.io/huggingface/text-generation-inference:latest"
+    vllm: "vllm/vllm-openai:v0.20.0"
+    llama_cpp_rpc: "ghcr.io/nereidai/inference-model-server-llama-cpp:0.0.0-dev"
   triton_config_pbtxt: |
     name: "model"
     platform: "onnxruntime_onnx"
     max_batch_size: 0
     default_model_filename: "model.onnx"
   serving_port: 8080
+  llm_rollout_timeout_minutes: 120
   ingress_class: "traefik"
   domain_suffix: "inference"
   # Root domain appended to <model>-<ver>.inference to build the Traefik

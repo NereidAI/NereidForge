@@ -122,6 +122,17 @@ class CombinedInstallerStaticTest(unittest.TestCase):
                 self.assertNotIn('accessKey: "nereidforge"', text)
                 self.assertNotIn('secretKey: "nereidforge"', text)
 
+    def test_production_overlay_uses_the_rendered_seaweedfs_service_names(self):
+        """The SeaweedFS chart exposes -s3 and -filer, not a bare seaweedfs Service."""
+        text = (ROOT / "values-prod.yaml").read_text()
+        self.assertIn(
+            "download_url_base: http://seaweedfs-s3.nereidforge.svc.cluster.local:8333",
+            text,
+        )
+        self.assertIn("s3_endpoint: http://seaweedfs-s3.nereidforge:8333", text)
+        self.assertIn("endpoint: http://seaweedfs-filer.nereidforge:8888", text)
+        self.assertNotIn("http://seaweedfs.nereidforge", text)
+
     def test_nf_scripts_do_not_pass_s3_secrets_through_helm_set(self):
         backend = (ROOT / "scripts/40_nereidforge/app.sh").read_text()
         ml_backend = (ROOT / "scripts/40_nereidforge/ml-backend.sh").read_text()

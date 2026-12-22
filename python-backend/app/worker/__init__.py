@@ -15,7 +15,11 @@ import csv
 import io
 import json
 import logging
+import os
+import socket
+import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -43,6 +47,11 @@ from app.services.project import ProjectService
 logger = logging.getLogger("nereidforge.worker")
 
 TRAINING_WINDOW = timedelta(minutes=20)
+# A dead Worker is recovered after this many seconds without a heartbeat. The
+# interval is deliberately much shorter so long KFP/download waits remain live.
+ASYNC_TASK_LEASE_TIMEOUT_SECONDS = 900.0
+ASYNC_TASK_HEARTBEAT_INTERVAL_SECONDS = 60.0
+ASYNC_TASK_RECOVERY_INTERVAL_SECONDS = 30.0
 METRICS_PATHS = {
     "training": ("models", "{id}.metrics.json", "{id}/{id}.metrics.json"),
     "notebook": ("models", "{id}.metrics.json", "{id}/{id}.metrics.json"),
@@ -52,6 +61,53 @@ METRICS_PATHS = {
 
 # job.config accelerator label -> device family recorded in MR metadata.
 _ACCELERATOR_HARDWARE = {"intel": "xpu", "nvidia": "cuda", "amd": "rocm"}
+
+
+class _AsyncTaskHeartbeat:
+    """Renew one task lease from a daemon thread during blocking work.
+
+    KFP waits and large S3 transfers can run for minutes without calling task
+    progress. Each heartbeat therefore uses a short-lived database session so
+    it never shares the Worker's long-lived ORM transaction or connection.
+    """
+
+    def __init__(self, task_id: str, owner: str) -> None:
+        """Bind the heartbeat to one claimed task and its unique Worker owner."""
+        self.task_id = task_id
+        self.owner = owner
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        """Start periodic renewal; repeated calls are intentionally ignored."""
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"async-task-heartbeat-{self.task_id}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Wake and join the heartbeat thread after the task reaches a boundary."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+    def _run(self) -> None:
+        """Renew until stopped, logging transient database errors without exiting."""
+        while not self._stop.wait(ASYNC_TASK_HEARTBEAT_INTERVAL_SECONDS):
+            session = SessionLocal()
+            try:
+                dataset = DatasetService(session, s3=None)  # type: ignore[arg-type]
+                dataset.heartbeat_async_task(self.task_id, self.owner)
+            except Exception as exc:  # noqa: BLE001 - heartbeat must not kill task
+                logger.warning("async task %s heartbeat failed: %s", self.task_id, exc)
+                session.rollback()
+            finally:
+                session.close()
 
 
 def _trained_hardware(metrics: dict[str, Any], job: Job) -> str:
@@ -80,6 +136,8 @@ class Worker:
             scope="storage.s3",
         )
         self.poll_interval = max(1, config.worker.poll_interval or 3)
+        self.worker_id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:12]}"
+        self._last_task_recovery = 0.0
         self.db: Optional[Session] = None
         self.kfp = KFPClient(kfp_config_fn(self._db()))
         self.s3 = s3_client()
@@ -108,9 +166,22 @@ class Worker:
     # -- session helpers ----------------------------------------------------
 
     def _db(self) -> Session:
-        if self.db is None or not self.db.is_active:
+        """Return the one session shared by the Worker's database services.
+
+        Replacing an inactive session here would leave ``dataset``/``models``
+        holding the failed session while ``self.db`` pointed elsewhere. Roll
+        back and reuse the same object so every service observes the recovery.
+        """
+        if self.db is None:
             self.db = SessionLocal()
+        elif not self.db.is_active:
+            self.db.rollback()
         return self.db
+
+    def _rollback_db(self) -> None:
+        """Roll back the shared session before touching ORM task objects again."""
+        if self.db is not None:
+            self.db.rollback()
 
     def _trainer_cfg(self):
         def _read() -> tuple[str, str, str, str, str, str, str]:
@@ -145,20 +216,24 @@ class Worker:
             except Exception as e:  # noqa: BLE001
                 logger.exception("worker cycle failed: %s", e)
                 try:
-                    if self.db is not None and self.db.is_active:
-                        self.db.rollback()
+                    self._rollback_db()
                 except Exception:  # noqa: BLE001
                     pass
             self._close_db()
             time.sleep(self.poll_interval)
 
     def _close_db(self) -> None:
+        """Release the current transaction without changing session identity.
+
+        The service objects retain references to this session. Closing and
+        clearing ``self.db`` would silently split Worker state across sessions;
+        SQLAlchemy permits the same closed session to begin the next cycle.
+        """
         if self.db is not None:
             try:
                 self.db.close()
             except Exception:
                 pass
-            self.db = None
 
     # -- jobs reconciliation ------------------------------------------------
 
@@ -1049,29 +1124,79 @@ class Worker:
     # -- async tasks --------------------------------------------------------
 
     def process_async_tasks(self) -> None:
-        """Process pending async tasks (import / preannotate / batch_accept)."""
+        """Claim and process pending tasks, then recover expired worker leases."""
         db = self._db()
+        self._recover_expired_async_tasks()
         rows = db.scalars(
             select(AsyncTask).where(AsyncTask.status == "pending").order_by(AsyncTask.created_at).limit(5)
         ).all()
         for task in rows:
+            if not self.dataset.claim_async_task(task.id, self.worker_id):
+                # Another replica won the conditional claim, or the user
+                # cancelled between the pending query and the UPDATE.
+                continue
+            db.refresh(task)
+            heartbeat = _AsyncTaskHeartbeat(task.id, self.worker_id)
+            heartbeat.start()
+            task_id = task.id
+            task_type = task.type
+            task_params = dict(task.params or {})
             try:
-                self.process_async_task(task)
-            except AsyncTaskCancelled:
-                # User pressed stop: control_async_task already marked it
-                # "cancelled"; leave it as-is (do not record as failed).
-                logger.info("async task %s stopped by user", task.id)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("async task %s failed: %s", task.id, e)
-                if task.type == "model_deploy":
-                    # Surface the reason on the model version too (red tag in
-                    # the UI); fail_async_task records it on the task itself.
-                    self._deploy_model_failure(task, task.params or {}, e)
-                elif task.type == "model_undeploy":
-                    self._undeploy_model_failure(task, task.params or {}, e)
-                elif task.type == "model_package":
-                    self._record_package_failure(task, e)
-                self.dataset.fail_async_task(task.id, str(e))
+                try:
+                    self.process_async_task(task)
+                except AsyncTaskCancelled:
+                    # User pressed stop: control_async_task already marked it
+                    # "cancelled"; leave it as-is (do not record as failed).
+                    logger.info("async task %s stopped by user", task_id)
+                except Exception as e:  # noqa: BLE001
+                    # A failed ORM flush expires/inactivates the session. Roll
+                    # back before reading task attributes or recording failure;
+                    # otherwise PendingRollbackError replaces the real error and
+                    # leaves the task stuck at its last progress update forever.
+                    self._rollback_db()
+                    logger.warning("async task %s failed: %s", task_id, e)
+                    if task_type == "model_deploy":
+                        # Surface the reason on the model version too (red tag in
+                        # the UI); fail_async_task records it on the task itself.
+                        self._deploy_model_failure(task, task_params, e)
+                    elif task_type == "model_undeploy":
+                        self._undeploy_model_failure(task, task_params, e)
+                    elif task_type == "model_package":
+                        self._record_package_failure(task, e)
+                    self.dataset.fail_async_task(task_id, str(e))
+            finally:
+                heartbeat.stop()
+
+    def _recover_expired_async_tasks(self) -> None:
+        """Fail orphaned processing tasks and release model deployment locks.
+
+        Recovery is rate-limited per Worker and safe to run from every replica
+        because the task service conditionally claims each stale row. Tasks are
+        never rerun automatically: external side effects may already exist.
+        """
+        now = time.monotonic()
+        if now - self._last_task_recovery < ASYNC_TASK_RECOVERY_INTERVAL_SECONDS:
+            return
+        self._last_task_recovery = now
+        expired = self.dataset.recover_expired_async_tasks(
+            ASYNC_TASK_LEASE_TIMEOUT_SECONDS
+        )
+        for item in expired:
+            task_id = str(item["id"])
+            task_type = str(item["type"])
+            params = item.get("params") or {}
+            message = str(item.get("error_message") or "worker lease expired")
+            logger.warning("async task %s recovered as failed: %s", task_id, message)
+            if task_type not in ("model_deploy", "model_undeploy"):
+                continue
+            task = self._db().get(AsyncTask, task_id)
+            if task is None:
+                continue
+            error = RuntimeError(message)
+            if task_type == "model_deploy":
+                self._deploy_model_failure(task, params, error)
+            else:
+                self._undeploy_model_failure(task, params, error)
 
     def sync_ml_backend_status(self) -> None:
         """Poll ml-backend health endpoints and update DB status."""
@@ -1113,6 +1238,8 @@ class Worker:
             self._run_preannotate(task, params)
         elif task.type == "batch_accept":
             self._run_batch_accept(task, params)
+        elif task.type == "model_import":
+            self._import_model(task, params)
         elif task.type == "model_deploy":
             self._deploy_model(task, params)
         elif task.type == "model_undeploy":
@@ -1213,6 +1340,209 @@ class Worker:
         row = self._db().get(AsyncTask, task_id)
         return bool(row and row.status == "cancelled")
 
+    def _nfs_roots(self):
+        """Read committed administrator NFS roots in a fresh database session.
+
+        The Worker's long-lived service objects can survive across task cycles;
+        reusing an identity-mapped config row could miss a settings save from the
+        API. This short read session is closed before filesystem validation.
+        """
+        from app.services.model_import import configured_nfs_roots
+
+        session = SessionLocal()
+        try:
+            system_config = AdminService(session).get_system_config()
+        finally:
+            session.close()
+        return configured_nfs_roots(system_config)
+
+    def _import_model(self, task: AsyncTask, params: dict) -> None:
+        """Import one Hub/S3 bundle or register an approved NFS directory in place.
+
+        Hub/S3 versions are created only after every selected file has been
+        downloaded, size/digest checked, and uploaded. Their previous S3 prefix
+        is never deleted; cleanup is limited to objects written by this failed
+        task's unique prefix. NFS imports revalidate the inventory and create
+        metadata only, never copying or deleting the authoritative model files.
+        """
+        import tempfile
+
+        from app.services.model_import import (
+            SOURCE_NFS,
+            SOURCE_S3,
+            decrypt_source_token,
+            download_import_file,
+            import_artifact_layout,
+            list_import_snapshot,
+            parse_nfs_uri,
+        )
+        from app.services.model_upload import prepare_artifact_manifest
+
+        tenant = str(params.get("tenant", "default"))
+        model_id = str(params["model_id"])
+        model_name = str(params.get("model_name", ""))
+        version = str(params["version"])
+        source = str(params["source"])
+        repo_id = str(params.get("repo_id", ""))
+        resolved_revision = str(params.get("resolved_revision", ""))
+        requested_revision = str(params.get("requested_revision", ""))
+        revision = resolved_revision or requested_revision
+        source_uri = str(params.get("source_uri", ""))
+        bundle_uri = str(params["bundle_uri"])
+        description = str(params.get("description", ""))
+        created_by = str(params.get("created_by", task.created_by or ""))
+        metadata = dict(params.get("metadata") or {})
+        metadata["primary_file"] = str(params.get("primary_file", ""))
+        metadata["artifact_format"] = str(params.get("artifact_format", ""))
+
+        # The encrypted handoff exists only for this worker invocation. Task
+        # APIs mask it while active, and every terminal transition removes it.
+        encrypted_token = str(params.get("source_token_encrypted", "") or "")
+        token = decrypt_source_token(encrypted_token) if source != SOURCE_NFS else ""
+
+        self.dataset.set_async_task_progress(task.id, 8, "processing")
+        nfs_roots = self._nfs_roots() if source == SOURCE_NFS else None
+        snapshot = list_import_snapshot(
+            source=source,
+            repo_id=repo_id,
+            revision=revision,
+            source_uri=source_uri,
+            token=token,
+            s3=self.s3,
+            tenant=tenant,
+            nfs_roots=nfs_roots,
+        )
+        prepared = prepare_artifact_manifest(
+            ((item.path, item.size) for item in snapshot.files),
+            metadata,
+            layout=import_artifact_layout(source),
+        )
+        by_path = {item.path: item for item in snapshot.files}
+        nfs_source = (
+            parse_nfs_uri(source_uri, tenant, nfs_roots)
+            if source == SOURCE_NFS else None
+        )
+        if source != SOURCE_NFS and not bundle_uri.startswith("s3://"):
+            raise ValueError("model import bundle URI must use s3://")
+        bucket = ""
+        if source != SOURCE_NFS:
+            bucket, _, bundle_key = bundle_uri[len("s3://"):].partition("/")
+            bundle_key = bundle_key.rstrip("/")
+            expected_bundle_key = f"models/{model_id}/imports/{task.id}"
+            if (
+                bucket != (config.storage.bucket or "nereidforge")
+                or bundle_key != expected_bundle_key
+            ):
+                # Never infer a recursive delete from an arbitrary/tampered task URI.
+                raise ValueError("model import bundle prefix does not match task ownership")
+        if source == SOURCE_NFS:
+            # Re-stat the tree at execution time, but never open or copy model
+            # bytes. Registration is immediate and cancellation is honored at
+            # this boundary; the NFS directory is never deleted on failure.
+            if self._task_cancelled(task.id):
+                raise AsyncTaskCancelled("cancelled before registering NFS model")
+            self.dataset.set_async_task_progress(task.id, 90, "processing")
+        else:
+            imported_bytes = 0
+            byte_budget = int(config.storage.model_import_max_bytes)
+            try:
+                with tempfile.TemporaryDirectory(prefix="nf-model-import-") as temporary:
+                    for index, artifact in enumerate(prepared.files):
+                        if self._task_cancelled(task.id):
+                            raise AsyncTaskCancelled("cancelled before importing next model file")
+                        remote = by_path.get(artifact.relative_path)
+                        if remote is None:
+                            raise ValueError(
+                                f"repository file disappeared during import: {artifact.relative_path}"
+                            )
+                        destination = f"{temporary}/payload"
+                        actual_size = download_import_file(
+                            remote,
+                            source=source,
+                            repo_id=repo_id,
+                            revision=revision,
+                            token=token,
+                            destination=destination,
+                            s3=self.s3,
+                            max_bytes=byte_budget - imported_bytes,
+                        )
+                        imported_bytes += actual_size
+                        filer = f"/buckets/{bucket}/{bundle_key}/{artifact.relative_path}"
+                        with open(destination, "rb") as stream:
+                            self.s3.upload_fileobj(filer, stream)
+                        progress = 10 + int(80 * (index + 1) / max(1, len(prepared.files)))
+                        if index == 0 or progress % 5 == 0 or index + 1 == len(prepared.files):
+                            self.dataset.set_async_task_progress(
+                                task.id, min(90, progress), "processing",
+                            )
+            except Exception:
+                # The task id owns this prefix. Removing the whole prefix also
+                # cleans objects left by an earlier failed retry, but cannot touch
+                # the previous version directory or another model revision.
+                try:
+                    self.s3.delete_prefix(bundle_uri)
+                except Exception:  # noqa: BLE001 - preserve the original import error
+                    logger.warning(
+                        "model_import %s: failed to remove partial bundle %s",
+                        task.id, bundle_uri,
+                    )
+                raise
+
+        file_path = (
+            nfs_source.uri(prepared.primary_path)
+            if nfs_source is not None
+            else bundle_uri + prepared.primary_path
+        )
+        metadata.update({
+            "artifact_format": prepared.format_id,
+            "artifact_layout": prepared.layout,
+            "artifact_capabilities": prepared.capabilities,
+            "artifact_file_count": len(prepared.files),
+            "bundle_uri": bundle_uri,
+            "primary_file": prepared.primary_path,
+            "import_source": {
+                "type": source,
+                "repo_id": repo_id,
+                "requested_revision": requested_revision,
+                "resolved_revision": snapshot.resolved_revision,
+                "source_uri": source_uri if source in (SOURCE_S3, SOURCE_NFS) else "",
+            },
+        })
+        # Registration is deliberately outside download cleanup: once the DB
+        # upsert may have committed, deleting the bundle could strand a live
+        # version row. A registration failure leaves the task-owned objects for
+        # a safe retry instead.
+        v = self.models.create_version(
+            tenant,
+            model_id,
+            version,
+            description,
+            file_path,
+            prepared.size_bytes,
+            metadata,
+            created_by,
+        )
+
+        try:
+            self.models.register_to_hub(
+                model_name,
+                file_path,
+                version,
+                str(metadata.get("model_format_version", "1")),
+                metadata,
+            )
+        except Exception as exc:  # noqa: BLE001 - Hub registration is best effort
+            logger.warning("hub register failed for %s/%s: %s", model_name, version, exc)
+        self.dataset.merge_async_task_params(task.id, {
+            "resolved_revision": snapshot.resolved_revision,
+            "bundle_uri": bundle_uri,
+            "primary_file": prepared.primary_path,
+            "version_id": v.get("id", ""),
+        })
+        # The terminal dataset transition removes encrypted credentials; there
+        # is no separate parameter-mutation API and no token-bearing retry flow.
+        self.dataset.complete_async_task(task.id)
+
     def _deploy_model(self, task: AsyncTask, params: dict) -> None:
         """Run one async model deployment: ONNX conversion then KServe rollout.
 
@@ -1221,8 +1551,24 @@ class Worker:
         an async task instead of blocking the HTTP request. Cancellation is
         checked at every stage boundary so undeploy can stop a queued deploy.
         """
-        from app.clients.k8s import InferenceServiceSpec, K8sService
-        from app.services.model_format import detect_family, is_convertible
+        from app.clients.k8s import (
+            InferenceServiceSpec,
+            K8sService,
+            llm_rollout_timeout_minutes,
+        )
+        from app.services.model_format import (
+            FORMAT_GGUF,
+            FORMAT_HUGGINGFACE,
+            detect_family,
+            is_convertible,
+            normalize_artifact_relative_path,
+            validate_huggingface_bundle_files,
+        )
+        from app.services.serving import (
+            is_llama_cpp_runtime,
+            is_llm_runtime,
+            normalize_rpc_endpoints,
+        )
 
         tenant = str(params.get("tenant", "default"))
         model_id = str(params["model_id"])
@@ -1234,11 +1580,39 @@ class Worker:
         domain = str(params.get("domain", ""))
         ingress_class = str(params.get("ingress_class", "traefik"))
         model_uri = str(params["model_uri"])
+        nfs_uri = str(params.get("nfs_uri", "") or "")
+        nfs_source = None
+        nfs_roots = self._nfs_roots() if nfs_uri else None
+        if nfs_uri:
+            from app.services.model_import import parse_nfs_uri
+
+            nfs_source = parse_nfs_uri(nfs_uri, tenant, nfs_roots)
+            model_uri = nfs_source.uri()
+        artifact_format = str(params.get("artifact_format", "") or "")
+        is_llm = (
+            artifact_format in (FORMAT_HUGGINGFACE, FORMAT_GGUF)
+            or is_llm_runtime(runtime_type)
+        )
+        # KFP has already waited for the new revision. Use the same configured
+        # LLM allowance as an upper bound for the independent readiness gate,
+        # not a fixed two minutes that can contradict a large-model rollout.
+        post_deploy_verify_timeout = (
+            llm_rollout_timeout_minutes() * 60 if is_llm else 120
+        )
 
         k8s = K8sService(ns)
 
         # Stage 1: transparent conversion to ONNX for convertible artifacts.
-        if is_convertible(model_uri.rstrip("/").lower()):
+        # HF weight shards often end in .bin, but the version points at the
+        # directory root and must never enter the generic ONNX exporter.
+        if nfs_source is not None and not is_llm and is_convertible(
+            str(params.get("primary_file", "") or model_uri).lower()
+        ):
+            raise ValueError(
+                "direct NFS deployment cannot convert .pt checkpoints to ONNX; "
+                "use a ready ONNX/OpenVINO artifact or import the checkpoint to S3"
+            )
+        if nfs_source is None and not is_llm and is_convertible(model_uri.rstrip("/").lower()):
             self.dataset.set_async_task_progress(task.id, 10, "processing")
             if self._task_cancelled(task.id):
                 raise AsyncTaskCancelled("cancelled before conversion")
@@ -1268,19 +1642,117 @@ class Worker:
             if self._task_cancelled(task.id):
                 raise AsyncTaskCancelled("cancelled after conversion")
 
+        if nfs_source is not None and not is_llm:
+            # Non-LLM deployment does not need a full LIST for downloads, but
+            # it must fail before KFP when the registered primary/IR pair has
+            # disappeared or the tenant's root authorization was revoked.
+            from app.services.model_format import ir_companion_bin
+            from app.services.model_import import resolve_nfs_file
+
+            primary = normalize_artifact_relative_path(
+                str(params.get("primary_file", "") or "")
+            )
+            resolve_nfs_file(nfs_source, primary)
+            companion = ir_companion_bin(primary)
+            if companion:
+                resolve_nfs_file(nfs_source, companion)
+
         # Stage 2: create InferenceService + Traefik IngressRoute via KFP and
         # wait for KServe to report the predictor ready.
         self.dataset.set_async_task_progress(task.id, 50, "processing")
+        model_files: list[str] = []
+        model_file_sizes: dict[str, int] = {}
+        model_size_bytes = 0
+        rpc_servers = normalize_rpc_endpoints(
+            params.get("rpc_servers") or [],
+            required=is_llama_cpp_runtime(runtime_type),
+        ) if is_llm else []
+        if is_llm:
+            # Predictors sign individual GETs with the existing namespace Secret
+            # but have no List permission, so the authenticated worker expands
+            # the directory prefix into exact relative object paths and sizes
+            # before submitting KFP. Storage failures propagate: an empty listing
+            # must not be mistaken for a valid empty model directory.
+            if nfs_source is not None:
+                from app.services.model_import import SOURCE_NFS, list_import_snapshot
+
+                snapshot = list_import_snapshot(
+                    source=SOURCE_NFS,
+                    source_uri=model_uri,
+                    tenant=tenant,
+                    nfs_roots=nfs_roots,
+                )
+                objects = [
+                    {"name": item.path, "size": item.size}
+                    for item in snapshot.files
+                ]
+            else:
+                objects = self.s3.list_files_in_dir(model_uri)
+            if artifact_format == FORMAT_GGUF:
+                primary = str(params.get("primary_file", "") or "").strip()
+                if not primary and model_uri.lower().endswith(".gguf"):
+                    primary = model_uri.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+                try:
+                    primary = normalize_artifact_relative_path(primary)
+                except ValueError as exc:
+                    raise ValueError(f"invalid GGUF primary_file: {exc}") from exc
+                if not primary.lower().endswith(".gguf"):
+                    raise ValueError("GGUF deployment requires one .gguf primary_file")
+                by_name = {
+                    normalize_artifact_relative_path(str(item.get("name", ""))): item
+                    for item in objects
+                }
+                selected = by_name.get(primary)
+                if selected is None:
+                    store = "NFS" if nfs_source is not None else "S3"
+                    raise ValueError(
+                        f"GGUF primary file is missing from {store}: {primary}"
+                    )
+                model_files = [primary]
+                model_file_sizes = {primary: int(selected.get("size", 0) or 0)}
+                # Only the selected GGUF is downloaded. Other quantizations in
+                # the same imported repository must not consume predictor disk.
+                model_size_bytes = model_file_sizes[primary]
+            else:
+                try:
+                    model_files = validate_huggingface_bundle_files(
+                        str(item.get("name", "")) for item in objects
+                    )
+                except ValueError as exc:
+                    store = "NFS" if nfs_source is not None else "S3"
+                    raise ValueError(f"invalid HuggingFace {store} bundle: {exc}") from exc
+                model_size_bytes = sum(int(item.get("size", 0) or 0) for item in objects)
+                model_file_sizes = {
+                    normalize_artifact_relative_path(str(item.get("name", ""))):
+                        int(item.get("size", 0) or 0)
+                    for item in objects
+                }
         spec = InferenceServiceSpec(
             name=is_name,
             namespace=ns,
             model_uri=model_uri,
             runtime_image=runtime_image,
             runtime_type=runtime_type,
+            artifact_format=artifact_format,
+            rpc_servers=rpc_servers,
             gpu=str(params.get("gpu", "cpu")),
-            cpu_request="1",
-            memory_request="2Gi",
+            node=str(params.get("node") or ""),
+            gpu_count=int(params.get("gpu_count") or 1),
+            tensor_parallel_size=params.get("tensor_parallel_size") or None,
+            max_model_len=params.get("max_model_len") or None,
+            cpu_request=str(
+                params.get("cpu_request") or ("8" if is_llm else "1")
+            ),
+            memory_request=str(
+                params.get("memory_request") or ("32Gi" if is_llm else "2Gi")
+            ),
             replicas=1,
+            model_files=model_files,
+            model_file_sizes=model_file_sizes,
+            model_size_bytes=model_size_bytes,
+            model_primary_file=str(params.get("primary_file", "") or ""),
+            nfs_server=nfs_source.server if nfs_source is not None else "",
+            nfs_path=nfs_source.remote_path() if nfs_source is not None else "",
             domain=domain,
             ingress_class=ingress_class,
         )
@@ -1293,7 +1765,7 @@ class Worker:
 
         try:
             out = k8s.create_inference_service(spec)
-        except Exception:
+        except Exception as exc:
             # The deploy pipeline can report FAILED after the component itself
             # succeeded — argo/containerd occasionally loses the main container
             # exit code ("main: Unknown (exit code 255)", pit 82/170). Before
@@ -1302,6 +1774,9 @@ class Worker:
             # deploy as successful instead of stranding a good revision.
             if serving_reader.available:
                 try:
+                    # This is only a short false-negative reconciliation after
+                    # KFP raised; the actual model startup window is spent in
+                    # create_inference_service before control reaches this path.
                     serving_reader.wait_until_ready(is_name, ns, timeout=90, interval=5)
                 except K8sServingUnavailable as e:
                     logger.warning("model_deploy %s: %s", task.id, e)
@@ -1311,7 +1786,9 @@ class Worker:
                         "model_deploy %s: pipeline failed and live check failed: %s",
                         task.id, e,
                     )
-                    raise
+                    raise RuntimeError(
+                        f"deploy pipeline failed; live InferenceService check also failed: {e}"
+                    ) from exc
                 else:
                     logger.warning(
                         "model_deploy %s: pipeline reported failure but %s is Ready "
@@ -1332,7 +1809,9 @@ class Worker:
         # exists and is Ready from the cluster itself before flipping the DB.
         if serving_reader.available:
             try:
-                serving_reader.wait_until_ready(is_name, ns, timeout=120, interval=5)
+                serving_reader.wait_until_ready(
+                    is_name, ns, timeout=post_deploy_verify_timeout, interval=5,
+                )
             except K8sServingUnavailable as e:
                 # Reader dropped mid-rollout: keep the old trust-the-run
                 # behavior rather than failing a deployment we could verify.

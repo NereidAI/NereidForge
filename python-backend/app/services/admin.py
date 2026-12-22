@@ -140,10 +140,38 @@ class AdminService:
         """Fetch a User row by its stable primary key for token subject resolution."""
         return self.db.get(User, id)
 
+    def _platform_admin_user(
+        self, user_id: str, tenant_id: str, roles: list[str],
+    ) -> Optional[Any]:
+        """Return the active default-tenant administrator behind a token, if any."""
+        if tenant_id != "default" or "admin" not in roles:
+            return None
+        user = self.get_user_by_id(user_id)
+        if (
+            user
+            and user.is_active
+            and user.tenant_id == "default"
+            and "admin" in (user.roles or [])
+        ):
+            return user
+        return None
+
+    def is_platform_admin(
+        self, user_id: str, tenant_id: str, roles: list[str],
+    ) -> bool:
+        """Authorize global settings for current default-tenant administrators.
+
+        Token roles are not sufficient by themselves because memberships can be
+        revoked before the token expires. Resolve the stable user ID and re-check
+        account state and roles; unlike the destructive-operation check below,
+        federated platform administrators may manage global settings.
+        """
+        return self._platform_admin_user(user_id, tenant_id, roles) is not None
+
     def is_platform_super_admin(
         self, user_id: str, tenant_id: str, roles: list[str],
     ) -> bool:
-        """Authorize destructive platform operations against the current local admin row.
+        """Authorize destructive platform operations against the local admin row.
 
         Access-token subjects are stable user IDs, not usernames. Resolve that ID
         instead of trusting a header or display name, and re-check current role and
@@ -151,15 +179,10 @@ class AdminService:
         records with an unexpired token. Federated accounts are excluded even when
         their Identity username happens to be ``admin``.
         """
-        if tenant_id != "default" or "admin" not in roles:
-            return False
-        user = self.get_user_by_id(user_id)
+        user = self._platform_admin_user(user_id, tenant_id, roles)
         return bool(
             user
-            and user.is_active
             and user.username == "admin"
-            and user.tenant_id == "default"
-            and "admin" in (user.roles or [])
             and not user.external_id
             and not user.external_issuer
         )
@@ -339,17 +362,40 @@ class AdminService:
     # -- system config ------------------------------------------------------
 
     def get_system_config(self) -> dict[str, Any]:
-        """Read the platform system_config JSON (key='platform')."""
+        """Read platform config, exposing deployment NFS roots to admin forms."""
         row = self.db.get(SystemConfig, "platform")
-        if not row:
-            return {}
-        return row.value or {}
+        result = dict(row.value or {}) if row else {}
+        if "model_nfs_roots" not in result:
+            from app.core.config import config
+
+            result["model_nfs_roots"] = [
+                root.model_dump(mode="json") for root in config.storage.model_nfs_roots
+            ]
+        return result
 
     def update_system_config(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Merge data into the platform system_config and persist."""
-        existing = self.get_system_config()
-        existing.update(data or {})
+        """Merge validated runtime settings into the platform system_config."""
+        patch = dict(data or {})
+        if "model_nfs_roots" in patch:
+            from app.core.config import StorageConfig
+
+            validated = StorageConfig(
+                model_nfs_roots=patch["model_nfs_roots"]
+            ).model_nfs_roots
+            patch["model_nfs_roots"] = [
+                root.model_dump(mode="json") for root in validated
+            ]
+        if "model_rpc_workers" in patch:
+            from app.services.serving import normalize_rpc_worker_directory
+
+            patch["model_rpc_workers"] = normalize_rpc_worker_directory(
+                patch["model_rpc_workers"]
+            )
         row = self.db.get(SystemConfig, "platform")
+        # Merge against the persisted row, not get_system_config()'s read-only
+        # deployment defaults, or an unrelated settings save would pin YAML roots.
+        existing = dict(row.value or {}) if row else {}
+        existing.update(patch)
         if row:
             row.value = existing
         else:

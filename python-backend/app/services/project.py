@@ -33,6 +33,7 @@ from app.models.orm import AnnotationProject, AsyncTask, Dataset, DatasetVersion
 from app.models.orm import Model as ModelRow
 from app.models.orm import ModelVersion as ModelVersionRow
 from app.models.orm import User
+from app.services.dataset import public_async_task_params, strip_sensitive_task_params
 
 logger = logging.getLogger(__name__)
 
@@ -1546,7 +1547,8 @@ class ProjectService:
         """Resolve an ML backend row's model_name/version to an s3:// weights URI.
 
         Returns "" when the pair does not match a registered model version
-        (the ML backend then falls back to its default weights).
+        (the ML backend then falls back to its default weights). Raises when a
+        matched NFS checkpoint cannot be downloaded by the S3-only backend.
         """
         if not model_name or not model_version:
             return ""
@@ -1570,6 +1572,13 @@ class ProjectService:
             return ""
         md = v.metadata_ if isinstance(v.metadata_, dict) else {}
         weights = str(md.get("weights_uri") or v.file_path or "")
+        if weights.startswith("nfs://"):
+            # The ML Backend resolves only S3 weights; returning "" here would
+            # instead make pre-annotation fall back to unrelated default weights.
+            raise ValueError(
+                "direct NFS checkpoints cannot be used by S3-only image "
+                "pre-annotation; select an NF S3-registered version"
+            )
         if weights.startswith("s3://"):
             return weights
         return ""
@@ -2755,7 +2764,7 @@ class ProjectService:
             "type": t.type,
             "status": t.status,
             "progress": t.progress,
-            "params": t.params or {},
+            "params": public_async_task_params(t.params),
             "error_message": t.error_message,
             "created_by": t.created_by,
             "created_at": iso(t.created_at),
@@ -2811,6 +2820,9 @@ class ProjectService:
         t.params = params
         if action == "cancel":
             t.status = "cancelled"
+            # Project task control is another terminal path for model imports;
+            # it must not retain credentials that DatasetService also strips.
+            t.params = strip_sensitive_task_params(params)
         elif action == "resume" and t.status == "paused":
             t.status = "processing"
         elif action == "pause" and t.status == "processing":

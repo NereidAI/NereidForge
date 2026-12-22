@@ -38,6 +38,24 @@ def username(request: Request) -> str:
     return request.headers.get("X-Username", "anonymous")
 
 
+def require_platform_admin(
+    claims: Claims = Depends(require_auth),
+    svc: Services = Depends(get_svc),
+) -> Claims:
+    """Restrict global settings to current administrators in the default tenant."""
+    is_dev_admin = (
+        claims.issuer == "dev"
+        and claims.subject == "admin"
+        and claims.tenant_id == "default"
+        and "admin" in claims.roles
+    )
+    if not is_dev_admin and not svc.admin.is_platform_admin(
+        claims.subject, claims.tenant_id or "default", claims.roles,
+    ):
+        raise error(403, "platform administrator privileges required")
+    return claims
+
+
 def require_platform_super_admin(
     claims: Claims = Depends(require_auth),
     svc: Services = Depends(get_svc),

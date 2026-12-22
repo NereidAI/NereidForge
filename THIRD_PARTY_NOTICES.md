@@ -42,6 +42,7 @@ Rules that keep this list meaningful:
 | scramp / asn1crypto | pg8000 authentication dependencies | MIT-0 / MIT |
 | transformers / peft / trl / accelerate / datasets | LLM/VLM fine-tuning stack | Apache-2.0 |
 | LLaMA-Factory | LLM/VLM training entrypoint (cu/rocm images) | Apache-2.0 |
+| llama.cpp / ggml and bundled server libraries | GGUF CPU inference main server with external GGML RPC workers | MIT / BSD-2-Clause / Apache-2.0 / public domain; upstream texts under `/licenses/upstream` |
 | lm-evaluation-harness | benchmark evaluation | MIT |
 | React / Ant Design / Vite / i18next / axios | frontend | MIT |
 | ECharts | charts | Apache-2.0 |

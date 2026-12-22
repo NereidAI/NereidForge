@@ -1,7 +1,7 @@
 // Copyright (C) 2026 YIQISOFT
 // SPDX-License-Identifier: Apache-2.0
 
-// Verify browser API routes against the backend's public /api/v1 contract.
+// Verify browser API routes and the write-only import token handling contract.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -49,6 +49,37 @@ test('optimization detail uses the registered live-logs route', async () => {
     url: '/optimization/jobs/job-opt/logs',
     args: [{ params: { tail: 2000 } }],
   }]);
+});
+
+test('NFS settings tests unsaved mounts and saves the complete root list', async () => {
+  const calls = [];
+  const { settingsApi } = loadEndpoints(calls);
+  const root = {
+    id: 'models',
+    label: '',
+    tenants: ['*'],
+    server: 'nfs.example.com',
+    export: '/exports/models',
+    mount_path: '/mnt/nfs/models',
+  };
+
+  await settingsApi.testNfs({
+    endpoint: 'nfs.example.com:/exports/models',
+    mount_path: '/mnt/nfs/models',
+  });
+  await settingsApi.updateSystemConfig({ model_nfs_roots: [root] });
+
+  assert.deepEqual(calls[0], {
+    method: 'post',
+    url: '/system/nfs/test',
+    args: [{
+      endpoint: 'nfs.example.com:/exports/models',
+      mount_path: '/mnt/nfs/models',
+    }],
+  });
+  assert.equal(calls[1].method, 'put');
+  assert.equal(calls[1].url, '/system/config');
+  assert.deepEqual(calls[1].args[0], { data: { model_nfs_roots: [root] } });
 });
 
 test('model trial carries artifact inspection and decoder configuration', async () => {
@@ -110,6 +141,143 @@ test('model version upload preserves every artifact file and discovers formats',
   assert.equal(body.get('description'), 'IR');
   assert.equal(body.get('metadata'), JSON.stringify(metadata));
   assert.equal(config.timeout, 1800000);
+});
+
+test('folder upload sends each relative model path as its multipart filename', async () => {
+  const calls = [];
+  const { modelApi } = loadEndpoints(calls);
+  const blob = new File(['weights'], ['pytorch_model.bin']);
+
+  await modelApi.createVersion('demo', {
+    version: 'hf-v1',
+    files: [
+      { blob, relativePath: 'weights/pytorch_model.bin' },
+      { blob: new File(['{}'], ['config.json']), relativePath: 'config.json' },
+    ],
+    metadata: { artifact_format: 'huggingface' },
+  });
+
+  const [body] = calls[0].args;
+  const files = body.getAll('file');
+  assert.equal(files[0].name, 'weights/pytorch_model.bin');
+  assert.equal(files[1].name, 'config.json');
+});
+
+test('remote model import previews first and creates with the resolved revision', async () => {
+  const calls = [];
+  const { modelApi } = loadEndpoints(calls);
+  const previewRequest = {
+    source: 'huggingface',
+    repo_id: 'owner/model',
+    revision: 'main',
+    token: 'write-only-token',
+    artifact_format: 'gguf',
+  };
+
+  await modelApi.previewVersionImport('demo', previewRequest);
+  await modelApi.createVersionImport('demo', {
+    ...previewRequest,
+    revision: '0123456789abcdef0123456789abcdef01234567',
+    version: 'gguf-v1',
+    description: 'imported',
+    metadata: { framework: 'transformers', task_type: 'text-generation' },
+  });
+
+  assert.equal(calls[0].method, 'post');
+  assert.equal(calls[0].url, '/models/demo/version-imports/preview');
+  assert.deepEqual(calls[0].args[0], previewRequest);
+  assert.equal(calls[0].args[1].timeout, 300000);
+  assert.equal(calls[1].method, 'post');
+  assert.equal(calls[1].url, '/models/demo/version-imports');
+  assert.equal(calls[1].args[0].revision, '0123456789abcdef0123456789abcdef01234567');
+  assert.equal(calls[1].args[0].version, 'gguf-v1');
+  assert.equal(calls[1].args[0].token, 'write-only-token');
+  assert.equal(Object.hasOwn(calls[1].args[0].metadata, 'token'), false);
+});
+
+test('remote import submission does not log or persist the Hub token outside the request', () => {
+  const pageSource = readFileSync(
+    fileURLToPath(new URL('../src/pages/Models.tsx', import.meta.url)),
+    'utf8',
+  );
+  const start = pageSource.indexOf('const handleRemoteImport');
+  const end = pageSource.indexOf('// Manually upload one file', start);
+  assert.notEqual(start, -1);
+  assert.notEqual(end, -1);
+  const handler = pageSource.slice(start, end);
+
+  assert.doesNotMatch(handler, /console\.(?:log|error|warn|info|debug)/);
+  assert.doesNotMatch(handler, /localStorage|sessionStorage/);
+  assert.doesNotMatch(handler, /metadata\s*:\s*\{[^}]*token/s);
+
+  const createCall = handler.indexOf('await modelApi.createVersionImport');
+  const staleGuard = handler.indexOf('if (!isCurrentSession()) return;', createCall);
+  assert.notEqual(createCall, -1);
+  assert.notEqual(staleGuard, -1);
+  assert.ok(staleGuard < handler.indexOf('closeUploadModal()', createCall));
+  assert.ok(staleGuard < handler.indexOf('pollImportTask(', createCall));
+});
+
+test('switching any import source clears the previous provider token', () => {
+  const pageSource = readFileSync(
+    fileURLToPath(new URL('../src/pages/Models.tsx', import.meta.url)),
+    'utf8',
+  );
+  const start = pageSource.indexOf('name="import_source"');
+  const end = pageSource.indexOf('name="version"', start);
+  const sourceSelect = pageSource.slice(start, end);
+
+  assert.notEqual(start, -1);
+  assert.notEqual(end, -1);
+  assert.match(sourceSelect, /onChange=\{\(\) => \{/);
+  assert.match(sourceSelect, /uploadForm\.setFieldValue\('import_token', ''\)/);
+  assert.doesNotMatch(sourceSelect, /if \(source ===/);
+});
+
+test('GGUF deploy payload carries RPC endpoints and omits tensor parallelism', async () => {
+  const calls = [];
+  const { modelApi } = loadEndpoints(calls);
+
+  await modelApi.deploy('demo', 'gguf-v1', 'kserve', {
+    runtime_type: 'kserve-llama-cpp-rpc',
+    gpu: 'cpu',
+    gpu_count: 1,
+    cpu_request: '8',
+    memory_request: '32Gi',
+    max_model_len: 8192,
+    rpc_servers: ['worker.local:50052', '[2001:db8::10]:50052'],
+  });
+
+  const [body] = calls[0].args;
+  assert.equal(body.runtime_type, 'kserve-llama-cpp-rpc');
+  assert.equal(body.gpu, 'cpu');
+  assert.equal(body.gpu_count, 1);
+  assert.equal(body.cpu_request, '8');
+  assert.equal(body.memory_request, '32Gi');
+  assert.equal(body.max_model_len, 8192);
+  assert.deepEqual(body.rpc_servers, [
+    'worker.local:50052',
+    '[2001:db8::10]:50052',
+  ]);
+  assert.equal(Object.hasOwn(body, 'tensor_parallel_size'), false);
+});
+
+test('vLLM deploy payload keeps TP and sends an empty RPC array', async () => {
+  const calls = [];
+  const { modelApi } = loadEndpoints(calls);
+
+  await modelApi.deploy('demo', 'hf-v1', 'kserve', {
+    runtime_type: 'kserve-vllm',
+    gpu: 'nvidia',
+    gpu_count: 2,
+    tensor_parallel_size: 2,
+    max_model_len: 32768,
+  });
+
+  const [body] = calls[0].args;
+  assert.equal(body.tensor_parallel_size, 2);
+  assert.equal(body.max_model_len, 32768);
+  assert.deepEqual(body.rpc_servers, []);
 });
 
 test('model and version deletion use the super-admin-protected registry routes', async () => {

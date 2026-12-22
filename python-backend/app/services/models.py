@@ -20,9 +20,47 @@ from app.core.util import iso, new_id, page_bounds
 from app.models.orm import Model as ModelORM
 from app.models.orm import ModelVersion as ModelVersionORM
 from app.services.model_format import (
+    FORMAT_GGUF,
+    FORMAT_HUGGINGFACE,
     artifact_capability_permitted,
     normalize_artifact_relative_path,
 )
+from app.services.serving import is_llm_runtime
+
+
+def is_llm_deployment(metadata: dict[str, Any], runtime: str = "") -> bool:
+    """Return whether a version uses an OpenAI-compatible LLM runtime."""
+    return (
+        str(metadata.get("artifact_format", "") or "") in (
+            FORMAT_HUGGINGFACE, FORMAT_GGUF,
+        )
+        or is_llm_runtime(runtime)
+    )
+
+
+def openai_endpoint_info(
+    service: str, namespace: str, domain: str, is_llm: bool,
+) -> dict[str, str]:
+    """Build external and in-cluster OpenAI base URLs for an LLM deployment.
+
+    In Knative deployment mode KServe names the predictor KService and its
+    cluster-local route ``<isvc>-predictor-default`` (the same ``-default``
+    suffix appears in KServe's revision examples). Port 80 forwards to the
+    vLLM container port. The external URL exists only when NF generated an
+    ingress domain; the cluster URL is for in-cluster integrations.
+    """
+    if not is_llm:
+        return {}
+    external = f"http://{domain}/v1" if domain else ""
+    cluster = (
+        f"http://{service}-predictor-default.{namespace}.svc.cluster.local/v1"
+        if service and namespace else ""
+    )
+    return {
+        "openai_base_url": external,
+        "openai_cluster_url": cluster,
+        "openai_model": "model",
+    }
 
 
 def _artifact_anchor(file_path: str, metadata: dict[str, Any]) -> str:
@@ -34,6 +72,20 @@ def _artifact_anchor(file_path: str, metadata: dict[str, Any]) -> str:
     if isinstance(metadata.get("artifact_capabilities"), list) and metadata.get("bundle_uri"):
         return str(metadata["bundle_uri"])
     return str(metadata.get("onnx_uri") or file_path or "")
+
+
+_JSON_SAFE_INTEGER_MAX = 2**53 - 1
+
+
+def _json_safe_int64(value: Any) -> int | str:
+    """_json_safe_int64 preserves int64 precision beyond JavaScript's safe range.
+
+    Small values remain JSON numbers for backward compatibility; larger values
+    become decimal strings that browser clients must parse as BigInt or treat
+    as opaque when formatting bytes.
+    """
+    number = int(value or 0)
+    return str(number) if abs(number) > _JSON_SAFE_INTEGER_MAX else number
 
 
 def _model_dict(m: ModelORM, versions: Optional[list[dict]] = None) -> dict[str, Any]:
@@ -64,7 +116,7 @@ def _version_dict(v: ModelVersionORM) -> dict[str, Any]:
         "version": v.version,
         "description": v.description,
         "file_path": file_path,
-        "size_bytes": v.size_bytes,
+        "size_bytes": _json_safe_int64(v.size_bytes),
         "metadata": v.metadata_ or {},
         "status": v.status,
         "artifacts": v.artifacts or [],
@@ -350,9 +402,17 @@ class ModelService:
         targets: list[dict[str, Any]] = []
         for v in versions:
             v.setdefault("artifacts_count", 0)
-            anchor = _artifact_anchor(str(v.get("file_path") or ""), v.get("metadata") or {})
+            metadata = v.get("metadata") or {}
+            anchor = _artifact_anchor(str(v.get("file_path") or ""), metadata)
             if anchor.startswith("s3://"):
                 targets.append(v)
+            elif anchor.startswith("nfs://"):
+                # NFS imports retain the validated manifest count, avoiding a
+                # recursive metadata scan on every registry page refresh.
+                try:
+                    v["artifacts_count"] = max(0, int(metadata.get("artifact_file_count") or 0))
+                except (TypeError, ValueError):
+                    v["artifacts_count"] = 0
 
         def count_one(ver: dict[str, Any]) -> tuple[dict[str, Any], int]:
             try:
@@ -714,6 +774,12 @@ class ModelService:
                 continue
             is_onnx = str(meta.get("onnx_uri", "") or v.file_path or "").lower().endswith(".onnx")
             domain = str(meta.get("domain", "") or "")
+            runtime = str(meta.get("runtime", "") or "")
+            llm = is_llm_deployment(meta, runtime)
+            model_uri = (
+                str(meta.get("bundle_uri", "") or v.file_path or "")
+                if llm else str(meta.get("onnx_uri", "") or v.file_path or "")
+            )
             deploy_state = str(
                 meta.get("deploy_status") or ("ready" if meta.get("deployed") else "deploying")
             )
@@ -734,9 +800,9 @@ class ModelService:
                 "ready": ready,
                 "url": f"http://{domain}".rstrip("/") if domain else "",
                 "domain": domain,
-                "runtime": str(meta.get("runtime", "") or ""),
+                "runtime": runtime,
                 "image": str(live.get("image", "") or ""),
-                "model_uri": str(meta.get("onnx_uri", "") or v.file_path or ""),
+                "model_uri": model_uri,
                 "node": str(live.get("node", "") or ""),
                 "age": str(
                     meta.get("deployed_at", "")
@@ -752,9 +818,10 @@ class ModelService:
                 "model_id": v.model_id,
                 "model_name": model.name,
                 "model_version": v.version,
-                "model_type": "ONNX" if is_onnx else "PT",
+                "model_type": "HuggingFace" if llm else ("ONNX" if is_onnx else "PT"),
                 "model_framework": model.framework,
                 "model_task_type": model.task_type,
+                **openai_endpoint_info(service_name, ns, domain, llm),
             })
         return services
 
@@ -785,6 +852,17 @@ class ModelService:
         if not artifact_capability_permitted(meta, "trial"):
             artifact_kind = str(meta.get("artifact_format") or "this artifact")
             raise ValueError(f"{artifact_kind} does not support image trials in this release")
+        if (
+            str(meta.get("bundle_uri") or "").startswith("nfs://")
+            or str(v.get("file_path") or "").startswith("nfs://")
+        ):
+            # ML Backend currently resolves trial artifacts through NF S3 only.
+            # Fail before sending an unsupported URI instead of attempting an
+            # S3 download with an empty filer path or misleading object error.
+            raise ValueError(
+                "direct NFS artifacts cannot be used by S3-only image trials; "
+                "download the registered files or import the version through S3"
+            )
         # Trained versions store the .pt checkpoint under weights_uri; manually
         # uploaded versions carry it directly in file_path.
         onnx_uri = str(meta.get("onnx_uri") or "").strip()
@@ -1171,7 +1249,7 @@ class ModelService:
     # -- artifact streaming -------------------------------------------------
 
     def stream_artifact(self, tenant_id: str, model_id: str, version: str, out: Any) -> int:
-        """Stream a version's artifact bytes from S3, returning bytes written."""
+        """Stream a version's primary artifact from S3 or approved NFS."""
         v = self.db.scalar(
             select(ModelVersionORM).where(
                 and_(
@@ -1183,13 +1261,35 @@ class ModelService:
         )
         if not v or not v.file_path:
             return 0
+        if v.file_path.startswith("nfs://"):
+            import shutil
+
+            from app.services.model_import import parse_nfs_uri, resolve_nfs_file
+
+            source = parse_nfs_uri(v.file_path, tenant_id, self._nfs_roots())
+            path = resolve_nfs_file(source, "")
+            with path.open("rb") as stream:
+                shutil.copyfileobj(stream, out, length=1024 * 1024)
+            return path.stat().st_size
         filer = self.s3.s3_uri_to_filer_path(v.file_path)
         if not filer:
             return 0
         return self.s3.stream_file(filer, out)
 
+    def _nfs_roots(self):
+        """Load current administrator NFS configuration for this request."""
+        from app.services.model_import import configured_nfs_roots
+
+        db = getattr(self, "db", None)
+        system_config = None
+        if db is not None:
+            from app.services.admin import AdminService
+
+            system_config = AdminService(db).get_system_config()
+        return configured_nfs_roots(system_config)
+
     def _version_anchor_uri(self, v: ModelVersionORM) -> str:
-        """S3 URI anchoring a version's artifact prefix.
+        """S3 or NFS URI anchoring a version's artifact prefix.
 
         New uploads carry an explicit bundle root because their primary file
         may be nested. Legacy versions retain ONNX-first primary-file anchoring.
@@ -1199,11 +1299,11 @@ class ModelService:
     def list_version_files(
         self, tenant_id: str, model_id: str, version: str,
     ) -> Optional[list[dict]]:
-        """List all files in a model version's S3 prefix (the artifact bundle).
+        """List all files in a version's S3 prefix or direct NFS directory.
 
-        Returns None when the version does not exist; an empty list when it
-        exists but its prefix holds no list-able S3 objects. S3 errors are
-        display-only and degrade to an empty list.
+        Returns None when the version does not exist; an empty list when the
+        source is unavailable. Storage errors are display-only and degrade to
+        an empty list rather than failing the registry page.
         """
         v = self.db.scalar(
             select(ModelVersionORM).where(
@@ -1217,6 +1317,27 @@ class ModelService:
         if v is None:
             return None
         anchor = self._version_anchor_uri(v)
+        if anchor.startswith("nfs://"):
+            try:
+                from app.services.model_import import SOURCE_NFS, list_import_snapshot
+
+                snapshot = list_import_snapshot(
+                    source=SOURCE_NFS,
+                    source_uri=anchor,
+                    tenant=tenant_id,
+                    nfs_roots=self._nfs_roots(),
+                )
+                return [
+                    {
+                        "name": item.path,
+                        "size": item.size,
+                        "uri": item.source_uri,
+                        "modified_at": "",
+                    }
+                    for item in snapshot.files
+                ]
+            except Exception:  # noqa: BLE001 - display-only storage listing
+                return []
         if not anchor.startswith("s3://"):
             return []
         try:
@@ -1224,13 +1345,53 @@ class ModelService:
         except Exception:  # noqa: BLE001 - file browser must never 500 the page
             return []
 
+    def resolve_nfs_download(
+        self,
+        tenant_id: str,
+        model_id: str,
+        version: dict[str, Any],
+        rel_path: str = "",
+    ) -> tuple[Any, str] | None:
+        """Resolve an authorized NFS primary or listed sibling for FileResponse.
+
+        The caller must already have loaded the version. An explicit relative
+        path is accepted only from the live bundle listing, exactly like the S3
+        streaming path. Returning ``None`` for an invalid/missing file lets the
+        route emit its existing 404 without exposing local mount details.
+        """
+        from app.services.model_import import parse_nfs_uri, resolve_nfs_file
+
+        source_uri = str(version.get("file_path") or "")
+        if rel_path:
+            files = self.list_version_files(
+                tenant_id, model_id, str(version.get("version") or ""),
+            )
+            if files is None:
+                return None
+            try:
+                wanted = normalize_artifact_relative_path(rel_path)
+            except ValueError:
+                return None
+            match = next((item for item in files if item.get("name") == wanted), None)
+            if match is None:
+                return None
+            source_uri = str(match.get("uri") or "")
+        if not source_uri.startswith("nfs://"):
+            return None
+        try:
+            source = parse_nfs_uri(source_uri, tenant_id, self._nfs_roots())
+            path = resolve_nfs_file(source, "")
+        except ValueError:
+            return None
+        return path, source_uri
+
     def stream_version_file(
         self, tenant_id: str, model_id: str, version: str, rel_path: str, out: Any,
     ) -> Optional[str]:
-        """Stream one file from a version's artifact prefix; return its s3 URI.
+        """Stream one file from S3 or NFS; return its canonical source URI.
 
-        Nested paths are addressable only when the live bundle LIST contains
-        that exact normalized relative name, so traversal and arbitrary-key
+        Nested paths are addressable only when the live bundle listing contains
+        that exact normalized relative name, so traversal and arbitrary-source
         access are impossible. None means version/path not found.
         """
         files = self.list_version_files(tenant_id, model_id, version)
@@ -1243,11 +1404,22 @@ class ModelService:
         match = next((f for f in files if f["name"] == wanted), None)
         if not match:
             return None
-        filer = self.s3.s3_uri_to_filer_path(match["uri"])
+        source_uri = str(match["uri"])
+        if source_uri.startswith("nfs://"):
+            import shutil
+
+            from app.services.model_import import parse_nfs_uri, resolve_nfs_file
+
+            source = parse_nfs_uri(source_uri, tenant_id, self._nfs_roots())
+            path = resolve_nfs_file(source, "")
+            with path.open("rb") as stream:
+                shutil.copyfileobj(stream, out, length=1024 * 1024)
+            return source_uri
+        filer = self.s3.s3_uri_to_filer_path(source_uri)
         if not filer:
             return None
         self.s3.stream_file(filer, out)
-        return str(match["uri"])
+        return source_uri
 
     # -- hub registration ---------------------------------------------------
 

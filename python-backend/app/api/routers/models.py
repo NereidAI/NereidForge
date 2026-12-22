@@ -10,23 +10,37 @@ import logging
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.helpers import error, get_svc, not_found, require_platform_super_admin
 from app.core.config import config
-from app.core.images import serving_image
-from app.core.util import paginate
+from app.core.images import nf_image, serving_image
+from app.core.util import new_id, paginate
 from app.services import Services
 from app.services.model_format import (
+    FORMAT_GGUF,
+    FORMAT_HUGGINGFACE,
     FORMAT_OPENVINO_IR,
     FORMAT_TENSORRT_PLAN,
     artifact_capability_permitted,
     artifact_format_catalog,
     serving_format,
 )
-from app.services.model_upload import ArtifactUploadError, prepare_artifact_upload
-from app.services.models import ModelDeleteConflict, ModelTrialError
+from app.services.model_upload import (
+    AmbiguousPrimaryArtifactError,
+    ArtifactUploadError,
+    prepare_artifact_upload,
+)
+from app.services.models import ModelDeleteConflict, ModelTrialError, _json_safe_int64
+from app.services.serving import (
+    RUNTIME_LLAMA_CPP_RPC,
+    RUNTIME_VLLM,
+    is_llama_cpp_runtime,
+    is_vllm_runtime,
+    normalize_node_name,
+    normalize_rpc_endpoints,
+)
 
 router = APIRouter()
 
@@ -67,6 +81,97 @@ class VersionCreate(BaseModel):
     metadata: Optional[dict] = None
 
 
+class ModelImportPreviewRequest(BaseModel):
+    """Select a Hub repository, NF S3 object/prefix, or approved NFS directory."""
+
+    source: str = Field(
+        description="huggingface, modelscope, s3, or nfs",
+        json_schema_extra={"enum": ["huggingface", "modelscope", "s3", "nfs"]},
+    )
+    repo_id: str = Field(default="", description="Required for Hub: owner/name")
+    revision: str = Field(
+        default="",
+        description="Branch, tag, or commit SHA; empty resolves the default branch",
+    )
+    source_uri: str = Field(
+        default="",
+        description=(
+            "Required for S3: s3://configured-bucket/object-or-prefix; for NFS: "
+            "nfs://configured-root-id/relative-model-directory"
+        ),
+    )
+    token: str = Field(
+        default="",
+        json_schema_extra={"writeOnly": True},
+        description="Optional private Hub token; encrypted in task storage and never returned",
+    )
+    primary_file: str = Field(
+        default="",
+        description="Relative primary path when a repository has multiple candidates",
+    )
+    artifact_format: str = Field(
+        default="",
+        description="Optional declared format; otherwise auto-detect the primary artifact",
+    )
+
+
+class ModelImportCreateRequest(ModelImportPreviewRequest):
+    """Create an asynchronous, revision-pinned model-version import."""
+
+    version: str = Field(min_length=1, max_length=128)
+    description: Optional[str] = ""
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModelImportFileResponse(BaseModel):
+    """Describe one validated repository file in an import preview."""
+
+    path: str
+    size: int | str
+    sha256: str
+
+
+class ModelImportPreviewResponse(BaseModel):
+    """Return the resolved revision and complete artifact manifest before import."""
+
+    source: str
+    repo_id: str
+    requested_revision: str
+    resolved_revision: str
+    files: list[ModelImportFileResponse]
+    file_count: int
+    total_bytes: int | str
+    primary_file: str
+    artifact_format: str
+    capabilities: list[str]
+
+
+class ModelImportTaskResponse(BaseModel):
+    """Confirm that a model import task was enqueued after manifest validation."""
+
+    task_id: str
+    status: str
+    model_name: str
+    version: str
+    source: str
+    resolved_revision: str
+    file_count: int
+    total_bytes: int | str
+
+
+class ModelNfsRootResponse(BaseModel):
+    """Describe one administrator-approved NFS root available to the tenant."""
+
+    id: str
+    label: str
+
+
+class ModelNfsRootCatalogResponse(BaseModel):
+    """Return the selectable NFS roots without revealing server or local paths."""
+
+    roots: list[ModelNfsRootResponse] = Field(default_factory=list)
+
+
 class ArtifactFormatDescriptor(BaseModel):
     """ArtifactFormatDescriptor exposes accepted suffixes and implemented workflows."""
 
@@ -74,6 +179,7 @@ class ArtifactFormatDescriptor(BaseModel):
     label: str
     extensions: list[str]
     primary_extensions: list[str]
+    primary_names: list[str] = Field(default_factory=list)
     capabilities: list[str]
     compiled: bool
 
@@ -126,7 +232,7 @@ class ModelVersionResponse(BaseModel):
     version: str
     description: str = ""
     file_path: str = ""
-    size_bytes: int = 0
+    size_bytes: int | str = 0
     metadata: dict[str, Any] = Field(default_factory=dict)
     status: str
     artifacts: list[dict[str, Any]] = Field(default_factory=list)
@@ -139,6 +245,12 @@ class ModelUploadErrorResponse(BaseModel):
     """ModelUploadErrorResponse reports validation failures before version registration."""
 
     detail: str
+
+
+class ModelImportErrorResponse(ModelUploadErrorResponse):
+    """ModelImportErrorResponse optionally lists safe paths for ambiguous primary selection."""
+
+    primary_candidates: list[str] = Field(default_factory=list)
 
 
 class ModelDeleteResponse(BaseModel):
@@ -168,9 +280,141 @@ class DeployRequest(BaseModel):
     runtime_type: Optional[str] = None  # frontend sends runtime_type (openvino/triton)
     runtime_image: Optional[str] = None
     gpu: Optional[str] = None
-    domain: Optional[str] = None
+    node: Optional[str] = Field(
+        default=None,
+        max_length=253,
+        description=(
+            "Optional Kubernetes node hostname for the predictor; empty lets the "
+            "scheduler choose. Requires a non-CPU accelerator selection."
+        ),
+    )
+    gpu_count: int = Field(
+        default=1, ge=1,
+        description="Accelerator count requested by one predictor pod; values above one require vLLM.",
+    )
+    cpu_request: Optional[str] = Field(
+        default=None,
+        description=(
+            "Positive Kubernetes CPU quantity; defaults to 8 for vLLM and "
+            "llama.cpp RPC, and 1 for other runtimes."
+        ),
+    )
+    memory_request: Optional[str] = Field(
+        default=None,
+        description=(
+            "Positive Kubernetes memory quantity; defaults to 32Gi for vLLM "
+            "and llama.cpp RPC, and 2Gi for other runtimes."
+        ),
+    )
+    tensor_parallel_size: Optional[int] = Field(
+        default=None, ge=1,
+        description="Single-node vLLM tensor-parallel width; defaults to gpu_count and cannot exceed it.",
+    )
+    max_model_len: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Optional maximum context length: vLLM --max-model-len or llama.cpp --ctx-size.",
+    )
+    rpc_servers: list[str] = Field(
+        default_factory=list,
+        max_length=16,
+        description=(
+            "Externally managed ggml-rpc Worker host:port endpoints for llama.cpp; "
+            "NF never creates these Workers."
+        ),
+    )
+    domain: Optional[str] = Field(
+        default=None,
+        description="Optional bare DNS hostname for the ingress; when omitted, NF may generate one from platform_domain.",
+    )
     # Optional: override the model URI (e.g., for deploying a specific artifact URI directly)
     model_uri: Optional[str] = None
+
+
+class DeployResponse(BaseModel):
+    """DeployResponse confirms asynchronous task creation and reports non-fatal fit warnings."""
+
+    task_id: str
+    state: str
+    service: str
+    namespace: str
+    runtime: str
+    image: str
+    domain: str
+    url: str
+    warnings: list[str]
+    message: str
+
+
+class OpenAIEndpointFields(BaseModel):
+    """OpenAI-compatible endpoint fields for vLLM and llama.cpp RPC services."""
+
+    openai_base_url: Optional[str] = None
+    openai_cluster_url: Optional[str] = None
+    openai_model: Optional[str] = None
+
+
+class ServingStatusResponse(OpenAIEndpointFields):
+    """ServingStatusResponse combines registry lifecycle state with live KServe readiness."""
+
+    deployed: bool
+    service: str
+    url: str
+    domain: str
+    state: Optional[str] = None
+    ready: Optional[bool] = None
+    error: Optional[str] = None
+
+
+class DeployedServiceResponse(OpenAIEndpointFields):
+    """DeployedServiceResponse describes one DB-registered service and its optional live status."""
+
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+    namespace: str
+    ready: bool
+    url: str = ""
+    domain: str = ""
+    state: Optional[str] = None
+    runtime: Optional[str] = None
+    image: Optional[str] = None
+    model_uri: Optional[str] = None
+    node: Optional[str] = None
+    age: Optional[str] = None
+    error: Optional[str] = None
+    created_at: Optional[str] = None
+    model_id: Optional[str] = None
+    model_name: Optional[str] = None
+    model_version: Optional[str] = None
+    model_type: Optional[str] = None
+    model_framework: Optional[str] = None
+    model_task_type: Optional[str] = None
+
+
+class DeployedServiceListResponse(BaseModel):
+    """DeployedServiceListResponse contains every visible lifecycle row for the tenant."""
+
+    services: list[DeployedServiceResponse] = Field(default_factory=list)
+
+
+class ServingRuntimeResponse(BaseModel):
+    """ServingRuntimeResponse describes one configured KServe runtime option."""
+
+    name: str
+    model_type: str
+    image: str = ""
+    disabled: bool = False
+    serving_runtime: str = Field(
+        default="",
+        description="Namespaced KServe ServingRuntime object name for LLM runtimes",
+    )
+
+
+class ServingRuntimeListResponse(BaseModel):
+    """ServingRuntimeListResponse contains the configured deployable runtime catalog."""
+
+    items: list[ServingRuntimeResponse] = Field(default_factory=list)
 
 
 class TrialDecoderSelection(BaseModel):
@@ -304,16 +548,27 @@ async def list_trainable_versions(
     return {"items": items, "total": len(items)}
 
 
-@router.get("/models/serving-runtimes")
+@router.get(
+    "/models/serving-runtimes",
+    response_model=ServingRuntimeListResponse,
+    summary="List configured inference runtimes",
+    operation_id="listModelServingRuntimes",
+)
 async def list_serving_runtimes(request: Request, svc: Services = Depends(get_svc)):
-    """List serving runtimes from the KServe ClusterServingRuntime CRDs."""
+    """List configured runtime names, artifact model types, and public images."""
     items = await asyncio.to_thread(svc.k8s.list_serving_runtimes)
     return {"items": items}
 
 
-@router.get("/models/deployments")
+@router.get(
+    "/models/deployments",
+    response_model=DeployedServiceListResponse,
+    response_model_exclude_none=True,
+    summary="List deployed and transitioning model services",
+    operation_id="listModelDeployments",
+)
 async def list_deployments(request: Request, svc: Services = Depends(get_svc)):
-    """List deployed/deploying/failed inference services (DB rows + live KServe status)."""
+    """List DB-registered services enriched with best-effort live KServe status."""
     tenant = request.headers.get("X-Tenant-Id", "default")
     services = await asyncio.to_thread(svc.model.list_deployed, tenant)
     return {"services": services}
@@ -392,6 +647,25 @@ async def list_artifact_formats() -> ArtifactFormatCatalogResponse:
     return ArtifactFormatCatalogResponse.model_validate(artifact_format_catalog())
 
 
+@router.get(
+    "/models/import-nfs-roots",
+    response_model=ModelNfsRootCatalogResponse,
+    summary="List administrator-approved NFS model import roots for this tenant",
+    operation_id="listModelImportNfsRoots",
+)
+async def list_model_import_nfs_roots(
+    request: Request, svc: Services = Depends(get_svc),
+) -> ModelNfsRootCatalogResponse:
+    """Return public root aliases; unavailable roots remain visible for diagnosis."""
+    from app.services.model_import import configured_nfs_roots, list_public_nfs_roots
+
+    tenant = request.headers.get("X-Tenant-Id", "default")
+    roots = configured_nfs_roots(svc.admin.get_system_config())
+    return ModelNfsRootCatalogResponse.model_validate({
+        "roots": list_public_nfs_roots(tenant, roots),
+    })
+
+
 @router.get("/models/{model_name}")
 async def get_model(model_name: str, request: Request, svc: Services = Depends(get_svc)):
     """Get a model by id or name."""
@@ -444,6 +718,7 @@ async def delete_model(model_name: str, request: Request, svc: Services = Depend
         404: {"model": ModelUploadErrorResponse, "description": "Model not found"},
     },
     summary="Upload and register a model version artifact",
+    operation_id="createModelVersion",
 )
 async def create_model_version(model_name: str, request: Request, svc: Services = Depends(get_svc)):
     """Validate and stream one file, a file group, or a safe archive into S3.
@@ -496,7 +771,11 @@ async def create_model_version(model_name: str, request: Request, svc: Services 
                 tenant, m["id"], version, description, "", 0, metadata, user,
             )
 
-        with prepare_artifact_upload(uploads, metadata) as prepared:
+        with prepare_artifact_upload(
+            uploads,
+            metadata,
+            max_files=int(config.storage.model_upload_max_files),
+        ) as prepared:
             bucket = config.storage.bucket or "nereidforge"
             bundle_key = f"models/{m['name']}/{version}"
             bundle_uri = f"s3://{bucket}/{bundle_key}/"
@@ -533,6 +812,280 @@ async def create_model_version(model_name: str, request: Request, svc: Services 
         return await run_in_threadpool(_persist)
     except ArtifactUploadError as exc:
         raise error(400, str(exc)) from exc
+
+
+def _import_request_metadata(
+    req: ModelImportPreviewRequest,
+) -> dict[str, Any]:
+    """Merge explicit primary/format selectors into artifact-validation metadata."""
+    metadata = dict(getattr(req, "metadata", None) or {})
+    if req.primary_file.strip():
+        metadata["primary_file"] = req.primary_file.strip()
+    if req.artifact_format.strip():
+        metadata["artifact_format"] = req.artifact_format.strip()
+    return metadata
+
+
+def _ambiguous_primary_response(exc: AmbiguousPrimaryArtifactError) -> JSONResponse:
+    """Return selectable relative paths while retaining the human-readable error envelope."""
+    return JSONResponse(
+        status_code=400,
+        content={"detail": str(exc), "primary_candidates": exc.primary_candidates},
+    )
+
+
+@router.post(
+    "/models/{model_name}/version-imports/preview",
+    response_model=ModelImportPreviewResponse,
+    summary="Preview a HuggingFace, ModelScope, NF S3, or direct NFS model import",
+    operation_id="previewModelVersionImport",
+    responses={
+        400: {"model": ModelImportErrorResponse, "description": "Invalid source, revision, credentials, paths, or artifact manifest; ambiguous primary selection includes candidate paths"},
+        404: {"model": ModelUploadErrorResponse, "description": "Model not found"},
+        502: {"model": ModelUploadErrorResponse, "description": "Remote repository or provider transport failed"},
+    },
+)
+async def preview_model_version_import(
+    model_name: str,
+    req: ModelImportPreviewRequest,
+    request: Request,
+    svc: Services = Depends(get_svc),
+):
+    """Resolve a revision and validate the complete file manifest without copying bytes."""
+    from fastapi.concurrency import run_in_threadpool
+
+    from app.services.model_import import (
+        SOURCE_NFS,
+        ModelImportError,
+        ModelImportUpstreamError,
+        configured_nfs_roots,
+        import_artifact_layout,
+        list_import_snapshot,
+    )
+    from app.services.model_upload import prepare_artifact_manifest
+
+    tenant = request.headers.get("X-Tenant-Id", "default")
+    model = await run_in_threadpool(svc.model.get_model, tenant, model_name)
+    if not model:
+        raise not_found()
+    metadata = _import_request_metadata(req)
+
+    def _inspect():
+        """Perform blocking provider/S3/NFS listing in the API threadpool."""
+        nfs_roots = (
+            configured_nfs_roots(svc.admin.get_system_config())
+            if req.source == SOURCE_NFS else None
+        )
+        snapshot = list_import_snapshot(
+            source=req.source,
+            repo_id=req.repo_id,
+            revision=req.revision,
+            source_uri=req.source_uri,
+            token=req.token,
+            s3=svc.s3,
+            tenant=tenant,
+            nfs_roots=nfs_roots,
+            max_files=int(config.storage.model_upload_max_files),
+        )
+        prepared = prepare_artifact_manifest(
+            ((item.path, item.size) for item in snapshot.files),
+            metadata,
+            layout=import_artifact_layout(req.source),
+            max_files=int(config.storage.model_upload_max_files),
+        )
+        return snapshot, prepared
+
+    try:
+        snapshot, prepared = await run_in_threadpool(_inspect)
+    except AmbiguousPrimaryArtifactError as exc:
+        return _ambiguous_primary_response(exc)
+    except (ModelImportError, ArtifactUploadError) as exc:
+        raise error(400, str(exc)) from exc
+    except ModelImportUpstreamError as exc:
+        raise error(502, str(exc)) from exc
+    hashes = {item.path: item.sha256 for item in snapshot.files}
+    return {
+        "source": req.source,
+        "repo_id": snapshot.repo_id,
+        "requested_revision": snapshot.requested_revision,
+        "resolved_revision": snapshot.resolved_revision,
+        "files": [
+            {
+                "path": item.relative_path,
+                "size": _json_safe_int64(item.size),
+                "sha256": hashes.get(item.relative_path, ""),
+            }
+            for item in prepared.files
+        ],
+        "file_count": len(prepared.files),
+        "total_bytes": _json_safe_int64(prepared.size_bytes),
+        "primary_file": prepared.primary_path,
+        "artifact_format": prepared.format_id,
+        "capabilities": prepared.capabilities,
+    }
+
+
+@router.post(
+    "/models/{model_name}/version-imports",
+    response_model=ModelImportTaskResponse,
+    status_code=202,
+    summary="Import a HuggingFace, ModelScope, NF S3, or direct NFS model version asynchronously",
+    operation_id="createModelVersionImport",
+    responses={
+        400: {"model": ModelImportErrorResponse, "description": "Invalid source, revision, token handoff, paths, or artifact manifest; ambiguous primary selection includes candidate paths"},
+        404: {"model": ModelUploadErrorResponse, "description": "Model not found"},
+        502: {"model": ModelUploadErrorResponse, "description": "Remote repository or provider transport failed"},
+    },
+)
+async def create_model_version_import(
+    model_name: str,
+    req: ModelImportCreateRequest,
+    request: Request,
+    svc: Services = Depends(get_svc),
+):
+    """Validate the source now, then copy Hub/S3 files or register NFS in place.
+
+    Hub/S3 imports register only after every object and available digest has
+    been verified; a failed or replacement import never deletes the previous
+    prefix. NFS imports never copy bytes to S3. The optional Hub token is
+    encrypted in task params.
+    """
+    from fastapi.concurrency import run_in_threadpool
+
+    from app.models.orm import AsyncTask
+    from app.services.model_import import (
+        SOURCE_NFS,
+        ModelImportError,
+        ModelImportUpstreamError,
+        encrypt_source_token,
+        configured_nfs_roots,
+        import_artifact_layout,
+        list_import_snapshot,
+        parse_nfs_uri,
+    )
+    from app.services.model_upload import prepare_artifact_manifest
+
+    tenant = request.headers.get("X-Tenant-Id", "default")
+    user = request.headers.get("X-Username", "anonymous")
+    model = await run_in_threadpool(svc.model.get_model, tenant, model_name)
+    if not model:
+        raise not_found()
+    version = req.version.strip()
+    if not version:
+        raise error(400, "version is required")
+    metadata = dict(req.metadata or {})
+    metadata.update(_import_request_metadata(req))
+    metadata.setdefault("framework", model["framework"])
+    metadata.setdefault("uploaded_by", user)
+    maximum = int(config.storage.model_upload_max_files)
+
+    def _inspect():
+        """Resolve and validate the exact import manifest before enqueueing."""
+        nfs_roots = (
+            configured_nfs_roots(svc.admin.get_system_config())
+            if req.source == SOURCE_NFS else None
+        )
+        snapshot = list_import_snapshot(
+            source=req.source,
+            repo_id=req.repo_id,
+            revision=req.revision,
+            source_uri=req.source_uri,
+            token=req.token,
+            s3=svc.s3,
+            tenant=tenant,
+            nfs_roots=nfs_roots,
+            max_files=maximum,
+        )
+        prepared = prepare_artifact_manifest(
+            ((item.path, item.size) for item in snapshot.files),
+            metadata,
+            layout=import_artifact_layout(req.source),
+            max_files=maximum,
+        )
+        nfs_source = (
+            parse_nfs_uri(req.source_uri, tenant, nfs_roots)
+            if req.source == SOURCE_NFS else None
+        )
+        return snapshot, prepared, nfs_source
+
+    encrypted_token = ""
+    canonical_source_uri = req.source_uri
+    try:
+        snapshot, prepared, nfs_source = await run_in_threadpool(_inspect)
+        if nfs_source is not None:
+            canonical_source_uri = nfs_source.uri()
+        else:
+            encrypted_token = await run_in_threadpool(encrypt_source_token, req.token)
+    except AmbiguousPrimaryArtifactError as exc:
+        return _ambiguous_primary_response(exc)
+    except (ModelImportError, ArtifactUploadError) as exc:
+        raise error(400, str(exc)) from exc
+    except ModelImportUpstreamError as exc:
+        raise error(502, str(exc)) from exc
+
+    task_id = new_id("task")
+    if req.source == SOURCE_NFS:
+        # The NFS directory itself is authoritative; task ids never own or
+        # delete its contents and no S3 prefix is allocated for this import.
+        bundle_uri = canonical_source_uri.rstrip("/") + "/"
+    else:
+        bucket = config.storage.bucket or "nereidforge"
+        # The task id makes every retry/replacement a separate S3 bundle.
+        # Existing objects are never merged into a new revision's directory.
+        bundle_key = f"models/{model['id']}/imports/{task_id}"
+        bundle_uri = f"s3://{bucket}/{bundle_key}/"
+    for reserved in (
+        "artifact_format", "artifact_layout", "artifact_capabilities",
+        "bundle_uri", "primary_file", "import_source",
+    ):
+        metadata.pop(reserved, None)
+    task_params = {
+        "tenant": tenant,
+        "model_id": model["id"],
+        "model_name": model["name"],
+        "version": version,
+        "description": req.description or "",
+        "created_by": user,
+        "source": req.source,
+        "repo_id": snapshot.repo_id,
+        "requested_revision": snapshot.requested_revision,
+        "resolved_revision": snapshot.resolved_revision,
+        "source_uri": canonical_source_uri,
+        "source_token_encrypted": encrypted_token,
+        "bundle_uri": bundle_uri,
+        "primary_file": prepared.primary_path,
+        "artifact_format": prepared.format_id,
+        "capabilities": prepared.capabilities,
+        "layout": prepared.layout,
+        "file_count": len(prepared.files),
+        "total_bytes": prepared.size_bytes,
+        "metadata": metadata,
+    }
+    task = AsyncTask(
+        id=task_id,
+        tenant_id=tenant,
+        type="model_import",
+        status="pending",
+        progress=0,
+        params=task_params,
+        created_by=user,
+    )
+    svc.db.add(task)
+    svc.db.commit()
+    log.info(
+        "model import enqueued: task=%s model=%s version=%s source=%s revision=%s",
+        task_id, model_name, version, req.source, snapshot.resolved_revision,
+    )
+    return {
+        "task_id": task_id,
+        "status": "pending",
+        "model_name": model_name,
+        "version": version,
+        "source": req.source,
+        "resolved_revision": snapshot.resolved_revision,
+        "file_count": len(prepared.files),
+        "total_bytes": _json_safe_int64(prepared.size_bytes),
+    }
 
 
 @router.get("/models/{model_name}/versions")
@@ -591,10 +1144,10 @@ async def delete_model_version(model_name: str, version: str, request: Request, 
 
 @router.get("/models/{model_name}/versions/{version}/files")
 async def list_model_version_files(model_name: str, version: str, request: Request, svc: Services = Depends(get_svc)):
-    """List every file in a version's S3 prefix (the full artifact bundle).
+    """List every file in a version's S3 prefix or direct NFS directory.
 
-    The versions table only shows the single primary file_path (ONNX after
-    deploy); this endpoint exposes the siblings (original .pt, extra exports).
+    The versions table only shows the single primary file_path; this endpoint
+    exposes companions such as weight shards, tokenizer files, and IR binaries.
     """
     tenant = request.headers.get("X-Tenant-Id", "default")
     m = svc.model.get_model(tenant, model_name)
@@ -612,11 +1165,12 @@ async def download_model_version(
     path: Optional[str] = None,
     svc: Services = Depends(get_svc),
 ):
-    """Stream a model version's artifact bytes.
+    """Stream a model version's artifact bytes from S3 or direct NFS.
 
-    Without ``path`` this streams the registered primary artifact; with
-    ``path`` it streams one named sibling from the version's S3 prefix (see
-    GET .../files).
+    Without ``path`` this returns the registered primary artifact; with
+    ``path`` it returns one named sibling from the version bundle (see
+    GET .../files). NFS files use FileResponse and support range requests
+    without loading multi-gigabyte weights into API-process memory.
     """
     tenant = request.headers.get("X-Tenant-Id", "default")
     m = svc.model.get_model(tenant, model_name)
@@ -625,6 +1179,21 @@ async def download_model_version(
     v = svc.model.get_version(tenant, m["id"], version)
     if not v or not v.get("file_path"):
         raise not_found()
+    metadata = v.get("metadata") or {}
+    if (
+        str(v.get("file_path") or "").startswith("nfs://")
+        or str(metadata.get("bundle_uri") or "").startswith("nfs://")
+    ):
+        resolved = svc.model.resolve_nfs_download(tenant, m["id"], v, path or "")
+        if resolved is None:
+            raise not_found()
+        local_path, _source_uri = resolved
+        return FileResponse(
+            local_path,
+            media_type="application/octet-stream",
+            filename=local_path.name,
+        )
+
     import io
 
     buf = io.BytesIO()
@@ -842,7 +1411,17 @@ async def try_model_version(
     return result
 
 
-@router.post("/models/{model_name}/versions/{version}/deploy")
+@router.post(
+    "/models/{model_name}/versions/{version}/deploy",
+    response_model=DeployResponse,
+    summary="Deploy a model version with explicit compute and runtime settings",
+    operation_id="deployModelVersion",
+    responses={
+        400: {"model": ModelUploadErrorResponse, "description": "Version has no deployable artifact, or artifact/runtime/resources are invalid"},
+        404: {"model": ModelUploadErrorResponse, "description": "Model not found"},
+        409: {"model": ModelUploadErrorResponse, "description": "A deployment or undeployment transition is already in progress"},
+    },
+)
 async def deploy_model_version(
     model_name: str, version: str, req: DeployRequest, request: Request, svc: Services = Depends(get_svc),
 ):
@@ -855,7 +1434,12 @@ async def deploy_model_version(
     the deploy pipeline once conversion finishes.
     """
     import logging
-    from app.clients.k8s import sanitize_k8s_name, serving_isvc_name
+    from app.clients.k8s import (
+        sanitize_k8s_label,
+        serving_isvc_name,
+        validate_resource_quantity,
+        validate_serving_domain,
+    )
     from app.core.util import new_id
     from app.models.orm import AsyncTask
 
@@ -872,6 +1456,14 @@ async def deploy_model_version(
         # deployment needs a physical artifact (S3 file), so surface a clear error.
         raise error(400, "model version has no deployable artifact in NereidForge storage")
     md = v.get("metadata") or {}
+    deploy_status = str(md.get("deploy_status") or "")
+    if (v.get("status") or "") == "deploying" or deploy_status == "deploying":
+        raise error(409, "a deployment is already in progress for this model version")
+    if deploy_status == "terminating":
+        # mark_terminating deliberately keeps the row status "deployed" so the
+        # Deployments page remains visible; checking only status would therefore
+        # allow a new rollout to race deletion and its verification task.
+        raise error(409, "an undeployment is already in progress for this model version")
     if not artifact_capability_permitted(md, "deploy"):
         artifact_kind = str(md.get("artifact_format") or "this artifact")
         raise error(
@@ -880,11 +1472,27 @@ async def deploy_model_version(
             "no compatible deployment workflow is available",
         )
 
-    # Use model_uri from request if provided, otherwise fall back to version metadata
-    model_uri = req.model_uri or str(md.get("onnx_uri", "") or md.get("weights_uri", "") or v.get("file_path", ""))
+    declared_format = str(md.get("artifact_format", "") or "")
+    primary_file = str(md.get("primary_file", "") or "")
+    nfs_bundle_uri = str(md.get("bundle_uri", "") or "")
+    if nfs_bundle_uri.startswith("nfs://"):
+        # Direct NFS versions always deploy from their registered model root;
+        # primary_file selects the GGUF/ONNX/IR entry inside that read-only mount.
+        model_uri = nfs_bundle_uri
+    elif declared_format in (FORMAT_HUGGINGFACE, FORMAT_GGUF):
+        # LLM versions are versioned bundles. Never let a request redirect a
+        # deployment to a different prefix or turn config.json into a single
+        # file download. GGUF still records its selected primary object because
+        # a repository may contain several quantizations.
+        model_uri = str(md.get("bundle_uri", "") or v.get("file_path", ""))
+    else:
+        # Use model_uri from request if provided, otherwise fall back to version metadata.
+        model_uri = req.model_uri or str(
+            md.get("onnx_uri", "") or md.get("weights_uri", "") or v.get("file_path", "")
+        )
     if not model_uri:
         log.error("deploy failed: no artifact found for model=%s version=%s metadata=%s", model_name, version, md)
-        raise error(400, "model has no deployable artifact (onnx/pt)")
+        raise error(400, "model has no deployable artifact (onnx/pt/HuggingFace/GGUF)")
     log.info("deploy: model_uri=%s", model_uri)
 
     explicit_runtime = (req.runtime_type or req.runtime or "").strip()
@@ -894,8 +1502,28 @@ async def deploy_model_version(
     # OpenVINO IR (.xml/.bin) only works on OVMS. When the caller leaves the
     # choice to the backend we auto-select; an explicitly different runtime is
     # a user error worth surfacing (silent rewrite would hide a UI mismatch).
-    artifact_fmt = serving_format(model_uri)
-    if artifact_fmt == FORMAT_OPENVINO_IR:
+    artifact_fmt = (
+        declared_format
+        if declared_format in (FORMAT_HUGGINGFACE, FORMAT_GGUF)
+        else serving_format(primary_file if nfs_bundle_uri.startswith("nfs://") else model_uri)
+    )
+    if artifact_fmt == FORMAT_HUGGINGFACE:
+        if explicit_runtime and not is_vllm_runtime(explicit_runtime):
+            raise error(400, "a HuggingFace model directory requires the vLLM runtime")
+        runtime_type = explicit_runtime or RUNTIME_VLLM
+        if "vllm" not in runtime_type.lower():
+            # The old HuggingFace label selected TGI, but NF's bundle contract
+            # and OpenAI-compatible launch command are implemented by vLLM.
+            runtime_type = RUNTIME_VLLM
+    elif artifact_fmt == FORMAT_GGUF:
+        if explicit_runtime and not is_llama_cpp_runtime(explicit_runtime):
+            raise error(400, "GGUF artifacts require the llama.cpp RPC runtime")
+        runtime_type = explicit_runtime or RUNTIME_LLAMA_CPP_RPC
+    elif is_llama_cpp_runtime(runtime_type):
+        raise error(400, "llama.cpp RPC supports only GGUF model artifacts")
+    elif is_vllm_runtime(runtime_type):
+        raise error(400, "vLLM requires a validated HuggingFace model directory")
+    elif artifact_fmt == FORMAT_OPENVINO_IR:
         if explicit_runtime and "openvino" not in explicit_runtime.lower():
             raise error(
                 400,
@@ -914,18 +1542,98 @@ async def deploy_model_version(
             "TensorRT serving path ships",
         )
 
+    warnings: list[str] = []
+    rpc_servers: list[str] = []
+    node = ""
+    requested_domain = (req.domain or "").strip()
+    nfs_uri = ""
+    try:
+        node = normalize_node_name(req.node)
+        if model_uri.startswith("nfs://"):
+            from app.services.model_import import configured_nfs_roots, parse_nfs_uri
+
+            nfs_source = parse_nfs_uri(
+                model_uri,
+                tenant,
+                configured_nfs_roots(svc.admin.get_system_config()),
+            )
+            # Canonicalize quoting and require the same tenant allowlist at
+            # deployment time instead of trusting stored metadata indefinitely.
+            model_uri = nfs_source.uri()
+            nfs_uri = model_uri
+        if req.cpu_request and req.cpu_request.strip():
+            validate_resource_quantity(req.cpu_request, "cpu_request")
+        if req.memory_request and req.memory_request.strip():
+            validate_resource_quantity(req.memory_request, "memory_request")
+        if requested_domain:
+            requested_domain = validate_serving_domain(requested_domain)
+        if req.tensor_parallel_size and req.tensor_parallel_size > req.gpu_count:
+            raise ValueError("tensor_parallel_size cannot exceed gpu_count")
+        if artifact_fmt == FORMAT_HUGGINGFACE:
+            from app.services.accelerators import normalize_vendor
+
+            if normalize_vendor(req.gpu or "cpu") != "nvidia":
+                raise ValueError(
+                    "HuggingFace/vLLM serving currently requires an NVIDIA GPU; "
+                    "AMD, Intel, and CPU images are not validated for this endpoint"
+                )
+            warnings.append("vllm_vram_fit_not_verified")
+        elif artifact_fmt == FORMAT_GGUF:
+            from app.services.accelerators import normalize_vendor
+
+            if normalize_vendor(req.gpu or "cpu") != "cpu":
+                raise ValueError(
+                    "the llama.cpp RPC main predictor is CPU-only; configure "
+                    "accelerator resources on the external RPC Workers"
+                )
+            if req.gpu_count != 1:
+                raise ValueError("the llama.cpp RPC main predictor does not request GPUs")
+            if req.tensor_parallel_size is not None:
+                raise ValueError("tensor_parallel_size applies only to single-node vLLM")
+            rpc_servers = normalize_rpc_endpoints(req.rpc_servers, required=True)
+        else:
+            if req.rpc_servers:
+                raise ValueError("rpc_servers apply only to the llama.cpp RPC runtime")
+            if req.tensor_parallel_size is not None or req.max_model_len is not None:
+                raise ValueError(
+                    "tensor_parallel_size applies only to vLLM and max_model_len "
+                    "applies only to vLLM/llama.cpp"
+                )
+            if req.gpu_count > 1:
+                raise ValueError("gpu_count greater than one is supported only for vLLM")
+        if node:
+            from app.clients.gpu_capacity import validate_node_placement
+            from app.services.accelerators import normalize_vendor
+
+            vendor = normalize_vendor(req.gpu or "cpu") or "cpu"
+            await asyncio.to_thread(
+                validate_node_placement, node, vendor, req.gpu_count,
+            )
+    except ValueError as exc:
+        raise error(400, str(exc)) from exc
+
     runtime_image = req.runtime_image or ""
     if not runtime_image:
-        # Infer the image from the configured serving.runtime_images mapping
-        # (customer-tunable; falls back to triton).
         rt_lower = runtime_type.lower()
-        img_url = config.serving.runtime_images.get(
-            "triton" if "triton" in rt_lower else
-            ("openvino" if "openvino" in rt_lower else
-             ("torch" if ("torch" in rt_lower or "pytorch" in rt_lower) else
-              ("huggingface" if "huggingface" in rt_lower else "")))
-        )
-        runtime_image = img_url or serving_image("triton")
+        if artifact_fmt == FORMAT_HUGGINGFACE:
+            # HuggingFace is served by vLLM, not the legacy TGI label retained
+            # in older configuration files.
+            img_url = config.serving.runtime_images.get("vllm", "")
+        elif artifact_fmt == FORMAT_GGUF:
+            img_url = config.serving.runtime_images.get("llama_cpp_rpc", "")
+        else:
+            # Infer the image from the configured serving.runtime_images mapping
+            # (customer-tunable; falls back to triton).
+            img_url = config.serving.runtime_images.get(
+                "triton" if "triton" in rt_lower else
+                ("openvino" if "openvino" in rt_lower else
+                 ("torch" if ("torch" in rt_lower or "pytorch" in rt_lower) else ""))
+            )
+        if artifact_fmt == FORMAT_GGUF:
+            runtime_image = img_url or nf_image("inference/model-server-llama-cpp")
+        else:
+            fallback = "vllm" if artifact_fmt == FORMAT_HUGGINGFACE else "triton"
+            runtime_image = img_url or serving_image(fallback)
 
     is_name = serving_isvc_name(m["id"], version)
     ns = config.serving.namespace or "nereidforge"
@@ -936,21 +1644,17 @@ async def deploy_model_version(
     # configured. system_config (Admin settings) wins; fall back to the
     # serving.platform_domain from the config file. Without either, no
     # IngressRoute is created and the predictor stays cluster-internal.
-    domain = ""
+    domain = requested_domain
     syscfg = svc.admin.get_system_config()
     platform_domain = str(syscfg.get("platform_domain", "") or config.serving.platform_domain or "")
-    if platform_domain:
-        model_type = sanitize_k8s_name(m["id"])[:24]
-        short_ver = sanitize_k8s_name(version)
+    if not domain and platform_domain:
+        model_type = sanitize_k8s_label(m["id"])[:24].rstrip("-") or "model"
+        short_ver = sanitize_k8s_label(version)
         if len(short_ver) > 12:
-            short_ver = short_ver[-12:]
+            short_ver = short_ver[-12:].strip("-")
+        short_ver = short_ver or "version"
         suffix = config.serving.domain_suffix or "inference"
         domain = f"{model_type}-{short_ver}.{suffix}.{platform_domain}"
-
-    # Reject duplicate submits: one in-flight deploy per model version. The
-    # worker flips the status to deployed/deploy_failed when it finishes.
-    if (v.get("status") or "") == "deploying":
-        raise error(409, "a deployment is already in progress for this model version")
 
     # Conversion details ride along in the task params; the worker runs the
     # (potentially 5-10 minute) ONNX export before submitting the deploy KFP
@@ -964,12 +1668,22 @@ async def deploy_model_version(
         "model_name": model_name,
         "version": version,
         "model_uri": model_uri,
+        "nfs_uri": nfs_uri,
+        "artifact_format": artifact_fmt,
         "runtime_type": runtime_type,
         "runtime_image": runtime_image,
         # Device selection: req.gpu carries the vendor/resource chosen in the
         # deploy dialog ("0" = CPU). req.target is the deploy flavor ("kserve")
         # and must NOT be used as the device (it made every deploy land on CPU).
         "gpu": (req.gpu if req.gpu and req.gpu != "0" else "cpu"),
+        "node": node,
+        "gpu_count": req.gpu_count,
+        "cpu_request": (req.cpu_request or "").strip(),
+        "memory_request": (req.memory_request or "").strip(),
+        "tensor_parallel_size": req.tensor_parallel_size,
+        "max_model_len": req.max_model_len,
+        "rpc_servers": rpc_servers,
+        "primary_file": primary_file,
         "is_name": is_name,
         "ns": ns,
         "domain": domain,
@@ -1002,6 +1716,7 @@ async def deploy_model_version(
         "image": runtime_image,
         "domain": domain,
         "url": f"http://{domain}" if domain else "",
+        "warnings": warnings,
         "message": "deployment started",
     }
 
@@ -1038,9 +1753,15 @@ async def undeploy_model_version(model_name: str, version: str, request: Request
     return {"undeployed": True, "service": is_name, "run_id": run_id, "task_id": task_id}
 
 
-@router.get("/models/{model_name}/versions/{version}/serving")
+@router.get(
+    "/models/{model_name}/versions/{version}/serving",
+    response_model=ServingStatusResponse,
+    response_model_exclude_none=True,
+    summary="Get model version lifecycle, readiness, and OpenAI endpoint discovery",
+    operation_id="getModelVersionServingStatus",
+)
 async def serving_status(model_name: str, version: str, request: Request, svc: Services = Depends(get_svc)):
-    """Return the serving status for a model version.
+    """Return lifecycle state, live readiness, and LLM endpoint discovery fields.
 
     States (version.status + metadata.deploy_status):
       deploying     -> {deployed:false, state:"deploying"} (UI shows spinner)
@@ -1049,6 +1770,7 @@ async def serving_status(model_name: str, version: str, request: Request, svc: S
       anything else -> {deployed:false}
     """
     from app.clients.k8s import serving_isvc_name, serving_reader
+    from app.services.models import is_llm_deployment, openai_endpoint_info
 
     tenant = request.headers.get("X-Tenant-Id", "default")
     m = svc.model.get_model(tenant, model_name)
@@ -1060,7 +1782,14 @@ async def serving_status(model_name: str, version: str, request: Request, svc: S
     meta = (v or {}).get("metadata") or {}
     domain = str(meta.get("domain", "") or "").strip()
     url = f"http://{domain}" if domain else ""
-    base = {"service": is_name, "url": url, "domain": domain}
+    ns = _tenant_namespace(tenant)
+    llm = is_llm_deployment(meta, str(meta.get("runtime", "") or ""))
+    base = {
+        "service": is_name,
+        "url": url,
+        "domain": domain,
+        **openai_endpoint_info(is_name, ns, domain, llm),
+    }
 
     if status == "deploying" or meta.get("deploy_status") == "deploying":
         return {**base, "deployed": False, "state": "deploying"}
@@ -1082,7 +1811,6 @@ async def serving_status(model_name: str, version: str, request: Request, svc: S
         return {**base, "deployed": False}
 
     # Deployed: report live readiness so the UI can show rollout degradation.
-    ns = _tenant_namespace(tenant)
     ready = True
     err = ""
     if serving_reader.available:

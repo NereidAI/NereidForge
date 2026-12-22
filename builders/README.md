@@ -14,6 +14,7 @@ image helpers rather than constructing registry URLs in individual builds.
 | `trainer-paddle/` | `trainer/paddle-{cpu,cu}` detection | train | `SCRIPT=train\|evaluate\|export\|profile` |
 | `trainer-llm-cu/`, `trainer-llm-rocm/`, `trainer-llm-xpu/` | `trainer/llm-{cu,rocm,xpu}` fine-tuning | train | `python /app/llm_train.py` |
 | `ml-backend/`, `ml-backend-custom/` | `prediction/ml-backend*` Label Studio integration | prediction | gunicorn `_wsgi:app` on port 9090 |
+| `inference-model-server-llama-cpp/` | `inference/model-server-llama-cpp` CPU main server with external GGML RPC | prediction | none; NF runs its model downloader then `/app/llama-server` |
 | `evaluator/` | `train/evaluator` evaluation sidecar | train | `python /app/evaluate.py` |
 | `optimizer/` | `train/optimizer` model conversion | train | `python /app/optimize.py` |
 | `notebook-base/` | `prediction/jupyter-base` workbench | prediction | `jupyter lab` on port 8888 |

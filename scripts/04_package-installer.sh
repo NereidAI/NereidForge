@@ -100,6 +100,7 @@ import sys
 manifest = pathlib.Path(sys.argv[1])
 version = sys.argv[2]
 expected = {
+    "inference-model-server-llama-cpp",
     "inference-model-server-openvino-xpu",
     "ml-backend",
     "ml-backend-custom",
@@ -211,6 +212,7 @@ expected = {
     f"ghcr.io/nereidai/nereidforge-backend:{version}",
     f"ghcr.io/nereidai/nereidforge-frontend:{version}",
     f"ghcr.io/nereidai/ml-backend:{version}",
+    f"ghcr.io/nereidai/inference-model-server-llama-cpp:{version}",
     f"ghcr.io/nereidai/inference-model-server-openvino-xpu:{version}",
 }
 missing = sorted(expected - references)

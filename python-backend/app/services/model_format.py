@@ -21,6 +21,7 @@ import io
 import logging
 import posixpath
 import zipfile
+from collections.abc import Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,8 @@ FORMAT_PYTORCH_CHECKPOINT = "pytorch-checkpoint"
 FORMAT_KERAS = "keras"
 FORMAT_TFLITE = "tflite"
 FORMAT_GGUF = "gguf"
+# FORMAT_HUGGINGFACE identifies a directory rooted at config.json with weights.
+FORMAT_HUGGINGFACE = "huggingface"
 FORMAT_ASCEND_OM = "ascend-om"
 FORMAT_PADDLE = "paddle"
 
@@ -84,6 +87,17 @@ ARTIFACT_FORMATS = (
         "compiled": True,
     },
     {
+        "id": FORMAT_HUGGINGFACE,
+        "label": "HuggingFace model directory",
+        "extensions": (
+            ".json", ".safetensors", ".bin", ".model", ".jinja", ".txt",
+        ),
+        "primary_extensions": (),
+        "primary_names": ("config.json",),
+        "capabilities": ("download", "deploy"),
+        "compiled": False,
+    },
+    {
         "id": FORMAT_ASCEND_OM,
         "label": "Ascend OM model",
         "extensions": (".om",),
@@ -96,7 +110,7 @@ ARTIFACT_FORMATS = (
         "label": "GGUF model",
         "extensions": (".gguf",),
         "primary_extensions": (".gguf",),
-        "capabilities": ("download",),
+        "capabilities": ("download", "deploy"),
         "compiled": False,
     },
     {
@@ -143,12 +157,17 @@ def artifact_capability_permitted(metadata: dict, capability: str) -> bool:
 
 
 def artifact_format_for_primary(path: str) -> dict | None:
-    """artifact_format_for_primary matches only primary suffixes, never companions."""
+    """Match one root primary name or primary suffix, never ordinary companions.
+
+    Exact primary names are compared against the complete relative path so a
+    nested tokenizer or subdirectory ``config.json`` cannot identify a model.
+    """
     lowered = path.lower()
     return next(
         (
             item for item in ARTIFACT_FORMATS
-            if lowered.endswith(tuple(item["primary_extensions"]))
+            if lowered in tuple(item.get("primary_names", ()))
+            or lowered.endswith(tuple(item["primary_extensions"]))
         ),
         None,
     )
@@ -167,6 +186,24 @@ def normalize_artifact_relative_path(value: str) -> str:
     if normalized in ("", ".", "..") or normalized.startswith("../"):
         raise ValueError("unsafe artifact path")
     return normalized
+
+
+def validate_huggingface_bundle_files(paths: Iterable[str]) -> list[str]:
+    """Validate one HF directory by its relative object names.
+
+    Upload and deployment both use this contract: ``config.json`` must be at
+    the bundle root, at least one standard weight file must be present, and
+    every name must stay inside the download root. The returned sorted names
+    are safe to join to that root and preserve nested tokenizer directories.
+    """
+    normalized = [normalize_artifact_relative_path(path) for path in paths]
+    if "config.json" not in normalized:
+        raise ValueError("HuggingFace model directory requires root config.json")
+    if not any(path.lower().endswith((".safetensors", ".bin")) for path in normalized):
+        raise ValueError(
+            "HuggingFace model directory requires at least one .safetensors or .bin weights file"
+        )
+    return sorted(normalized)
 
 
 # File suffixes the conversion pipeline knows how to turn into ONNX.
@@ -219,6 +256,8 @@ def serving_format(uri: str) -> str | None:
         return FORMAT_TENSORRT_PLAN
     if path.endswith(".onnx"):
         return FORMAT_ONNX
+    if path.endswith(".gguf"):
+        return FORMAT_GGUF
     return None
 
 

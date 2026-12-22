@@ -15,14 +15,15 @@ import hashlib
 import io
 import os
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, select, update
 from sqlalchemy.orm import Session
 
 from app.clients.kfp import KFPClient
 from app.clients.s3 import SeaweedFSClient
-from app.core.util import iso, new_id, page_bounds, paginate
+from app.core.util import iso, new_id, now_utc, page_bounds, paginate
 from app.db.session import SessionLocal
 from app.models.orm import AsyncTask, Dataset, DatasetVersion
 
@@ -125,15 +126,40 @@ def _version_dict(v: DatasetVersion) -> dict[str, Any]:
     }
 
 
+_SENSITIVE_TASK_PARAM_KEYS = ("source_token", "source_token_encrypted")
+_WORKER_LEASE_PARAM_KEYS = ("_worker_owner",)
+_TASK_TERMINAL_STATUSES = ("paused", "cancelled", "completed", "failed")
+
+
+def public_async_task_params(params: dict[str, Any] | None) -> dict[str, Any]:
+    """Copy task parameters while masking one-time model-import credentials."""
+    public = dict(params or {})
+    for key in _SENSITIVE_TASK_PARAM_KEYS:
+        if key in public:
+            public[key] = "***"
+    for key in _WORKER_LEASE_PARAM_KEYS:
+        public.pop(key, None)
+    return public
+
+
+def strip_sensitive_task_params(params: dict[str, Any] | None) -> dict[str, Any]:
+    """Return task parameters with credentials and worker lease data discarded."""
+    clean = dict(params or {})
+    for key in _SENSITIVE_TASK_PARAM_KEYS + _WORKER_LEASE_PARAM_KEYS:
+        clean.pop(key, None)
+    return clean
+
+
 def _async_task_dict(t: AsyncTask) -> dict[str, Any]:
-    """Serialize an AsyncTask to the API response shape."""
+    """Serialize an AsyncTask without exposing one-time repository credentials."""
+    params = public_async_task_params(t.params)
     return {
         "id": t.id,
         "tenant_id": t.tenant_id,
         "type": t.type,
         "status": t.status,
         "progress": t.progress,
-        "params": t.params or {},
+        "params": params,
         "error_message": t.error_message,
         "created_by": t.created_by,
         "created_at": iso(t.created_at),
@@ -907,6 +933,132 @@ class DatasetService:
         )
         return _async_task_dict(t) if t else None
 
+    def claim_async_task(
+        self, task_id: str, owner: str, *, now: datetime | None = None
+    ) -> bool:
+        """Atomically claim one pending task for a named worker process.
+
+        The conditional ``pending`` update is the mutual-exclusion boundary for
+        multiple Worker replicas. ``owner`` is stored only in private task
+        parameters and is required by later heartbeat updates. Cancellation
+        races are safe: a cancelled row no longer matches the claim predicate.
+        """
+        current = self.db.get(AsyncTask, task_id)
+        if current is None:
+            return False
+        if current.status != "pending":
+            self.db.commit()
+            return False
+        params = dict(current.params or {})
+        params["_worker_owner"] = owner
+        claimed_at = now or now_utc()
+        result = self.db.execute(
+            update(AsyncTask)
+            .where(AsyncTask.id == task_id, AsyncTask.status == "pending")
+            .values(
+                status="processing",
+                started_at=claimed_at,
+                completed_at=None,
+                updated_at=claimed_at,
+                error_message="",
+                params=params,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        self.db.commit()
+        return result.rowcount == 1
+
+    def heartbeat_async_task(
+        self, task_id: str, owner: str, *, now: datetime | None = None
+    ) -> bool:
+        """Refresh a live task lease only while its original owner still runs it.
+
+        Paused tasks intentionally do not heartbeat; recovery scans only
+        ``processing`` rows. A false result means the task was cancelled,
+        completed, failed, or claimed by somebody else.
+        """
+        result = self.db.execute(
+            update(AsyncTask)
+            .where(
+                AsyncTask.id == task_id,
+                AsyncTask.status == "processing",
+                AsyncTask.params["_worker_owner"].as_string() == owner,
+            )
+            .values(updated_at=now or now_utc())
+            .execution_options(synchronize_session=False)
+        )
+        self.db.commit()
+        return result.rowcount == 1
+
+    def recover_expired_async_tasks(
+        self, timeout_seconds: float, *, now: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        """Fail processing tasks whose heartbeat has been stale past the lease.
+
+        Expired work is surfaced as failed rather than automatically retried:
+        imports, dataset writes, and external deployment steps are not all
+        idempotent. The caller receives each recovered task's type and original
+        parameters so the Worker can release model-version deployment state.
+
+        Each row is updated conditionally on its observed ``updated_at``. A
+        heartbeat that lands after the candidate read changes that timestamp
+        and causes the recovery update to affect zero rows.
+        """
+        if timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be positive")
+        current_time = now or now_utc()
+        rows = self.db.scalars(
+            select(AsyncTask).where(AsyncTask.status == "processing")
+        ).all()
+        recovered: list[dict[str, Any]] = []
+        for task in rows:
+            heartbeat = task.updated_at or task.started_at or task.created_at
+            if heartbeat is None:
+                continue
+            if heartbeat.tzinfo is None:
+                heartbeat = heartbeat.replace(tzinfo=timezone.utc)
+            if current_time - heartbeat <= timedelta(seconds=timeout_seconds):
+                continue
+
+            task_id = task.id
+            task_type = task.type
+            original_params = dict(task.params or {})
+            observed_updated_at = task.updated_at
+            statement = update(AsyncTask).where(
+                AsyncTask.id == task_id,
+                AsyncTask.status == "processing",
+            )
+            if observed_updated_at is None:
+                statement = statement.where(AsyncTask.updated_at.is_(None))
+            else:
+                statement = statement.where(
+                    AsyncTask.updated_at == observed_updated_at
+                )
+            message = (
+                f"worker lease expired after {timeout_seconds:g}s without a "
+                "heartbeat; task was not retried automatically"
+            )
+            result = self.db.execute(
+                statement.values(
+                    status="failed",
+                    error_message=message,
+                    completed_at=current_time,
+                    updated_at=current_time,
+                    params=strip_sensitive_task_params(original_params),
+                ).execution_options(synchronize_session=False)
+            )
+            if result.rowcount != 1:
+                self.db.rollback()
+                continue
+            self.db.commit()
+            recovered.append({
+                "id": task_id,
+                "type": task_type,
+                "params": original_params,
+                "error_message": message,
+            })
+        return recovered
+
     def set_async_task_progress(self, id: str, progress: int, status: str) -> None:
         """Update async task progress/status (used by the worker).
 
@@ -918,24 +1070,33 @@ class DatasetService:
         t = self.db.get(AsyncTask, id)
         if t:
             t.progress = progress
-            if t.status not in ("paused", "cancelled", "completed", "failed"):
+            if t.status not in _TASK_TERMINAL_STATUSES:
                 t.status = status
+                t.updated_at = now_utc()
             self.db.commit()
 
     def fail_async_task(self, id: str, msg: str) -> None:
-        """Mark an async task as failed."""
+        """Mark an async task failed and discard one-time source credentials."""
         t = self.db.get(AsyncTask, id)
-        if t and t.status != "cancelled":
+        if t and t.status not in ("cancelled", "completed"):
+            finished_at = now_utc()
             t.status = "failed"
             t.error_message = msg
+            t.completed_at = finished_at
+            t.updated_at = finished_at
+            t.params = strip_sensitive_task_params(t.params)
             self.db.commit()
 
     def complete_async_task(self, id: str) -> None:
         """Mark an async task as completed (progress 100)."""
         t = self.db.get(AsyncTask, id)
-        if t and t.status != "cancelled":
+        if t and t.status not in ("cancelled", "failed"):
+            finished_at = now_utc()
             t.status = "completed"
             t.progress = 100
+            t.completed_at = finished_at
+            t.updated_at = finished_at
+            t.params = strip_sensitive_task_params(t.params)
             self.db.commit()
 
     def merge_async_task_params(self, id: str, extra: dict[str, Any]) -> None:
@@ -966,8 +1127,13 @@ class DatasetService:
             t.params = params
         if action == "cancel":
             t.status = "cancelled"
+            # Cancellation is terminal and there is no token-bearing retry path.
+            params = strip_sensitive_task_params(params)
+            t.params = params
         elif action == "resume" and t.status == "paused":
             t.status = "processing"
+            # A long pause must not be judged stale immediately on resume.
+            t.updated_at = now_utc()
         elif action == "pause" and t.status == "processing":
             t.status = "paused"
         self.db.commit()

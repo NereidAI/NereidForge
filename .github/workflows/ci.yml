@@ -285,6 +285,17 @@ jobs:
           sbom: false
           cache-from: type=gha,scope=train-evaluator
           cache-to: type=gha,mode=max,scope=train-evaluator
+      - name: Warm CPU llama.cpp server with GGML RPC
+        uses: docker/build-push-action@v6
+        with:
+          context: builders/inference-model-server-llama-cpp
+          file: builders/inference-model-server-llama-cpp/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=inference-model-server-llama-cpp
+          cache-to: type=gha,mode=max,scope=inference-model-server-llama-cpp
       - name: Warm Intel GPU OVMS (single-arch exception, treaty §19.2.1)
         uses: docker/build-push-action@v6
         with:

@@ -377,6 +377,103 @@ class BuilderDockerfileContractTest(unittest.TestCase):
             self.assertIn("annotations: ${{ steps.stamp.outputs.annotations }}", job)
             self.assertNotIn("index,manifest:org.opencontainers", job)
 
+    def test_llama_cpp_server_source_runtime_and_network_contract(self):
+        """test_llama_cpp_server_source_runtime_and_network_contract pins the
+        immutable upstream revision and the exact predictor runtime contract.
+
+        The image is only the external-RPC main server: it must expose the
+        executable and shared libraries under /app, retain /bin/sh and the
+        Python standard-library downloader modules, and avoid UI asset or
+        regional-network downloads during the build.
+        """
+        text = (BUILDERS / "inference-model-server-llama-cpp" / "Dockerfile").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("ARG LLAMA_CPP_VERSION=v1.2.0", text)
+        self.assertIn(
+            "ARG LLAMA_CPP_COMMIT=7b923e60af99239b876f33c192b736623ab573cf",
+            text,
+        )
+        self.assertIn(
+            "ARG LLAMA_CPP_REPOSITORY=https://github.com/ggml-org/llama.cpp",
+            text,
+        )
+        self.assertIn(
+            "ARG LLAMA_CPP_SHA256=f9de435f3b356d0be32198a3db551c100dcf2f6a4c"
+            "85afb9c0f69a986a422fc0",
+            text,
+        )
+        self.assertIn("sha256sum -c -", text)
+        self.assertIn("-iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*'", text)
+        self.assertIn("-exec cp --parents {} /opt/llama-cpp-licenses/ \\;", text)
+        self.assertIn(
+            "COPY --from=build /opt/llama-cpp-licenses/ /licenses/upstream/",
+            text,
+        )
+        for option in (
+            "-DLLAMA_BUILD_IS_DEV=OFF",
+            "-DBUILD_SHARED_LIBS=ON",
+            "-DGGML_NATIVE=OFF",
+            "-DGGML_RPC=ON",
+            "-DLLAMA_BUILD_SERVER=ON",
+            "-DLLAMA_BUILD_APP=OFF",
+            "-DLLAMA_BUILD_UI=OFF",
+            "-DLLAMA_USE_PREBUILT_UI=OFF",
+            "-DLLAMA_OPENSSL=OFF",
+        ):
+            self.assertIn(option, text)
+        self.assertIn(
+            "COPY --from=build /tmp/llama-cpp-build/bin/llama-server /app/llama-server",
+            text,
+        )
+        self.assertIn(
+            "COPY --from=build /tmp/llama-cpp-build/bin/lib*.so* /app/lib/",
+            text,
+        )
+        self.assertIn("ENV LD_LIBRARY_PATH=/app/lib", text)
+        self.assertIn("ca-certificates libgomp1 libstdc++6", text)
+        self.assertIn("test -x /bin/sh", text)
+        self.assertIn(
+            "python3 -c 'import datetime, hashlib, hmac, json, os, pathlib, "
+            "shutil, urllib.request'",
+            text,
+        )
+        self.assertNotRegex(text, r"(?m)^(?:ENTRYPOINT|CMD)\b")
+        self.assertNotIn("rpc-server", text)
+        self.assertIn('ARG APT_MIRROR=""', text)
+        lowered = text.lower()
+        for forbidden in (
+            "aliyun",
+            "npmmirror",
+            "tuna.tsinghua",
+            "hf-mirror.com",
+            "goproxy.cn",
+            "download.pytorch.org",
+        ):
+            self.assertNotIn(forbidden, lowered)
+        self.assertNotRegex(
+            text,
+            r"(?i)(?:http_proxy|https_proxy|pip_index_url|pip_trusted_host)"
+            r"\s*=\s*https?://",
+        )
+
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn(
+            "inference/model-server-llama-cpp $(VERSION)", makefile
+        )
+        self.assertIn("build-llama-cpp:", makefile)
+        build_script = (BUILDERS / "build.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "inference-model-server-llama-cpp) TARGET=\"build-llama-cpp\" ;;",
+            build_script,
+        )
+        workflow = (ROOT / ".github" / "workflows" / "publish-images.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "ghcr.io/nereidai/inference-model-server-llama-cpp:", workflow
+        )
+
     def test_release_dockerfiles_retain_standard_oci_annotation_labels(self):
         inventory = json.loads(
             (BUILDERS / "image-inventory.json").read_text(encoding="utf-8")

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.images import nf_image, serving_image
 
@@ -301,6 +301,74 @@ class CvatConfig(BaseModel):
     timeout: int = 30
 
 
+# NFS_ROOT_ID_PATTERN constrains public aliases and derived ``nfs-*`` volume names.
+NFS_ROOT_ID_PATTERN = r"[a-z][a-z0-9-]{0,47}"
+
+
+class ModelNfsRootConfig(BaseModel):
+    """Define one administrator-approved NFS export for direct model imports.
+
+    ``mount_path`` is the read-only local mount visible to the API and Worker;
+    ``export`` is the absolute NFS server path used by predictor volumes.
+    ``tenants`` lists tenant ids allowed to browse the root, or ``["*"]`` for
+    every authenticated tenant. Root ids are public stable aliases so users
+    never supply an arbitrary NFS server or export path.
+    """
+
+    id: str
+    label: str = ""
+    server: str
+    export: str
+    mount_path: str
+    tenants: list[str] = Field(default_factory=lambda: ["*"])
+
+    @field_validator("id")
+    @classmethod
+    def validate_id(cls, value: str) -> str:
+        """Restrict the public alias so it is safe in URIs and volume names."""
+        if not re.fullmatch(NFS_ROOT_ID_PATTERN, value):
+            raise ValueError(
+                "NFS root id must match [a-z][a-z0-9-]{0,47}"
+            )
+        return value
+
+    @field_validator("server")
+    @classmethod
+    def validate_server(cls, value: str) -> str:
+        """Reject empty, whitespace-bearing, or path-like NFS server values."""
+        server = value.strip()
+        if not server or any(char.isspace() for char in server) or "/" in server:
+            raise ValueError("NFS root server must be a DNS name or IP address")
+        return server
+
+    @field_validator("export")
+    @classmethod
+    def validate_export(cls, value: str) -> str:
+        """Require an absolute server export without parent traversal or NUL."""
+        if (
+            not value.startswith("/")
+            or "\x00" in value
+            or ".." in value.split("/")
+        ):
+            raise ValueError("NFS root export must be absolute and contain no '..'")
+        return value
+
+    @field_validator("mount_path")
+    @classmethod
+    def validate_mount_path(cls, value: str) -> str:
+        """Require a non-root absolute API/Worker mount without traversal."""
+        if (
+            not value.startswith("/")
+            or value == "/"
+            or "\x00" in value
+            or ".." in value.split("/")
+        ):
+            raise ValueError(
+                "NFS root mount_path must be absolute, not '/', and contain no '..'"
+            )
+        return value
+
+
 class StorageConfig(BaseModel):
     backend: str = "seaweedfs"
     endpoint: str = ""
@@ -314,6 +382,27 @@ class StorageConfig(BaseModel):
     # being written to S3, so keep the per-request caps bounded.
     upload_max_files: int = 200
     upload_max_bytes: int = 1024 * 1024 * 1024
+    # Model repositories can contain many tokenizer, shard, and adapter files.
+    # This count applies to model-version uploads only; archive expanded bytes
+    # remain bounded by upload_max_bytes to resist decompression bombs.
+    model_upload_max_files: int = 1000
+    # Hub/S3 imports stream multi-gigabyte weights one file at a time, so they
+    # need a larger total cap than browser archive extraction. Unknown remote
+    # sizes are still counted while streaming and cannot exceed this budget.
+    model_import_max_bytes: int = 256 * 1024 * 1024 * 1024
+    # Empty by default: no caller-supplied NFS server, export, or host path is
+    # accepted until an operator explicitly configures an approved root.
+    model_nfs_roots: list[ModelNfsRootConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_unique_nfs_root_ids(self) -> "StorageConfig":
+        """Reject duplicate aliases that would make authorization ambiguous."""
+        seen: set[str] = set()
+        for root in self.model_nfs_roots:
+            if root.id in seen:
+                raise ValueError(f"duplicate NFS model root id: {root.id}")
+            seen.add(root.id)
+        return self
 
 
 class ServingConfig(BaseModel):
@@ -326,17 +415,28 @@ class ServingConfig(BaseModel):
     # Base HTTP URL that predictor containers use to download model artifacts
     # from SeaweedFS S3 (must be reachable from inside the cluster).
     download_url_base: str = "http://seaweedfs-s3.nereidforge.svc.cluster.local:8333"
-    # Runtime name -> image mapping. Keys match the "runtime_type" sent by the UI
-    # / the ClusterServingRuntime names (openvino/triton/torch/huggingface).
-    # openvino_xpu is the NF-built OVMS image carrying the Intel NEO compute
-    # userspace (Arc/Battlemage); selected automatically for Intel GPU deploys.
+    # Existing Secret readable by predictors in the deployment namespace. The
+    # chart injects its operator-configured name/key names into the worker.
+    model_s3_secret_name: str = "seaweedfs-s3-credentials"
+    model_s3_access_key_key: str = "accessKey"
+    model_s3_secret_key_key: str = "secretKey"
+    # Runtime name -> image mapping. Keys produce the UI runtime names
+    # kserve-<name>; vllm serves validated HuggingFace model directories through
+    # an OpenAI-compatible API. openvino_xpu is the NF-built OVMS image carrying
+    # the Intel NEO compute userspace (Arc/Battlemage).
     runtime_images: dict[str, str] = {
         "openvino": serving_image("openvino"),
         "openvino_xpu": nf_image("inference/model-server-openvino-xpu"),
         "triton": serving_image("triton"),
         "torch": serving_image("torch"),
-        "huggingface": "docker.io/huggingface/text-generation-inference:latest",
+        "vllm": serving_image("vllm"),
+        # CPU main service with GGML_RPC enabled; accelerator Workers are
+        # external, explicitly supplied endpoints and are never created by NF.
+        "llama_cpp_rpc": nf_image("inference/model-server-llama-cpp"),
     }
+    # Large model downloads and weight loading can exceed the 30-minute CV
+    # rollout window. This is a wait deadline, not a model-size limit.
+    llm_rollout_timeout_minutes: int = 120
     # Triton config.pbtxt body written inside the serving container. Keep it
     # minimal so the onnxruntime backend auto-completes input/output shapes,
     # avoiding brittle shape hand-writing for each exported model.

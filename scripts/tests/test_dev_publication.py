@@ -46,6 +46,7 @@ AMD_NVIDIA_IMAGES = {
     "trainer-torch-rocm",
 }
 EXPECTED_IMAGES = {
+    "inference-model-server-llama-cpp",
     "inference-model-server-openvino-xpu",
     "ml-backend",
     "ml-backend-custom",
@@ -71,7 +72,7 @@ EXPECTED_IMAGES = {
     "trainer-xpu-base",
 }
 # The two application images are exclusive to the backend-frontend profile;
-# hardware profiles select only the 21 builder images.
+# hardware profiles select only the 22 builder images.
 APPLICATION_IMAGES = {"nereidforge-backend", "nereidforge-frontend"}
 HARDWARE_IMAGES = EXPECTED_IMAGES - APPLICATION_IMAGES
 
@@ -130,10 +131,10 @@ class DevelopmentPublicationTest(unittest.TestCase):
             self.assertNotIn("path-scope", job_block(self.text, name))
 
     def test_complete_image_snapshot_is_published_before_the_three_charts(self):
-        self.assertEqual(len(EXPECTED_IMAGES), 23)
+        self.assertEqual(len(EXPECTED_IMAGES), 24)
         applications = matrix_names(self.text, "publish-applications")
         # Hardware jobs schedule preflight dynamic matrices; the full profile
-        # composes the complete 21-image builder snapshot.
+        # composes the complete 22-image builder snapshot.
         hardware = _composed_profile_names("full")
         # The application images never enter the hardware matrices, and the
         # hardware job blocks must not carry any static include entries.
@@ -161,8 +162,8 @@ class DevelopmentPublicationTest(unittest.TestCase):
         preflight = job_block(self.text, "preflight")
         self.assertIn('case "$IMAGE_PROFILE" in', preflight)
         for profile_name, size in (
-            ("full", 21),
-            ("core", 11),
+            ("full", 22),
+            ("core", 12),
             ("xpu", 5),
             ("cu", 3),
             ("rocm", 2),
@@ -179,7 +180,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
         # Profile exclusion happens before any runner is scheduled: preflight
         # composes dynamic matrices through the stdlib module and the hardware
         # jobs consume them via fromJSON. The old per-entry selected-membership
-        # step filters (which scheduled all 21 jobs on every dispatch) are gone.
+        # step filters (which scheduled every job on each dispatch) are gone.
         self.assertIn(
             "base_matrix: ${{ steps.matrix.outputs.base_matrix }}", preflight
         )
@@ -221,15 +222,15 @@ class DevelopmentPublicationTest(unittest.TestCase):
         self.assertNotIn("nereidforge-frontend", job_block(self.text, "publish-dependent"))
 
     def test_each_hardware_profile_schedules_only_its_own_partition(self):
-        """Regression for the static-matrix job explosion: a rocm dispatch
-        used to schedule 22 runner jobs and skip 20 at the step level. The
-        composer must emit exactly the inventory membership per profile, with
-        no cross-vendor images and correct base/dependent tiering, so no
-        excluded image ever consumes a runner."""
+        """Regression for the static-matrix job explosion: a narrow rocm
+        dispatch used to schedule every builder job and skip almost all of
+        them at the step level. The composer must emit exactly the inventory
+        membership per profile, with no cross-vendor images and correct
+        base/dependent tiering, so no excluded image ever consumes a runner."""
         inventory = json.loads(INVENTORY_PATH.read_text(encoding="utf-8"))
         expected_sizes = {
-            "full": 21,
-            "core": 11,
+            "full": 22,
+            "core": 12,
             "xpu": 5,
             "cu": 3,
             "rocm": 2,
@@ -292,7 +293,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
                 [],
             )
         self.assertEqual(
-            len(dev_build_matrix.compose_matrices(inventory, "full")["base"]), 16
+            len(dev_build_matrix.compose_matrices(inventory, "full")["base"]), 17
         )
         self.assertEqual(
             len(dev_build_matrix.compose_matrices(inventory, "full")["dependent"]), 5
@@ -366,6 +367,17 @@ class DevelopmentPublicationTest(unittest.TestCase):
         for job_name in ("publish-base", "publish-dependent"):
             job = job_block(self.text, job_name)
             self.assertIn("inputs.image_profile != 'backend-frontend'", job)
+        # The dependent job folds profile exclusion together with the mandatory
+        # non-empty-matrix guard. Normalize YAML line wrapping so both clauses
+        # are checked independently of their physical formatting (pit 371).
+        dependent_condition = " ".join(
+            job_block(self.text, "publish-dependent").split()
+        )
+        self.assertIn(
+            "inputs.image_profile != 'backend-frontend' && "
+            "fromJSON(needs.preflight.outputs.dependent_matrix).length > 0",
+            dependent_condition,
+        )
 
         alias = job_block(self.text, "alias-images")
         self.assertIn(

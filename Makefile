@@ -18,6 +18,7 @@
         build-api build-frontend build-ml-backend \
         build-trainer build-trainer-paddle build-trainer-timm build-trainer-llm \
         build-optimizer build-evaluator build-evaluator-xpu build-ovms-xpu \
+        build-llama-cpp \
         plugin-build plugin-validate images-build helm-package installer-package \
         build-runtime build-xpu-base build-trainer-vendor \
         build-ml-backend-custom build-jupyter-base \
@@ -50,6 +51,7 @@ help:
 	@echo "  make build-ml-backend-custom  Build ml-backend-custom"
 	@echo "  make build-jupyter-base  Build prediction-jupyter-base"
 	@echo "  make build-ovms-xpu      Build the Intel GPU OVMS image"
+	@echo "  make build-llama-cpp     Build the CPU llama.cpp RPC main-server image"
 	@echo ""
 	@echo "Plugins, packaging, and verification:"
 	@echo "  make plugin-build name=tensorrt  Build the local opt-tensorrt plugin image"
@@ -137,6 +139,10 @@ JUPYTER_BASE_UPSTREAM := $(shell bash scripts/image-ref.sh --env IMG_JUPYTER_BAS
 # local/offline builds pass OVMS_BASE_IMG=<mirror>/inference/model-server-openvino:0.0.1
 OVMS_XPU_IMG := $(shell bash scripts/image-ref.sh inference/model-server-openvino-xpu $(VERSION))
 OVMS_BASE_IMG ?=
+# CPU llama.cpp main predictor with external GGML RPC endpoints. The empty
+# base override preserves the Dockerfile's public python:3.14-slim default.
+LLAMA_CPP_IMG := $(shell bash scripts/image-ref.sh inference/model-server-llama-cpp $(VERSION))
+LLAMA_CPP_BASE_IMAGE ?=
 # Optional public-base overrides for local mirrors. Empty-independent defaults
 # match the Dockerfiles; specialized vendor wheel guards remain mandatory.
 ML_PYTHON_BASE ?= python:3.11-slim
@@ -249,6 +255,12 @@ build-evaluator-xpu:
 # (the node containerd mirror normally makes this unnecessary).
 build-ovms-xpu:
 	docker build $(IMAGE_METADATA_ARGS) $(MIRROR_ARGS) $(call three_tags,$(OVMS_XPU_IMG)) $(if $(OVMS_BASE_IMG),--build-arg BASE_IMAGE=$(OVMS_BASE_IMG)) -f builders/inference-model-server-openvino-xpu/Dockerfile builders/inference-model-server-openvino-xpu
+
+# CPU llama.cpp main server. No RPC worker is started: NF supplies user-managed
+# external endpoints at deployment time. The standalone context carries the
+# upstream source build and legal copies; nothing is pushed by this target.
+build-llama-cpp:
+	docker build $(IMAGE_METADATA_ARGS) $(MIRROR_ARGS) $(call three_tags,$(LLAMA_CPP_IMG)) $(if $(LLAMA_CPP_BASE_IMAGE),--build-arg BASE_IMAGE=$(LLAMA_CPP_BASE_IMAGE)) -f builders/inference-model-server-llama-cpp/Dockerfile builders/inference-model-server-llama-cpp
 
 # KFP step runtime base (generated Dockerfile.runtime is tracked; builds the
 # python:3.14-slim + kfp closure image that optimizer/evaluator/timm FROM).

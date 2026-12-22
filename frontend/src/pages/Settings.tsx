@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React, { useEffect, useState } from 'react';
-import { Card, Tabs, Form, Input, InputNumber, Button, Alert, Radio, Select, Space, Switch, message } from 'antd';
+import { Card, Tabs, Form, Input, InputNumber, Button, Alert, Radio, Select, Space, Switch, Divider, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { useAuth } from '../hooks/useAuth';
 import { settingsApi, tenantApi } from '../api/endpoints';
@@ -14,6 +14,22 @@ import type { Tenant } from '@nftypes/api';
 
 const { TabPane } = Tabs;
 
+/** NFS root fields edited by the administrator; id, label, and tenants stay stable. */
+interface NfsRootFormValues {
+  id: string;
+  label?: string;
+  tenants?: string[];
+  endpoint: string;
+  mount_path: string;
+}
+
+/** External GGUF RPC Worker suggestion fields; no credentials are collected. */
+interface RpcWorkerFormValues {
+  endpoint: string;
+  label?: string;
+  node?: string;
+}
+
 const Settings: React.FC = () => {
   const { t } = useTranslation();
   const { roles } = useAuth();
@@ -23,9 +39,13 @@ const Settings: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [storageMode, setStorageMode] = useState<'cluster' | 'custom'>('cluster');
   const [tenants, setTenants] = useState<Tenant[]>([]);
+  const [nfsTestingIndex, setNfsTestingIndex] = useState<number | null>(null);
+  const [nfsTestResults, setNfsTestResults] = useState<Record<number, { ok?: boolean; message?: string }>>({});
 
   const [generalForm] = Form.useForm();
   const [storageForm] = Form.useForm();
+  const [nfsForm] = Form.useForm();
+  const [rpcForm] = Form.useForm();
   const [registryForm] = Form.useForm();
   const [trainingForm] = Form.useForm();
 
@@ -39,6 +59,11 @@ const Settings: React.FC = () => {
           platformName: cfg.name,
           maxGpusPerJob: cfg.max_gpus_per_job,
         });
+        rpcForm.setFieldsValue({
+          workers: Array.isArray(cfg.model_rpc_workers)
+            ? cfg.model_rpc_workers as RpcWorkerFormValues[]
+            : [],
+        });
         storageForm.setFieldsValue({
           backend: cfg.storage_backend || 'seaweedfs',
           bucket: cfg.storage_bucket,
@@ -46,6 +71,21 @@ const Settings: React.FC = () => {
         const endpoint = typeof cfg.storage_endpoint === 'string' ? cfg.storage_endpoint : '';
         setStorageMode(endpoint ? 'custom' : 'cluster');
         storageForm.setFieldsValue({ endpoint });
+        const configuredRoots = Array.isArray(cfg.model_nfs_roots)
+          ? cfg.model_nfs_roots as Record<string, unknown>[]
+          : [];
+        const nfsRoots: NfsRootFormValues[] = configuredRoots.map((root) => ({
+          id: String(root.id || ''),
+          label: String(root.label || ''),
+          tenants: Array.isArray(root.tenants) ? root.tenants.map(String) : ['*'],
+          endpoint: `${String(root.server || '')}:${String(root.export || '')}`,
+          mount_path: String(root.mount_path || '/mnt/nfs/models'),
+        }));
+        nfsForm.setFieldsValue({
+          roots: nfsRoots.length ? nfsRoots : [{
+            id: 'models', label: '', tenants: ['*'], endpoint: '', mount_path: '/mnt/nfs/models',
+          }],
+        });
         registryForm.setFieldsValue({
           host: cfg.container_registry_host,
           project: cfg.container_registry_project,
@@ -67,15 +107,20 @@ const Settings: React.FC = () => {
         setLoading(false);
       }
     })();
-  }, [isAdmin, generalForm, storageForm, registryForm, trainingForm, t]);
+  }, [isAdmin, generalForm, storageForm, nfsForm, rpcForm, registryForm, trainingForm, t]);
 
-  const saveSection = async (payload: Record<string, unknown>) => {
+  const saveSection = async (payload: Record<string, unknown>): Promise<boolean> => {
     setSaving(true);
     try {
       await settingsApi.updateSystemConfig(payload);
       message.success(t('pages.settings.saved'));
-    } catch {
-      message.error(t('pages.settings.saveFailed'));
+      return true;
+    } catch (e: unknown) {
+      const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      message.error(typeof detail === 'string' && detail
+        ? detail
+        : t('pages.settings.saveFailed'));
+      return false;
     } finally {
       setSaving(false);
     }
@@ -88,6 +133,15 @@ const Settings: React.FC = () => {
     });
   };
 
+  const handleRpcWorkers = (values: { workers?: RpcWorkerFormValues[] }) => {
+    const workers = (values.workers || []).map(worker => ({
+      endpoint: worker.endpoint.trim(),
+      label: worker.label?.trim() || '',
+      node: worker.node?.trim() || '',
+    }));
+    saveSection({ model_rpc_workers: workers });
+  };
+
   const handleStorage = (values: { backend?: string; bucket?: string; endpoint?: string }) => {
     const payload: Record<string, unknown> = {
       storage_backend: values.backend,
@@ -95,6 +149,59 @@ const Settings: React.FC = () => {
       storage_endpoint: storageMode === 'custom' ? values.endpoint : '',
     };
     saveSection(payload);
+  };
+
+  const handleNfs = async (values: { roots?: NfsRootFormValues[] }) => {
+    const entries = values.roots || [];
+    if (entries.some((item) => {
+      const separator = item.endpoint.trim().indexOf(':');
+      return separator < 1 || !item.endpoint.trim().slice(separator + 1).startsWith('/');
+    })) {
+      message.error(t('pages.settings.nfs.endpointInvalid'));
+      return;
+    }
+    const roots = entries.map((item) => {
+      const endpoint = item.endpoint.trim();
+      const separator = endpoint.indexOf(':');
+      return {
+        id: item.id,
+        label: item.label || '',
+        tenants: item.tenants?.length ? item.tenants : [],
+        server: endpoint.slice(0, separator),
+        export: endpoint.slice(separator + 1),
+        mount_path: item.mount_path.trim(),
+      };
+    });
+    await saveSection({ model_nfs_roots: roots });
+  };
+
+  const handleNfsTest = async (index: number) => {
+    try {
+      await nfsForm.validateFields([
+        ['roots', index, 'endpoint'],
+        ['roots', index, 'mount_path'],
+      ]);
+    } catch {
+      return;
+    }
+    const root = (nfsForm.getFieldValue('roots') as NfsRootFormValues[])[index];
+    setNfsTestingIndex(index);
+    setNfsTestResults((current) => ({ ...current, [index]: {} }));
+    try {
+      const res = await settingsApi.testNfs({
+        endpoint: root.endpoint.trim(),
+        mount_path: root.mount_path.trim(),
+      });
+      setNfsTestResults((current) => ({ ...current, [index]: res.data }));
+    } catch (e: unknown) {
+      const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setNfsTestResults((current) => ({
+        ...current,
+        [index]: { ok: false, message: detail || t('pages.settings.nfs.testFailed') },
+      }));
+    } finally {
+      setNfsTestingIndex(null);
+    }
   };
 
   const handleRegistry = (values: {
@@ -184,6 +291,49 @@ const Settings: React.FC = () => {
                 <Button type="primary" htmlType="submit" loading={saving}>{t('pages.settings.general.save')}</Button>
               </Form.Item>
             </Form>
+            <Divider orientation="left">{t('pages.settings.rpcWorkers.title')}</Divider>
+            <Alert
+              type="info"
+              showIcon
+              message={t('pages.settings.rpcWorkers.hint')}
+              style={{ marginBottom: 16 }}
+            />
+            <Form form={rpcForm} layout="vertical" onFinish={handleRpcWorkers}>
+              <Form.List name="workers">
+                {(fields, { add, remove }) => (
+                  <>
+                    {fields.map(field => (
+                      <Card key={field.key} size="small" style={{ marginBottom: 12 }}>
+                        <Form.Item
+                          name={[field.name, 'endpoint']}
+                          label={t('pages.settings.rpcWorkers.endpoint')}
+                          rules={[{ required: true, message: t('pages.settings.rpcWorkers.endpointRequired') }]}
+                        >
+                          <Input placeholder="rpc-worker.lan:50052" autoComplete="off" />
+                        </Form.Item>
+                        <Form.Item name={[field.name, 'label']} label={t('pages.settings.rpcWorkers.label')}>
+                          <Input placeholder="AMD RX 9060 XT" autoComplete="off" />
+                        </Form.Item>
+                        <Form.Item name={[field.name, 'node']} label={t('pages.settings.rpcWorkers.node')}>
+                          <Input placeholder="amd-9060xt" autoComplete="off" />
+                        </Form.Item>
+                        <Button danger onClick={() => remove(field.name)}>
+                          {t('pages.settings.rpcWorkers.remove')}
+                        </Button>
+                      </Card>
+                    ))}
+                    <Button onClick={() => add({ endpoint: '', label: '', node: '' })}>
+                      {t('pages.settings.rpcWorkers.add')}
+                    </Button>
+                  </>
+                )}
+              </Form.List>
+              <Form.Item style={{ marginTop: 16 }}>
+                <Button type="primary" htmlType="submit" loading={saving}>
+                  {t('pages.settings.rpcWorkers.save')}
+                </Button>
+              </Form.Item>
+            </Form>
           </TabPane>
 
           <TabPane tab={t('pages.settings.tabStorage')} key="storage">
@@ -218,6 +368,106 @@ const Settings: React.FC = () => {
               )}
               <Form.Item>
                 <Button type="primary" htmlType="submit" loading={saving}>{t('pages.settings.storage.save')}</Button>
+              </Form.Item>
+            </Form>
+            <Divider orientation="left">{t('pages.settings.nfs.title')}</Divider>
+            <Form
+              form={nfsForm}
+              layout="vertical"
+              onFinish={handleNfs}
+              onValuesChange={() => setNfsTestResults({})}
+              style={{ marginTop: 16 }}
+            >
+              <Alert
+                type="info"
+                showIcon
+                message={t('pages.settings.nfs.hint')}
+                style={{ marginBottom: 16 }}
+              />
+              <Form.List name="roots">
+                {(fields, { add, remove }) => (
+                  <>
+                    {fields.map((field) => {
+                      const result = nfsTestResults[field.name];
+                      return (
+                        <Card
+                          key={field.key}
+                          size="small"
+                          title={t('pages.settings.nfs.libraryTitle', { number: field.name + 1 })}
+                          extra={(
+                            <Button type="link" danger onClick={() => remove(field.name)}>
+                              {t('pages.settings.nfs.remove')}
+                            </Button>
+                          )}
+                          style={{ marginBottom: 16 }}
+                        >
+                          <Form.Item name={[field.name, 'id']} hidden><Input /></Form.Item>
+                          <Form.Item name={[field.name, 'label']} hidden><Input /></Form.Item>
+                          <Form.Item name={[field.name, 'tenants']} hidden><Select mode="multiple" /></Form.Item>
+                          <Form.Item
+                            name={[field.name, 'endpoint']}
+                            label={t('pages.settings.nfs.endpoint')}
+                            extra={t('pages.settings.nfs.endpointHint')}
+                            rules={[{ required: true, message: t('pages.settings.nfs.endpointRequired') }]}
+                          >
+                            <Input placeholder="nfs.example.com:/exports/models" autoComplete="off" />
+                          </Form.Item>
+                          <Form.Item
+                            name={[field.name, 'mount_path']}
+                            label={t('pages.settings.nfs.mountPath')}
+                            extra={t('pages.settings.nfs.mountPathHint')}
+                            rules={[{ required: true, message: t('pages.settings.nfs.mountPathRequired') }]}
+                          >
+                            <Input placeholder="/mnt/nfs/models" autoComplete="off" />
+                          </Form.Item>
+                          <Space direction="vertical" style={{ width: '100%' }}>
+                            <Button
+                              loading={nfsTestingIndex === field.name}
+                              onClick={() => handleNfsTest(field.name)}
+                            >
+                              {t('pages.settings.nfs.test')}
+                            </Button>
+                            {result?.message && (
+                              <Alert
+                                type={result.ok ? 'success' : 'error'}
+                                showIcon
+                                message={result.ok
+                                  ? t('pages.settings.nfs.testOk')
+                                  : `${t('pages.settings.nfs.testFail')}: ${result.message}`}
+                              />
+                            )}
+                          </Space>
+                        </Card>
+                      );
+                    })}
+                    <Button
+                      onClick={() => {
+                        const current = (nfsForm.getFieldValue('roots') || []) as NfsRootFormValues[];
+                        const used = new Set(current.map((root) => root.id));
+                        let id = 'models';
+                        let suffix = 1;
+                        while (used.has(id)) {
+                          suffix += 1;
+                          id = `models-${suffix}`;
+                        }
+                        add({
+                          id,
+                          label: '',
+                          tenants: ['*'],
+                          endpoint: '',
+                          mount_path: `/mnt/nfs/${id}`,
+                        });
+                      }}
+                    >
+                      {t('pages.settings.nfs.add')}
+                    </Button>
+                  </>
+                )}
+              </Form.List>
+              <Form.Item style={{ marginTop: 16 }}>
+                <Button type="primary" htmlType="submit" loading={saving}>
+                  {t('pages.settings.nfs.save')}
+                </Button>
               </Form.Item>
             </Form>
           </TabPane>

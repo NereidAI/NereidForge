@@ -6,27 +6,20 @@ import { Card, Table, Tag, Button, Space, message, Popconfirm, Modal, Form, Sele
 import { ReloadOutlined, StopOutlined, PlusOutlined, CloudServerOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { modelApi, settingsApi } from '@api/endpoints';
+import type { ComputeResource, RpcWorkerDirectoryEntry } from '@api/endpoints';
 import { HelpButton } from '@components/HelpDrawer';
 import PageHeader from '@components/PageHeader';
 import FilterSearchBar from '@components/FilterSearchBar';
-import type { Model } from '@nftypes/api';
+import ServingCapacityFields, { showDeployWarnings } from '@components/ServingCapacityFields';
+import EndpointLinks from '@components/EndpointLinks';
+import type { DeployedService, Model, ModelVersion, ServingRuntime } from '@nftypes/api';
+import { apiErrorMessage } from '../utils/apiErrors';
 import { formatDateTime } from '../utils/format';
-
-interface DeployedService {
-  name: string;
-  namespace: string;
-  state?: string;
-  ready: boolean;
-  url: string;
-  domain: string;
-  runtime?: string;
-  image?: string;
-  model_uri?: string;
-  node?: string;
-  age?: string;
-  error?: string;
-  created_at?: string;
-}
+import {
+  buildServingDeployOptions,
+  runtimeLabelForMode,
+  servingModeForArtifact,
+} from '../utils/serving';
 
 // Manage all deployed model services (KServe): view + deploy/undeploy from here
 const Deployments: React.FC = () => {
@@ -37,9 +30,10 @@ const Deployments: React.FC = () => {
   const [deployOpen, setDeployOpen] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [undeployingName, setUndeployingName] = useState<string | null>(null);
-  const [computeResources, setComputeResources] = useState<any[]>([]);
+  const [computeResources, setComputeResources] = useState<ComputeResource[]>([]);
+  const [rpcWorkers, setRpcWorkers] = useState<RpcWorkerDirectoryEntry[]>([]);
   const [errorDetail, setErrorDetail] = useState<DeployedService | null>(null);
-  const [runtimes, setRuntimes] = useState<Array<{ name: string; model_type: string; image: string }>>([]);
+  const [runtimes, setRuntimes] = useState<ServingRuntime[]>([]);
   const [form] = Form.useForm();
   // Client-side filters: status dropdown + name search (all services are
   // already loaded in one list call).
@@ -56,33 +50,67 @@ const Deployments: React.FC = () => {
     );
   }, [services, statusFilter, searchInput]);
   const selectedModelName = Form.useWatch('model_name', form);
+  const selectedVersion = Form.useWatch('version', form);
   // Versions are fetched on demand when a model is selected. Do not rely on the
   // versions embedded in the models list: the hub detail call fills them with
   // a per-model request that silently yields [] on a transient hub error,
   // which showed up as an empty Version dropdown after picking a model.
   const [deployVersions, setDeployVersions] = useState<string[]>([]);
+  const [deployVersionRows, setDeployVersionRows] = useState<ModelVersion[]>([]);
   const [loadingVersions, setLoadingVersions] = useState(false);
+  const selectedDeployVersion = deployVersionRows.find(v => v.version === selectedVersion);
+  const deployMode = servingModeForArtifact(
+    selectedDeployVersion?.metadata?.artifact_format,
+    selectedDeployVersion?.file_path,
+  );
+  const deployIsLlm = deployMode !== 'vision';
+  const deployIsIr = selectedDeployVersion?.metadata?.artifact_format === 'openvino-ir'
+    || /\.xml$/i.test(selectedDeployVersion?.file_path || '');
   useEffect(() => {
     let cancelled = false;
     setDeployVersions([]);
+    setDeployVersionRows([]);
     if (!selectedModelName) return;
     setLoadingVersions(true);
-    const embedded = (models.find((m) => m.name === selectedModelName)?.versions || [])
-      .map((v) => v.version);
+    const embeddedRows = models.find((m) => m.name === selectedModelName)?.versions || [];
+    const embedded = embeddedRows.map((v) => v.version);
     modelApi.getVersions(selectedModelName, { page: 1, page_size: 100 })
       .then((res) => {
         if (!cancelled) {
-          const fromApi = (res.data.items || []).map((v) => v.version);
+          const rows = res.data.items || [];
+          const fromApi = rows.map((v) => v.version);
           // Fallback to the embedded snapshot only when the paged call is empty.
+          setDeployVersionRows(fromApi.length ? rows : embeddedRows);
           setDeployVersions(fromApi.length ? fromApi : embedded);
         }
       })
       .catch(() => {
-        if (!cancelled) setDeployVersions(embedded);
+        if (!cancelled) {
+          setDeployVersionRows(embeddedRows);
+          setDeployVersions(embedded);
+        }
       })
       .finally(() => { if (!cancelled) setLoadingVersions(false); });
     return () => { cancelled = true; };
   }, [selectedModelName, models]);
+
+  const handleVersionChange = (version: string) => {
+    const row = deployVersionRows.find(v => v.version === version);
+    const mode = servingModeForArtifact(row?.metadata?.artifact_format, row?.file_path);
+    const isIr = row?.metadata?.artifact_format === 'openvino-ir'
+      || /\.xml$/i.test(row?.file_path || '');
+    form.setFieldsValue({
+      runtime_type: runtimeLabelForMode(mode) || (isIr ? 'kserve-openvino' : undefined),
+      gpu: mode === 'vllm' ? 'nvidia' : 'cpu',
+      node: '',
+      gpu_count: mode === 'vllm' ? 1 : undefined,
+      cpu_request: undefined,
+      memory_request: undefined,
+      tensor_parallel_size: undefined,
+      max_model_len: undefined,
+      rpc_servers: [],
+    });
+  };
 
   const load = async () => {
     setLoading(true);
@@ -117,10 +145,13 @@ const Deployments: React.FC = () => {
     try {
       const [mRes, rRes] = await Promise.all([
         modelApi.list({ page_size: 100 }),
-        settingsApi.getComputeResources().catch(() => ({ data: { resources: [] } })),
+        settingsApi.getComputeResources().catch(() => ({
+          data: { resources: [] as ComputeResource[], rpc_workers: [] },
+        })),
       ]);
       setModels(mRes.data.items ?? []);
       setComputeResources(rRes.data.resources ?? []);
+      setRpcWorkers(rRes.data.rpc_workers ?? []);
     } catch {
       setModels([]);
     }
@@ -129,19 +160,20 @@ const Deployments: React.FC = () => {
   const handleDeploy = async (values: any) => {
     setDeploying(true);
     try {
-      await modelApi.deploy(values.model_name, values.version, 'kserve', {
+      const response = await modelApi.deploy(values.model_name, values.version, 'kserve', {
         runtime_type: values.runtime_type,
-        gpu: values.gpu || '0',
+        ...buildServingDeployOptions(values, deployMode),
         domain: values.domain || undefined,
       });
       // Async: only the conversion + rollout task was enqueued.
       message.success(t('pages.models.deployStarted'));
+      showDeployWarnings(response.data.warnings, t('pages.models.deployWarningsTitle'), t);
       setDeployOpen(false);
       form.resetFields();
       load();
-    } catch (e: any) {
+    } catch (e: unknown) {
       console.error(e);
-      message.error(e?.response?.data?.message || t('pages.models.deployFailed'));
+      message.error(apiErrorMessage(e, t('pages.models.deployFailed')));
     } finally {
       setDeploying(false);
     }
@@ -157,9 +189,9 @@ const Deployments: React.FC = () => {
       hide();
       message.success(t('pages.models.undeployed'));
       load();
-    } catch (e: any) {
+    } catch (e: unknown) {
       hide();
-      message.error(e?.response?.data?.detail || e?.response?.data?.message || t('pages.models.deployFailed'));
+      message.error(apiErrorMessage(e, t('pages.models.deployFailed')));
     } finally {
       setUndeployingName(null);
     }
@@ -186,9 +218,11 @@ const Deployments: React.FC = () => {
       title: t('pages.models.endpoint'),
       key: 'endpoint',
       render: (_: unknown, r: DeployedService) => (
-        <span style={{ fontSize: 12 }}>
-          {r.domain ? `http://${r.domain}` : (r.url || '-')}
-        </span>
+        <EndpointLinks
+          openaiBaseUrl={r.openai_base_url}
+          openaiClusterUrl={r.openai_cluster_url}
+          serviceUrl={r.domain ? `http://${r.domain}` : r.url}
+        />
       ),
     },
     {
@@ -293,20 +327,38 @@ const Deployments: React.FC = () => {
       </Modal>
 
       <Modal title={t('pages.deployments.newDeploy')} open={deployOpen} onCancel={() => setDeployOpen(false)} footer={null} destroyOnHidden>
-        <Form form={form} key={deployOpen ? 'open' : 'closed'} onFinish={handleDeploy} layout="vertical">
+        <Form
+          form={form}
+          key={deployOpen ? 'open' : 'closed'}
+          onFinish={handleDeploy}
+          layout="vertical"
+          preserve={false}
+        >
           <Form.Item name="model_name" label={t('pages.models.name')} rules={[{ required: true }]}>
             <Select
               showSearch
               optionFilterProp="label"
               placeholder={t('pages.models.name')}
               options={models.map((m) => ({ value: m.name, label: `${m.name} (${m.task_type || '-'})` }))}
-              onChange={() => form.setFieldValue('version', undefined)}
+              onChange={() => form.setFieldsValue({
+                version: undefined,
+                runtime_type: undefined,
+                gpu: 'cpu',
+                node: '',
+                gpu_count: undefined,
+                cpu_request: undefined,
+                memory_request: undefined,
+                tensor_parallel_size: undefined,
+                max_model_len: undefined,
+                rpc_servers: [],
+              })}
             />
           </Form.Item>
           <Form.Item name="version" label={t('pages.models.version')} rules={[{ required: true }]}>
             <Select
               placeholder={t('pages.models.version')}
               loading={loadingVersions}
+              onChange={handleVersionChange}
               notFoundContent={loadingVersions ? t('common.loading') : t('pages.models.version')}
               options={deployVersions.map((v) => ({ value: v, label: v }))}
             />
@@ -314,23 +366,47 @@ const Deployments: React.FC = () => {
           <Form.Item name="runtime_type" label={t('pages.models.runtime')} rules={[{ required: true }]}>
             <Select
               placeholder={t('pages.models.runtime')}
+              disabled={deployIsLlm || deployIsIr}
               options={runtimes.map((r) => ({
                 value: r.name,
+                disabled: r.disabled,
                 label: `${r.name.replace(/^kserve-/, '')}${r.model_type ? ` (${r.model_type})` : ''}`,
               }))}
             />
           </Form.Item>
-          <Form.Item name="gpu" label={t('pages.models.gpu')} initialValue="cpu">
-            <Select
-              options={[
-                { value: 'cpu', label: 'CPU' },
-                ...computeResources.filter(r => r.device !== 'cpu').map(r => ({
-                  value: r.device,
-                  label: `${r.name} · ${r.count} ${r.unit}${r.gpu_model ? ` (${r.gpu_model})` : ''}`,
-                })),
-              ]}
+          {deployIsLlm && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message={deployMode === 'llama-rpc'
+                ? t('pages.models.ggufRuntimeHint')
+                : t('pages.models.llmRuntimeHint')}
             />
-          </Form.Item>
+          )}
+          {deployMode !== 'llama-rpc' && (
+            <Form.Item name="gpu" label={t('pages.models.gpu')} initialValue="cpu">
+              <Select
+                disabled={deployMode === 'vllm'}
+                onChange={() => form.setFieldValue('node', '')}
+                options={deployMode === 'vllm' ? [
+                  { value: 'nvidia', label: 'NVIDIA CUDA' },
+                ] : [
+                  { value: 'cpu', label: 'CPU' },
+                  ...computeResources.filter(r => r.device !== 'cpu').map(r => ({
+                    value: r.device,
+                    label: `${r.name} · ${r.count} ${r.unit}${r.gpu_model ? ` (${r.gpu_model})` : ''}`,
+                  })),
+                ]}
+              />
+            </Form.Item>
+          )}
+          <ServingCapacityFields
+            mode={deployMode}
+            modelSizeBytes={selectedDeployVersion?.size_bytes}
+            computeResources={computeResources}
+            rpcWorkers={rpcWorkers}
+          />
           <Form.Item name="domain" label={`${t('pages.models.domain')} (${t('pages.training.recommended')})`} extra={t('pages.models.domainHint')}>
             <Input placeholder={t('pages.deployments.namePlaceholder')} />
           </Form.Item>

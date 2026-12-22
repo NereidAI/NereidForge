@@ -64,6 +64,7 @@ case "$BUILDER" in
   ml-backend-custom) TARGET="build-ml-backend-custom" ;;
   notebook-base) TARGET="build-jupyter-base"; EXPECTED_TAG="py3.12" ;;
   inference-model-server-openvino-xpu) TARGET="build-ovms-xpu" ;;
+  inference-model-server-llama-cpp) TARGET="build-llama-cpp" ;;
   trainer-torch|trainer-paddle)
     kind="${BUILDER#trainer-}"
     vendor="$(select_vendor "$kind")"
