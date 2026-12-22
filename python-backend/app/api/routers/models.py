@@ -13,7 +13,19 @@ from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.api.helpers import error, get_svc, not_found, require_platform_super_admin
+from app.api.helpers import (
+    error,
+    get_svc,
+    not_found,
+    require_platform_super_admin,
+    tenant_id,
+    username,
+)
+from app.api.routers.base_models import (
+    BaseModelPoolDeleteResponse,
+    BaseModelPoolEntryResponse,
+    BaseModelPoolErrorResponse,
+)
 from app.core.config import config
 from app.core.images import nf_image, serving_image
 from app.core.util import new_id, paginate
@@ -32,7 +44,17 @@ from app.services.model_upload import (
     ArtifactUploadError,
     prepare_artifact_upload,
 )
-from app.services.models import ModelDeleteConflict, ModelTrialError, _json_safe_int64
+from app.services.base_models import (
+    BaseModelConflict,
+    BaseModelError,
+    BasePublicationNotFound,
+)
+from app.services.models import (
+    ModelDeleteConflict,
+    ModelPublicationConflict,
+    ModelTrialError,
+    _json_safe_int64,
+)
 from app.services.serving import (
     RUNTIME_LLAMA_CPP_RPC,
     RUNTIME_VLLM,
@@ -239,6 +261,44 @@ class ModelVersionResponse(BaseModel):
     artifacts_count: int = 0
     created_by: str = ""
     created_at: str = ""
+    base_model_pool_id: Optional[str] = None
+    base_model_name: Optional[str] = None
+    base_model_status: Optional[str] = None
+    base_model_description: Optional[str] = None
+
+
+class BasePublicationRequest(BaseModel):
+    """Optional training-pool lifecycle metadata for a version publication."""
+
+    status: Optional[str] = Field(
+        default=None,
+        description="original, develop, or production; omitted preserves the current value",
+    )
+    description: Optional[str] = Field(
+        default=None,
+        description="Training-pool description; omitted preserves the current value",
+    )
+
+
+class TrainableVersionItem(BaseModel):
+    """Describe one registry version with its resolved continued-training checkpoint."""
+
+    model_id: str
+    model_name: str
+    version: str
+    task_type: str
+    trainable: bool
+    checkpoint_uri: str
+    arch: str = ""
+    size_bytes: int | str = 0
+    created_at: Optional[str] = None
+
+
+class TrainableVersionListResponse(BaseModel):
+    """Return the tenant's trainable registry versions for the training form."""
+
+    items: list[TrainableVersionItem] = Field(default_factory=list)
+    total: int
 
 
 class ModelUploadErrorResponse(BaseModel):
@@ -269,7 +329,30 @@ _MODEL_DELETE_RESPONSES = {
     401: {"model": ModelDeleteErrorResponse, "description": "Authentication required"},
     403: {"model": ModelDeleteErrorResponse, "description": "Platform super administrator required"},
     404: {"model": ModelDeleteErrorResponse, "description": "Model or version not found"},
-    409: {"model": ModelDeleteErrorResponse, "description": "A version is deployed or transitioning"},
+    409: {
+        "model": ModelDeleteErrorResponse,
+        "description": "A live service or published base-model reference blocks deletion",
+    },
+}
+
+_PUBLICATION_RESPONSES = {
+    401: {"model": BaseModelPoolErrorResponse, "description": "Authentication required"},
+    403: {
+        "model": BaseModelPoolErrorResponse,
+        "description": "Tenant header does not match the authenticated tenant",
+    },
+    400: {
+        "model": BaseModelPoolErrorResponse,
+        "description": "Unsupported task/artifact, non-S3 or missing artifact, or invalid status",
+    },
+    404: {
+        "model": BaseModelPoolErrorResponse,
+        "description": "Stable version ID or tenant-scoped parent model not found",
+    },
+    409: {
+        "model": BaseModelPoolErrorResponse,
+        "description": "A manual row or another version owns the deterministic pool name",
+    },
 }
 
 
@@ -527,6 +610,65 @@ def _trial_error_response(exc: ModelTrialError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content=content)
 
 
+@router.put(
+    "/model-versions/{version_id}/base-publication",
+    response_model=BaseModelPoolEntryResponse,
+    responses=_PUBLICATION_RESPONSES,
+    summary="Publish a registered version into the training base-model pool",
+    operation_id="publishModelVersionToBasePool",
+)
+async def publish_model_version_base(
+    version_id: str,
+    req: Optional[BasePublicationRequest] = None,
+    tenant: str = Depends(tenant_id),
+    user: str = Depends(username),
+    svc: Services = Depends(get_svc),
+):
+    """Create or update the idempotent reference for a stable model-version ID.
+
+    Ordinary authenticated users may publish versions only in the tenant bound
+    to their token. The artifact URI is resolved only from the database-backed
+    version and its parent model; no artifact bytes are copied.
+    """
+    status = req.status if req is not None else None
+    description = req.description if req is not None else None
+    try:
+        return await asyncio.to_thread(
+            svc.base_model.publish_version,
+            tenant, version_id, user, status, description,
+        )
+    except BasePublicationNotFound as exc:
+        raise error(404, str(exc)) from exc
+    except BaseModelConflict as exc:
+        raise error(409, str(exc)) from exc
+    except BaseModelError as exc:
+        raise error(400, str(exc)) from exc
+
+
+@router.delete(
+    "/model-versions/{version_id}/base-publication",
+    response_model=BaseModelPoolDeleteResponse,
+    responses=_PUBLICATION_RESPONSES,
+    summary="Unpublish a registered version from the training base-model pool",
+    operation_id="unpublishModelVersionFromBasePool",
+)
+async def unpublish_model_version_base(
+    version_id: str,
+    tenant: str = Depends(tenant_id),
+    svc: Services = Depends(get_svc),
+):
+    """Remove only the tenant-scoped pool reference, never registry or S3 bytes.
+
+    The source version and parent model must belong to the authenticated
+    tenant. Repeating DELETE for an already-unpublished valid version returns 200.
+    """
+    try:
+        await asyncio.to_thread(svc.base_model.unpublish_version, tenant, version_id)
+    except BasePublicationNotFound as exc:
+        raise error(404, str(exc)) from exc
+    return {"deleted": True}
+
+
 @router.get("/models")
 async def list_models(
     request: Request, page: int = 1, page_size: int = 20,
@@ -546,12 +688,21 @@ async def create_model(req: ModelCreate, request: Request, svc: Services = Depen
     return svc.model.create_model(tenant, req.name, req.description or "", req.framework, req.task_type, user)
 
 
-@router.get("/models/trainable-versions")
+@router.get(
+    "/models/trainable-versions",
+    response_model=TrainableVersionListResponse,
+    responses={
+        403: {"model": ModelDeleteErrorResponse, "description": "Tenant header mismatch"},
+    },
+    summary="List registry versions usable as continued-training bases",
+    operation_id="listTrainableModelVersions",
+)
 async def list_trainable_versions(
-    request: Request, task_type: str = "", svc: Services = Depends(get_svc)
+    task_type: str = "",
+    tenant: str = Depends(tenant_id),
+    svc: Services = Depends(get_svc),
 ):
-    """List model versions usable as a base for continued training."""
-    tenant = request.headers.get("X-Tenant-Id", "default")
+    """List trainable checkpoints only in the authenticated tenant."""
     items = svc.model.list_trainable_versions(tenant, task_type)
     return {"items": items, "total": len(items)}
 
@@ -710,7 +861,7 @@ async def delete_model(model_name: str, request: Request, svc: Services = Depend
         raise not_found()
     try:
         svc.model.delete_model(tenant, m["id"])
-    except ModelDeleteConflict as exc:
+    except (ModelDeleteConflict, ModelPublicationConflict) as exc:
         raise error(409, str(exc)) from exc
     return {"deleted": True}
 
@@ -1143,7 +1294,7 @@ async def delete_model_version(model_name: str, version: str, request: Request, 
         raise not_found()
     try:
         deleted = svc.model.delete_version(tenant, m["id"], version)
-    except ModelDeleteConflict as exc:
+    except (ModelDeleteConflict, ModelPublicationConflict) as exc:
         raise error(409, str(exc)) from exc
     if not deleted:
         raise not_found()

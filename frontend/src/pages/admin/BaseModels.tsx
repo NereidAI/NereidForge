@@ -3,17 +3,21 @@
 
 import React, { useState } from 'react';
 import {
-  Button, Card, Form, Input, Modal, Progress, Radio, Select, Table, Tag, Typography, Upload, message,
+  Button, Card, Form, Input, Modal, Popconfirm, Progress, Radio, Select, Space, Table, Tag, Typography, Upload, message,
 } from 'antd';
 import { DeleteOutlined, PlusOutlined, UploadOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
-import { baseModelPoolApi } from '@api/endpoints';
+import { useNavigate } from 'react-router-dom';
+import { baseModelPoolApi, modelApi } from '@api/endpoints';
+import { useAuth } from '@hooks/useAuth';
+import { apiErrorMessage } from '../../utils/apiErrors';
 import { useServerTable } from '@hooks/useServerTable';
 import { useDebounce } from '@hooks/useDebounce';
 import { BaseModelPoolEntry } from '@nftypes/api';
 import PageHeader from '@components/PageHeader';
 import FilterSearchBar from '@components/FilterSearchBar';
-import { formatDateTime } from '../../utils/format';
+import { HelpButton } from '@components/HelpDrawer';
+import { formatBytes, formatDateTime } from '../../utils/format';
 
 // Tag colors for lifecycle statuses.
 const STATUS_COLORS: Record<string, string> = {
@@ -21,29 +25,21 @@ const STATUS_COLORS: Record<string, string> = {
 };
 // Tag colors for pool-entry sources.
 const SOURCE_COLORS: Record<string, string> = {
-  manual: 'geekblue', 's3-reconcile': 'orange', seed: 'purple',
+  manual: 'geekblue', 's3-reconcile': 'orange', seed: 'purple', 'model-version': 'green',
 };
 // Tag colors for task tags.
 const TASK_COLORS: Record<string, string> = {
   detection: 'blue', segmentation: 'green', classification: 'gold', llm: 'purple', vlm: 'magenta',
 };
 
-// Format byte counts for the size column.
-function formatBytes(bytes: number): string {
-  if (!bytes) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB'];
-  let v = bytes;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i += 1;
-  }
-  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
-}
-
 // Base-model pool management: upload cv checkpoints / llm model directories.
 const BaseModels: React.FC = () => {
   const { t } = useTranslation();
+  const navigate = useNavigate();
+  const { isAdmin, tenantId } = useAuth();
+  // The backend's manual-write dependency resolves an active administrator in
+  // the default tenant; tenant administrators retain read/publish-reference access.
+  const canManageManualPool = isAdmin && tenantId === 'default';
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -52,22 +48,56 @@ const BaseModels: React.FC = () => {
   const [fileList, setFileList] = useState<File[]>([]);
   // Server-side filters: kind tabs plus debounced name search.
   const [kindFilter, setKindFilter] = useState('');
+  const [sourceFilter, setSourceFilter] = useState('');
   const [searchInput, setSearchInput] = useState('');
+  const [mutatingId, setMutatingId] = useState<string | null>(null);
   const search = useDebounce(searchInput.trim(), 300);
 
-  const table = useServerTable<BaseModelPoolEntry, { kind?: string; search?: string }>({
+  const table = useServerTable<BaseModelPoolEntry, {
+    kind?: string; source?: string; search?: string;
+  }>({
     list: (params) => baseModelPoolApi.list(params),
     defaultPageSize: 10,
     filters: {
       kind: kindFilter || undefined,
+      source: sourceFilter || undefined,
       search: search || undefined,
     },
   });
 
   const handleDelete = async (row: BaseModelPoolEntry) => {
-    await baseModelPoolApi.delete(row.id);
-    message.success(t('pages.baseModels.deleted'));
-    table.reload();
+    setMutatingId(row.id);
+    try {
+      await baseModelPoolApi.delete(row.id);
+      message.success(t('pages.baseModels.deleted'));
+      table.reload();
+    } catch (e: unknown) {
+      message.error(apiErrorMessage(e, t('pages.baseModels.deleteFailed')));
+    } finally {
+      setMutatingId(null);
+    }
+  };
+
+  const handleUnpublish = async (row: BaseModelPoolEntry) => {
+    if (!row.source_version_id) return;
+    setMutatingId(row.id);
+    try {
+      await modelApi.unpublishVersionFromBasePool(row.source_version_id);
+      message.success(t('pages.baseModels.unpublished'));
+      table.reload();
+    } catch (e: unknown) {
+      message.error(apiErrorMessage(e, t('pages.baseModels.unpublishFailed')));
+    } finally {
+      setMutatingId(null);
+    }
+  };
+
+  const openSourceModel = (row: BaseModelPoolEntry) => {
+    const modelRef = row.source_model_id || row.source_model_name;
+    if (!modelRef) return;
+    const query = new URLSearchParams({ model: modelRef });
+    if (row.source_version) query.set('version', row.source_version);
+    navigate(`/models?${query.toString()}`);
   };
 
   const handleUpload = async () => {
@@ -157,14 +187,45 @@ const BaseModels: React.FC = () => {
       dataIndex: 'size_bytes',
       key: 'size_bytes',
       width: 110,
-      render: (v: number) => formatBytes(v),
+      render: (v: number | string) => formatBytes(v),
     },
     {
       title: t('pages.baseModels.source'),
       dataIndex: 'source',
       key: 'source',
-      width: 130,
-      render: (v: string) => <Tag color={SOURCE_COLORS[v] || 'default'}>{v}</Tag>,
+      width: 150,
+      render: (v: string, r: BaseModelPoolEntry) => (
+        <Space direction="vertical" size={0}>
+          <Tag color={SOURCE_COLORS[v] || 'default'}>
+            {t(`pages.baseModels.source_${v.replace(/-/g, '_')}`)}
+          </Tag>
+          {r.source_label && (
+            <Typography.Text type="secondary" ellipsis style={{ maxWidth: 140 }}>
+              {r.source_label}
+            </Typography.Text>
+          )}
+        </Space>
+      ),
+    },
+    {
+      title: t('pages.baseModels.registrySource'),
+      key: 'registry_source',
+      width: 190,
+      ellipsis: true,
+      render: (_: unknown, r: BaseModelPoolEntry) => {
+        if (!r.source_version_id) return '-';
+        const label = `${r.source_model_name || r.source_model_id || '-'}@${r.source_version || r.source_version_id}`;
+        return (
+          <Button
+            type="link"
+            size="small"
+            style={{ padding: 0 }}
+            onClick={() => openSourceModel(r)}
+          >
+            {label}
+          </Button>
+        );
+      },
     },
     {
       title: t('pages.baseModels.createdAt'),
@@ -174,12 +235,46 @@ const BaseModels: React.FC = () => {
       render: (v: string) => formatDateTime(v),
     },
     {
-      title: '',
+      title: t('common.actions'),
       key: 'actions',
-      width: 60,
-      render: (_: unknown, r: BaseModelPoolEntry) => (
-        <Button type="text" danger size="small" icon={<DeleteOutlined />} onClick={() => handleDelete(r)} />
-      ),
+      width: 120,
+      render: (_: unknown, r: BaseModelPoolEntry) => {
+        const isPublication = r.source === 'model-version' || !!r.source_version_id;
+        // Manual bytes are an administrator-owned managed pool. A registry
+        // reference can be removed by its training tenant without touching S3.
+        if (!isPublication && !canManageManualPool) return '-';
+        if (isPublication && !r.source_version_id) return '-';
+        const title = isPublication
+          ? t('pages.baseModels.unpublishConfirm', { name: r.name })
+          : t('pages.baseModels.deleteConfirm', { name: r.name });
+        const description = isPublication
+          ? t('pages.baseModels.unpublishHint')
+          : t('pages.baseModels.deleteHint');
+        return (
+          <Popconfirm
+            title={title}
+            description={description}
+            okText={isPublication
+              ? t('pages.baseModels.unpublish')
+              : t('common.delete')}
+            cancelText={t('common.cancel')}
+            okButtonProps={{ danger: true, loading: mutatingId === r.id }}
+            onConfirm={() => isPublication ? handleUnpublish(r) : handleDelete(r)}
+          >
+            <Button
+              type="link"
+              danger
+              size="small"
+              icon={<DeleteOutlined />}
+              loading={mutatingId === r.id}
+            >
+              {isPublication
+                ? t('pages.baseModels.unpublish')
+                : t('common.delete')}
+            </Button>
+          </Popconfirm>
+        );
+      },
     },
   ];
 
@@ -189,29 +284,45 @@ const BaseModels: React.FC = () => {
         title={t('pages.baseModels.title')}
         subtitle={t('pages.baseModels.subtitle')}
         actions={[
-          <Button key="upload" type="primary" icon={<PlusOutlined />} onClick={() => {
-            form.resetFields();
-            setFileList([]);
-            setProgress(0);
-            setUploadOpen(true);
-          }}>
-            {t('pages.baseModels.upload')}
-          </Button>,
+          <HelpButton key="help" module="training" />,
+          ...(canManageManualPool ? [
+            <Button key="upload" type="primary" icon={<PlusOutlined />} onClick={() => {
+              form.resetFields();
+              setFileList([]);
+              setProgress(0);
+              setUploadOpen(true);
+            }}>
+              {t('pages.baseModels.upload')}
+            </Button>,
+          ] : []),
         ]}
       />
       <Card size="small">
-        <FilterSearchBar
-          filterPlaceholder={t('pages.baseModels.kind')}
-          filterValue={kindFilter}
-          onFilterChange={setKindFilter}
-          filterOptions={[
-            { label: t('pages.baseModels.kindCv'), value: 'cv' },
-            { label: t('pages.baseModels.kindLlm'), value: 'llm' },
-          ]}
-          searchPlaceholder={t('pages.baseModels.searchPlaceholder')}
-          searchValue={searchInput}
-          onSearchChange={setSearchInput}
-        />
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          <Select
+            allowClear
+            style={{ width: 210 }}
+            placeholder={t('pages.baseModels.sourceFilter')}
+            value={sourceFilter || undefined}
+            onChange={(value) => setSourceFilter(value || '')}
+            options={['manual', 'model-version', 's3-reconcile', 'seed'].map((value) => ({
+              value,
+              label: t(`pages.baseModels.source_${value.replace(/-/g, '_')}`),
+            }))}
+          />
+          <FilterSearchBar
+            filterPlaceholder={t('pages.baseModels.kind')}
+            filterValue={kindFilter}
+            onFilterChange={setKindFilter}
+            filterOptions={[
+              { label: t('pages.baseModels.kindCv'), value: 'cv' },
+              { label: t('pages.baseModels.kindLlm'), value: 'llm' },
+            ]}
+            searchPlaceholder={t('pages.baseModels.searchPlaceholder')}
+            searchValue={searchInput}
+            onSearchChange={setSearchInput}
+          />
+        </div>
         <Table {...table.tableProps} rowKey="id" columns={columns} scroll={{ x: 'max-content' }} />
       </Card>
       <Modal

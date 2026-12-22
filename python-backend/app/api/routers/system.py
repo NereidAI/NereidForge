@@ -9,7 +9,13 @@ from typing import Any, Optional, Union
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.api.helpers import error, get_svc, not_found, require_platform_admin
+from app.api.helpers import (
+    error,
+    get_svc,
+    not_found,
+    require_platform_admin,
+    tenant_id,
+)
 from app.core.util import iso, paginate, page_bounds
 from app.models.orm import AuditLog as AuditLogORM
 from app.services import Services
@@ -527,10 +533,67 @@ class SamSegmentRequest(BaseModel):
     model_version: str = ""
 
 
-@router.get("/base-models")
-async def list_base_models(request: Request, svc: Services = Depends(get_svc)):
-    """List S3 base-model pool entries (folders with a config.json)."""
-    return {"items": svc.image.list_base_models(), "total": 0}
+class TrainingBaseModelOption(BaseModel):
+    """Describe one selectable LLM base-model URI for the training form."""
+
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+    uri: str
+    config_ok: bool = True
+    source: Optional[str] = None
+    source_model_id: Optional[str] = None
+    source_version_id: Optional[str] = None
+    source_model_name: Optional[str] = None
+    source_version: Optional[str] = None
+
+
+class TrainingBaseModelListResponse(BaseModel):
+    """Return legacy S3-discovered directories plus tenant pool publications."""
+
+    items: list[TrainingBaseModelOption] = Field(default_factory=list)
+    total: int
+
+
+@router.get(
+    "/base-models",
+    response_model=TrainingBaseModelListResponse,
+    responses={
+        403: {"model": SystemErrorResponse, "description": "Tenant header mismatch"},
+    },
+    summary="List LLM base-model options for training",
+    operation_id="listTrainingBaseModelOptions",
+)
+async def list_base_models(
+    tenant: str = Depends(tenant_id),
+    svc: Services = Depends(get_svc),
+):
+    """Merge legacy S3 HF directories with tenant-scoped LLM pool references.
+
+    Legacy discovery remains necessary for arbitrary pre-existing root folders,
+    and the AutoComplete still permits a manually entered S3 URI. Duplicate
+    names or normalized URIs are collapsed so one artifact appears once.
+    """
+    items: list[dict[str, Any]] = []
+    seen_uris: set[str] = set()
+    seen_names: set[str] = set()
+
+    def _append(entry: dict[str, Any]) -> None:
+        """Append one option unless its name or slash-normalized URI is known."""
+        name = str(entry.get("name") or "")
+        uri = str(entry.get("uri") or "")
+        normalized_uri = uri.rstrip("/")
+        if not name or not uri or normalized_uri in seen_uris or name in seen_names:
+            return
+        seen_uris.add(normalized_uri)
+        seen_names.add(name)
+        items.append(entry)
+
+    for entry in svc.image.list_base_models():
+        _append(dict(entry))
+    for entry in svc.base_model.list_for_training(tenant, "llm"):
+        _append({**entry, "config_ok": True})
+    return {"items": items, "total": len(items)}
 
 
 @router.post("/sam/segment")

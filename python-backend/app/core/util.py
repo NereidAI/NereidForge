@@ -10,6 +10,20 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+_JSON_SAFE_INTEGER_MAX = 2**53 - 1
+
+
+def json_safe_int64(value: Any) -> int | str:
+    """Preserve int64 artifact sizes beyond JavaScript's safe integer range.
+
+    Small values remain JSON numbers for backward compatibility; larger values
+    become decimal strings that browser clients treat as opaque or format only
+    for display, never round-trip through a JavaScript number.
+    """
+    number = int(value or 0)
+    return str(number) if abs(number) > _JSON_SAFE_INTEGER_MAX else number
+
+
 def new_id(prefix: str) -> str:
     """Generate an ID matching the Go NewID format: {prefix}-{hex12}-{ms%100000}."""
     rand_hex = secrets.token_hex(6)

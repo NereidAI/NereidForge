@@ -81,6 +81,19 @@ def test_weights_uri_resolves_trainable_checkpoint():
     assert out[0]["checkpoint_uri"] == "s3://nereidforge/models/job/best.pt"
 
 
+def test_large_bundle_size_remains_exact_as_a_decimal_string():
+    """BIGINT sizes above JavaScript's safe range are not rounded by JSON clients."""
+    v = _version("20260922-143000", metadata={
+        "weights_uri": "s3://nereidforge/models/job/best.pt",
+    })
+    v.size_bytes = 2**53
+    svc = _service([[_model()], [v]])
+
+    out = svc.list_trainable_versions("default")
+
+    assert out[0]["size_bytes"] == str(2**53)
+
+
 def test_onnx_only_version_is_non_trainable():
     v = _version(
         "20260922-143000",

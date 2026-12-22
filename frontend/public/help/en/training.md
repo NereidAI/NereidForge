@@ -14,6 +14,11 @@
 
 ## LLM/VLM Base Models
 - An LLM/VLM base model (from the model pool) fixes both structure and parameters, so the separate vision architecture and initialization controls do not apply.
+- Options labeled **Model Registry reference** point to an existing registered version's S3 HuggingFace directory. Other entries are administrator-uploaded or S3-discovered pool weights. Both can initialize training; the label describes provenance, not a different runtime format.
+
+## Registry References and Manual Uploads
+- **Training Base Models** combines manual uploads, S3-discovered entries, and published Model Registry versions. All training users can list and select them, filter by provenance, and open the source registry model.
+- Publishing and unpublishing a Registry version create or remove only a database reference. Unpublishing never deletes the source S3 weights. Platform administrators alone can upload manual CV/LLM weights and delete managed pool objects; those deletion prompts explicitly warn when S3 objects will be removed.
 
 ## Flow
 1. Select the task type, dataset, and annotated version.

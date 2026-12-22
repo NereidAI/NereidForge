@@ -24,6 +24,7 @@ from app.api.routers.models import router
 from app.clients.hub import HubClient
 from app.core.auth import Claims, require_auth
 from app.db.base import Base
+from app.models.orm import BaseModel as BaseModelORM
 from app.models.orm import Model as ModelORM
 from app.models.orm import ModelVersion as ModelVersionORM
 from app.models.orm import User
@@ -251,6 +252,82 @@ def test_live_version_blocks_both_delete_operations_without_partial_cleanup(
     assert db.get(ModelVersionORM, "mv-offline") is not None
     assert db.get(ModelORM, "model-id") is not None
     assert hub.calls == []
+
+
+def test_published_reference_blocks_version_and_whole_model_deletion(db) -> None:
+    """Both deletion paths require unpublish before any Hub or PG cleanup."""
+    user = _user(db)
+    model, _offline, target = _model(db)
+    publication = BaseModelORM(
+        id="bm-publication", tenant_id=model.tenant_id, kind="cv",
+        name="demo@target", uri=target.file_path, size_bytes=1,
+        framework="pytorch", task="detection", status="develop",
+        source="model-version", source_model_id=model.id,
+        source_version_id=target.id,
+    )
+    db.add(publication)
+    db.commit()
+    hub = _Hub()
+    client = _client(db, user, hub)
+
+    version_response = client.delete("/api/v1/models/demo/versions/target")
+    model_response = client.delete("/api/v1/models/demo")
+
+    assert version_response.status_code == 409
+    assert model_response.status_code == 409
+    assert "unpublish them from the Base Model pool" in version_response.json()["detail"]
+    assert db.get(ModelVersionORM, "mv-target") is not None
+    assert db.get(ModelORM, "model-id") is not None
+    assert db.get(BaseModelORM, publication.id) is not None
+    assert hub.calls == []
+
+    # Removing the reference is the explicit recovery action; deletion then
+    # follows the normal Hub archive + local row path.
+    db.delete(publication)
+    db.commit()
+    assert client.delete("/api/v1/models/demo/versions/target").status_code == 200
+    assert client.delete("/api/v1/models/demo").status_code == 200
+
+
+def test_version_payloads_include_publication_and_hub_rows_are_enriched(db) -> None:
+    """PG and Hub-backed reads both expose the stable pool handle and metadata."""
+    model, _offline, target = _model(db)
+    publication = BaseModelORM(
+        id="bm-publication", tenant_id=model.tenant_id, kind="cv",
+        name="demo@target", uri=target.file_path, size_bytes=1,
+        status="production", description="stable", source="model-version",
+        source_model_id=model.id, source_version_id=target.id,
+    )
+    db.add(publication)
+    db.commit()
+
+    service = ModelService(db, SimpleNamespace(), hub=None)
+    local = service.get_version("default", model.id, "target")
+    assert local is not None
+    assert local["id"] == "mv-target"
+    assert local["base_model_pool_id"] == "bm-publication"
+    assert local["base_model_status"] == "production"
+    assert local["base_model_description"] == "stable"
+
+    class _DetailedHub(_Hub):
+        """Return a Hub-shaped version lacking local IDs and publication state."""
+
+        def list_models_detailed(self) -> list[dict]:
+            """Expose one active model for the get_model enrichment path."""
+            return [{
+                "name": "demo", "description": "", "framework": "",
+                "task_type": "", "versions": [{
+                    "version": "target", "name": "target", "state": "LIVE",
+                }],
+            }]
+
+    enriched_service = ModelService(db, SimpleNamespace(), hub=_DetailedHub())
+    enriched = enriched_service.get_model("default", "demo")
+    assert enriched is not None
+    assert enriched["id"] == model.id
+    assert enriched["versions"][0]["id"] == target.id
+    assert enriched["versions"][0]["model_id"] == model.id
+    assert enriched["versions"][0]["base_model_pool_id"] == publication.id
 
 
 def test_failed_initial_deploy_does_not_block_version_deletion(db) -> None:

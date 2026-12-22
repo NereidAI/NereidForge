@@ -1,13 +1,14 @@
 # Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
-"""Base-model pool service: user uploads of CV checkpoints and LLM model dirs.
+"""Base-model pool service: uploads and Model Registry publication references.
 
-The pool lives under ``s3://<bucket>/base-models/`` with two fixed namespaces:
-``cv/<file>.pt`` for single PyTorch checkpoints and ``llm/<name>/`` for
-HF-style model directories. One ``base_models`` row maps 1:1 to an uploaded
-file (cv) or directory (llm), giving the training form a managed alternative
-to checkpoints baked into trainer images.
+Manual pool bytes live under ``s3://<bucket>/base-models/`` with two fixed
+namespaces: ``cv/<file>.pt`` for single checkpoints and ``llm/<name>/`` for
+HF-style model directories. A published registry version instead contributes
+a database row pointing at the version's existing S3 checkpoint or HuggingFace
+directory; publication and reference deletion never copy or delete those
+source artifacts.
 """
 from __future__ import annotations
 
@@ -17,12 +18,13 @@ import re
 import zipfile
 from typing import Any, BinaryIO, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.clients.s3 import SeaweedFSClient
-from app.core.util import new_id, page_bounds
-from app.models.orm import BaseModel
+from app.core.util import json_safe_int64, new_id, page_bounds
+from app.models.orm import BaseModel, Model, ModelVersion
 
 logger = logging.getLogger("nereidforge.basemodels")
 
@@ -39,7 +41,7 @@ FRAMEWORKS = ("pytorch", "tensorflow", "onnx")
 CV_TASKS = ("detection", "segmentation", "classification")
 LLM_TASKS = ("llm", "vlm")
 STATUSES = ("original", "develop", "production")
-SOURCES = ("manual", "s3-reconcile", "seed")
+SOURCES = ("manual", "s3-reconcile", "seed", "model-version")
 
 
 def infer_framework(filename: str) -> str:
@@ -99,7 +101,15 @@ def infer_stock_arch(filename: str) -> str:
 
 
 class BaseModelError(ValueError):
-    """Raised on invalid pool upload input (bad name, missing config.json)."""
+    """Raised on invalid pool upload/publication input or a missing artifact."""
+
+
+class BaseModelConflict(ValueError):
+    """Raised when an existing pool row prevents an ownership-changing write."""
+
+
+class BasePublicationNotFound(LookupError):
+    """Raised when a stable version ID or its parent model is outside the tenant."""
 
 
 class BaseModelService:
@@ -163,12 +173,14 @@ class BaseModelService:
 
     def list_paged(
         self, tenant_id: str, kind: str = "", search: str = "",
-        page: int = 1, page_size: int = 20,
+        page: int = 1, page_size: int = 20, source: str = "",
     ) -> tuple[list[dict[str, Any]], int]:
-        """List pool rows (newest first), filtered by kind and/or name search."""
+        """List pool rows (newest first), filtered by kind, source, and name."""
         stmt = select(BaseModel).where(BaseModel.tenant_id == tenant_id)
         if kind:
             stmt = stmt.where(BaseModel.kind == kind)
+        if source:
+            stmt = stmt.where(BaseModel.source == source)
         if search:
             stmt = stmt.where(BaseModel.name.ilike(f"%{search.strip()}%"))
         total = int(self.db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
@@ -176,7 +188,7 @@ class BaseModelService:
         rows = self.db.scalars(
             stmt.order_by(BaseModel.created_at.desc()).limit(limit).offset(offset)
         ).all()
-        return [self._dict(r) for r in rows], total
+        return self._serialize_rows(tenant_id, rows), total
 
     def list_for_training(self, tenant_id: str, kind: str) -> list[dict[str, Any]]:
         """List all rows of one kind for the training-form selectors."""
@@ -185,7 +197,7 @@ class BaseModelService:
             .where(BaseModel.tenant_id == tenant_id, BaseModel.kind == kind)
             .order_by(BaseModel.name)
         ).all()
-        return [self._dict(r) for r in rows]
+        return self._serialize_rows(tenant_id, rows)
 
     def get(self, tenant_id: str, row_id: str) -> Optional[BaseModel]:
         """Get one pool row scoped to the tenant."""
@@ -194,6 +206,165 @@ class BaseModelService:
                 BaseModel.id == row_id, BaseModel.tenant_id == tenant_id
             )
         )
+
+    # -- Model Registry publication ----------------------------------------
+
+    def _publication_source(
+        self, tenant_id: str, version_id: str,
+    ) -> tuple[Model, ModelVersion]:
+        """Resolve a stable version ID and its parent within the tenant.
+
+        Both lookups are mandatory: a version whose parent is absent or belongs
+        to another tenant must not be published through an orphaned local row.
+        """
+        # Lock the source row before checking or changing its publication.
+        # Registry deletion takes the same lock, closing the race where a new
+        # reference could appear after the deletion guard has queried the pool.
+        version = self.db.scalar(select(ModelVersion).where(
+            and_(
+                ModelVersion.id == version_id,
+                ModelVersion.tenant_id == tenant_id,
+            )
+        ).with_for_update())
+        if version is None:
+            raise BasePublicationNotFound("model version not found")
+        model = self.db.scalar(select(Model).where(
+            and_(Model.id == version.model_id, Model.tenant_id == tenant_id)
+        ))
+        if model is None:
+            raise BasePublicationNotFound("parent model not found")
+        return model, version
+
+    def _resolve_publication_artifact(
+        self, model: Model, version: ModelVersion,
+    ) -> tuple[str, str, str, str]:
+        """Resolve and validate the existing artifact for a registry version.
+
+        Returns ``(kind, task, uri, framework)``. Only URIs already stored on
+        the tenant's version row are inspected; the publication request never
+        supplies an artifact location. This prevents a caller from pointing
+        the training pool at arbitrary S3 or NFS data.
+        """
+        from app.services.models import ModelService
+
+        task = str(model.task_type or "")
+        meta = version.metadata_ or {}
+        if task in CV_TASKS:
+            if task == "classification" and not str(meta.get("arch") or "").strip():
+                raise BaseModelError(
+                    "classification versions require recorded architecture metadata "
+                    "(arch) before publication as a training base"
+                )
+            checkpoint = ModelService.resolve_trainable_checkpoint(self.s3, version)
+            if not checkpoint:
+                raise BaseModelError(
+                    "only S3 PyTorch .pt or .pth checkpoints can be published for "
+                    "CV training; ONNX-only, GGUF-only, and NFS versions are unsupported"
+                )
+            if self.s3.object_size(checkpoint) <= 0:
+                raise BaseModelError(
+                    f"resolved checkpoint is missing or empty in S3: {checkpoint}"
+                )
+            return "cv", task, checkpoint, "pytorch"
+
+        llm_tasks = {
+            "llm": "llm",
+            "text-generation": "llm",
+            "vlm": "vlm",
+            "image-text-to-text": "vlm",
+        }
+        if task not in llm_tasks:
+            raise BaseModelError(
+                f"model task {task or '(empty)'} cannot be published as a training "
+                "base; supported tasks are detection, segmentation, classification, "
+                "llm, text-generation, vlm, and image-text-to-text"
+            )
+
+        bundle_uri = str(meta.get("bundle_uri") or "").strip()
+        if bundle_uri:
+            if not bundle_uri.startswith("s3://"):
+                raise BaseModelError(
+                    "LLM/VLM publication requires an S3 HuggingFace model directory; "
+                    "NFS and other non-S3 bundles are unsupported"
+                )
+            root = bundle_uri.rstrip("/") + "/"
+        else:
+            file_path = str(version.file_path or "").strip()
+            if not file_path.startswith("s3://"):
+                raise BaseModelError(
+                    "LLM/VLM publication requires an S3 HuggingFace model directory; "
+                    "register the version with an S3 config.json or model weight path"
+                )
+            root = ModelService._anchor_dir(file_path)
+
+        config_filer_path = self.s3.s3_uri_to_filer_path(root + "config.json")
+        try:
+            self.s3.read_object(config_filer_path)
+        except Exception as exc:  # noqa: BLE001 - storage errors become a 400 hint
+            raise BaseModelError(
+                "resolved HuggingFace directory does not contain a readable root "
+                f"config.json: {root}"
+            ) from exc
+        return "llm", llm_tasks[task], root, "pytorch"
+
+    def publish_version(
+        self, tenant_id: str, version_id: str, actor: str,
+        status: Optional[str] = None, description: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Create or update the idempotent pool reference for one version.
+
+        Omitted status/description values preserve the existing publication
+        metadata. The deterministic pool name is only a display/unique key;
+        ``uri`` continues to point at the original registry artifact and no
+        bytes are copied.
+        """
+        if status is not None and status not in STATUSES:
+            raise BaseModelError(f"status must be one of: {', '.join(STATUSES)}")
+        model, version = self._publication_source(tenant_id, version_id)
+        if version.status not in ("ready", "deployed"):
+            raise BaseModelError(
+                "only ready or deployed model versions can be published as training "
+                f"base models; current status is {version.status or 'unknown'}"
+            )
+        kind, task, uri, framework = self._resolve_publication_artifact(model, version)
+        row = self._upsert_row(
+            tenant_id,
+            kind,
+            f"{model.name}@{version.version}",
+            uri,
+            int(version.size_bytes or 0),
+            actor,
+            framework=framework,
+            task=task,
+            status=status,
+            description=description,
+            source="model-version",
+            source_model_id=model.id,
+            source_version_id=version.id,
+        )
+        return self._serialize_rows(tenant_id, [row])[0]
+
+    def unpublish_version(self, tenant_id: str, version_id: str) -> bool:
+        """Remove one version's tenant-scoped pool reference without S3 deletion.
+
+        The source version and parent model are validated first so a foreign
+        stable ID cannot be used to probe or remove another tenant's row.
+        Returns whether a reference existed; repeated DELETE requests are safe.
+        """
+        model, version = self._publication_source(tenant_id, version_id)
+        row = self.db.scalar(select(BaseModel).where(
+            and_(
+                BaseModel.tenant_id == tenant_id,
+                BaseModel.source_model_id == model.id,
+                BaseModel.source_version_id == version.id,
+            )
+        ))
+        if row is None:
+            return False
+        self.db.delete(row)
+        self.db.commit()
+        logger.info("model version publication removed: %s/%s", model.name, version.version)
+        return True
 
     # -- upload: cv ---------------------------------------------------------
 
@@ -328,16 +499,21 @@ class BaseModelService:
     # -- delete -------------------------------------------------------------
 
     def delete(self, tenant_id: str, row_id: str) -> bool:
-        """Delete a pool row plus its S3 file (cv) or prefix (llm)."""
+        """Delete a pool row; only manual rows delete their managed S3 bytes.
+
+        A ``model-version`` row is solely a reference. Its checkpoint or model
+        directory belongs to the registry version and must survive unpublish.
+        """
         row = self.get(tenant_id, row_id)
         if row is None:
             return False
-        filer = self.s3.s3_uri_to_filer_path(row.uri)
-        if row.kind == "cv":
-            self.s3.delete_object(filer)
-        else:
-            for path in self.s3.walk(filer):
-                self.s3.delete_object(path)
+        if row.source != "model-version" and not row.source_version_id:
+            filer = self.s3.s3_uri_to_filer_path(row.uri)
+            if row.kind == "cv":
+                self.s3.delete_object(filer)
+            else:
+                for path in self.s3.walk(filer):
+                    self.s3.delete_object(path)
         self.db.delete(row)
         self.db.commit()
         logger.info("base model deleted: %s/%s", row.kind, row.name)
@@ -349,34 +525,82 @@ class BaseModelService:
         self, tenant_id: str, kind: str, name: str, uri: str,
         size_bytes: int, actor: str,
         framework: str = "pytorch", task: str = "detection",
-        status: str = "develop", description: str = "", source: str = "manual",
+        status: Optional[str] = "develop", description: Optional[str] = "",
+        source: str = "manual", source_model_id: Optional[str] = None,
+        source_version_id: Optional[str] = None,
     ) -> BaseModel:
-        """Create a pool row or replace the existing one in place."""
-        row = self.db.scalar(select(BaseModel).where(
-            BaseModel.tenant_id == tenant_id,
-            BaseModel.kind == kind,
-            BaseModel.name == name,
-        ))
+        """Create or update a pool row without changing another owner's reference.
+
+        Publication lookup by stable version ID precedes the deterministic
+        ``(tenant, kind, name)`` lookup, so retrying PUT always updates the same
+        publication. A name already owned by a manual row or a different source
+        version is a conflict rather than an implicit overwrite. Likewise, a
+        manual upload can never replace a published reference and strand its
+        lineage.
+        """
+        row = None
+        if source_version_id:
+            row = self.db.scalar(select(BaseModel).where(and_(
+                BaseModel.tenant_id == tenant_id,
+                BaseModel.source_version_id == source_version_id,
+            )))
+        if row is None:
+            row = self.db.scalar(select(BaseModel).where(
+                BaseModel.tenant_id == tenant_id,
+                BaseModel.kind == kind,
+                BaseModel.name == name,
+            ))
+        if row is not None:
+            if source_version_id:
+                if row.source_version_id != source_version_id:
+                    raise BaseModelConflict(
+                        f"a different base-model pool entry already owns the name {name}; "
+                        "rename or remove that manual entry before publishing this version"
+                    )
+            elif row.source_version_id or row.source == "model-version":
+                raise BaseModelConflict(
+                    f"{name} is a published Model Registry reference; unpublish it "
+                    "before uploading a manual entry with the same name"
+                )
+
+        effective_status = status or ("develop" if row is None else row.status or "develop")
+        effective_description = (
+            description if description is not None
+            else ("" if row is None else row.description or "")
+        )
         if row is None:
             row = BaseModel(
                 id=new_id("bm"), tenant_id=tenant_id, kind=kind, name=name,
                 uri=uri, size_bytes=size_bytes, uploaded_by=actor,
-                framework=framework, task=task, status=status,
-                description=description, source=source,
+                framework=framework, task=task, status=effective_status,
+                description=effective_description, source=source,
+                source_model_id=source_model_id,
+                source_version_id=source_version_id,
             )
             self.db.add(row)
         else:
+            row.kind = kind
+            row.name = name
             row.uri = uri
             row.size_bytes = size_bytes
             row.uploaded_by = actor
             row.framework = framework
             row.task = task
-            row.status = status
-            row.description = description
+            row.status = effective_status
+            row.description = effective_description
             row.source = source
+            row.source_model_id = source_model_id
+            row.source_version_id = source_version_id
         # Persist immediately: uploads are multi-file API requests and every
         # other NF service commits explicitly (no request-level commit).
-        self.db.commit()
+        try:
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise BaseModelConflict(
+                "the base-model name or registry version was published concurrently; "
+                "reload the pool and retry"
+            ) from exc
         return row
 
     # -- reconcile (legacy entries + backfill) ------------------------------
@@ -463,20 +687,67 @@ class BaseModelService:
 
     # -- output -------------------------------------------------------------
 
+    def _serialize_rows(
+        self, tenant_id: str, rows: list[BaseModel],
+    ) -> list[dict[str, Any]]:
+        """Serialize rows with tenant-scoped source model/version display fields.
+
+        Lineage names are read from the current registry rows rather than
+        duplicated in the pool table. Publication deletion is blocked while a
+        reference exists, so these joins normally resolve; missing lineage is
+        surfaced as null rather than inventing a source name.
+        """
+        version_ids = [row.source_version_id for row in rows if row.source_version_id]
+        versions: dict[str, ModelVersion] = {}
+        models: dict[str, Model] = {}
+        if version_ids:
+            version_rows = self.db.scalars(select(ModelVersion).where(and_(
+                ModelVersion.tenant_id == tenant_id,
+                ModelVersion.id.in_(list(dict.fromkeys(version_ids))),
+            ))).all()
+            versions = {row.id: row for row in version_rows}
+            model_ids = [row.model_id for row in version_rows]
+            if model_ids:
+                model_rows = self.db.scalars(select(Model).where(and_(
+                    Model.tenant_id == tenant_id,
+                    Model.id.in_(list(dict.fromkeys(model_ids))),
+                ))).all()
+                models = {row.id: row for row in model_rows}
+
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = self._dict(row)
+            version = versions.get(row.source_version_id or "")
+            model = models.get(version.model_id if version else "")
+            meta = (version.metadata_ or {}) if version else {}
+            source_label = str(meta.get("label") or (version.description if version else "") or "")
+            item.update({
+                "source_model_name": model.name if model else None,
+                "source_version": version.version if version else None,
+                "source_label": source_label or None,
+            })
+            out.append(item)
+        return out
+
     @staticmethod
     def _dict(r: BaseModel) -> dict[str, Any]:
-        """Serialize a pool row for API responses."""
+        """Serialize stored pool fields; source display names are enriched separately."""
         return {
             "id": r.id,
             "kind": r.kind,
             "name": r.name,
             "uri": r.uri,
-            "size_bytes": int(r.size_bytes or 0),
+            "size_bytes": json_safe_int64(r.size_bytes),
             "framework": r.framework or "pytorch",
             "task": r.task or "detection",
             "status": r.status or "develop",
             "description": r.description or "",
             "source": r.source or "manual",
+            "source_model_id": r.source_model_id,
+            "source_version_id": r.source_version_id,
+            "source_model_name": None,
+            "source_version": None,
+            "source_label": None,
             "uploaded_by": r.uploaded_by,
             "created_at": r.created_at.isoformat() if getattr(r, "created_at", None) else None,
         }

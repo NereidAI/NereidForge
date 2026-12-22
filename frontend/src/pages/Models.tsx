@@ -3,9 +3,9 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { Table, Button, Space, Modal, Form, Input, Select, AutoComplete, Card, Upload, Tag, Tooltip, Typography, Progress, Spin, Empty, Alert, Popconfirm } from 'antd';
-import { DownOutlined, CloudServerOutlined, UploadOutlined, StopOutlined, EyeOutlined, ExperimentOutlined, InboxOutlined, DeleteOutlined } from '@ant-design/icons';
+import { DownOutlined, CloudServerOutlined, CloudUploadOutlined, UploadOutlined, StopOutlined, EyeOutlined, ExperimentOutlined, InboxOutlined, DeleteOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { message } from 'antd';
 import { useAuth } from '../hooks/useAuth';
 import { asyncTaskApi, modelApi, settingsApi } from '../api/endpoints';
@@ -63,6 +63,9 @@ const Models: React.FC = () => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { tenantId, isSuperAdmin } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const linkedModelRef = searchParams.get('model');
+  const linkedVersion = searchParams.get('version');
   // Server-side filters: task-type dropdown plus debounced name search.
   const [taskTypeFilter, setTaskTypeFilter] = useState('');
   const [searchInput, setSearchInput] = useState('');
@@ -141,6 +144,9 @@ const Models: React.FC = () => {
   const [runtimes, setRuntimes] = useState<ServingRuntime[]>([]);
   const [deploying, setDeploying] = useState(false);
   const [deletingKey, setDeletingKey] = useState<string | null>(null);
+  const [unpublishingKey, setUnpublishingKey] = useState<string | null>(null);
+  const [publicationTarget, setPublicationTarget] = useState<ModelVersion | null>(null);
+  const [publicationSaving, setPublicationSaving] = useState(false);
   const [computeResources, setComputeResources] = useState<ComputeResource[]>([]);
   const [rpcWorkers, setRpcWorkers] = useState<RpcWorkerDirectoryEntry[]>([]);
   // URL loaded into the embedded Netron viewer modal (null = closed).
@@ -165,6 +171,7 @@ const Models: React.FC = () => {
     deployVersion?.file_path,
   );
   const [registerForm] = Form.useForm();
+  const [publicationForm] = Form.useForm();
   const [uploadForm] = Form.useForm();
   const uploadArtifactFormat = Form.useWatch('artifact_format', uploadForm);
   const uploadImportSource = Form.useWatch('import_source', uploadForm) || 'local';
@@ -228,12 +235,42 @@ const Models: React.FC = () => {
     };
   }, [uploadForm]);
 
+  // Base Models provenance links open the source registry model directly and
+  // expand the linked version when that version is on the loaded page.
+  useEffect(() => {
+    if (!linkedModelRef) return;
+    let cancelled = false;
+    modelApi.get(linkedModelRef)
+      .then((res) => {
+        if (!cancelled) setSelectedModel(res.data);
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        message.error(apiErrorMessage(e, t('pages.models.loadFailed')));
+        setSearchParams({}, { replace: true });
+      });
+    return () => { cancelled = true; };
+  }, [linkedModelRef, setSearchParams, t]);
+
+  useEffect(() => {
+    if (!linkedModelRef || !linkedVersion) return;
+    setExpandedVersionKeys((current) => (
+      current.includes(linkedVersion) ? current : [...current, linkedVersion]
+    ));
+  }, [linkedModelRef, linkedVersion]);
+
+  const closeVersions = () => {
+    setSelectedModel(null);
+    if (searchParams.has('model')) setSearchParams({}, { replace: true });
+  };
+
   const handleRowClick = (record: Model) => {
     // Reset the per-version deployment status lookup before the new model's
     // versions load (keys are version strings, not namespaced per model).
     setServingMap({});
     setExpandedVersionKeys([]);
     setSelectedModel(record);
+    if (searchParams.has('model')) setSearchParams({}, { replace: true });
   };
 
   const handleRegister = async (values: any) => {
@@ -673,7 +710,8 @@ const Models: React.FC = () => {
       return;
     }
     if (status === 409) {
-      message.error(t('pages.models.deleteLiveConflict'));
+      // The backend detail distinguishes live-service and publication guards.
+      message.error(apiErrorMessage(e, t('pages.models.deleteLiveConflict')));
       return;
     }
     message.error(apiErrorMessage(e, fallback));
@@ -707,6 +745,56 @@ const Models: React.FC = () => {
       reportDeleteError(e, t('pages.models.versionDeleteFailed'));
     } finally {
       setDeletingKey((current) => current === key ? null : current);
+    }
+  };
+
+  const openPublication = (record: ModelVersion) => {
+    if (!record.id) return;
+    publicationForm.setFieldsValue({
+      status: record.base_model_status || 'develop',
+      description: record.base_model_description || '',
+    });
+    setPublicationTarget(record);
+  };
+
+  const handlePublish = async () => {
+    if (!publicationTarget?.id) return;
+    let values: { status?: 'original' | 'develop' | 'production'; description?: string };
+    try {
+      values = await publicationForm.validateFields();
+    } catch {
+      return;
+    }
+    const wasPublished = !!publicationTarget.base_model_pool_id;
+    setPublicationSaving(true);
+    try {
+      await modelApi.publishVersionToBasePool(publicationTarget.id, values);
+      message.success(t(wasPublished
+        ? 'pages.models.publicationUpdated'
+        : 'pages.models.published'));
+      setPublicationTarget(null);
+      reloadVersions();
+      loadModels();
+    } catch (e: unknown) {
+      message.error(apiErrorMessage(e, t('pages.models.publishFailed')));
+    } finally {
+      setPublicationSaving(false);
+    }
+  };
+
+  const handleUnpublish = async (record: ModelVersion) => {
+    if (!record.id) return;
+    const key = `publication:${record.id}`;
+    setUnpublishingKey(key);
+    try {
+      await modelApi.unpublishVersionFromBasePool(record.id);
+      message.success(t('pages.models.unpublished'));
+      reloadVersions();
+      loadModels();
+    } catch (e: unknown) {
+      message.error(apiErrorMessage(e, t('pages.models.unpublishFailed')));
+    } finally {
+      setUnpublishingKey((current) => current === key ? null : current);
     }
   };
 
@@ -799,7 +887,7 @@ const Models: React.FC = () => {
       <Modal
         title={<span>{selectedModel?.name || ''} - {t('pages.models.versions')} <Button type="primary" size="small" icon={<UploadOutlined />} onClick={openUploadModal}>{t('pages.models.uploadVersion')}</Button></span>}
         open={!!selectedModel}
-        onCancel={() => setSelectedModel(null)}
+        onCancel={closeVersions}
         footer={null}
         width={1200}
         style={{ maxWidth: 'calc(100vw - 32px)' }}
@@ -807,7 +895,7 @@ const Models: React.FC = () => {
       >
         <Table
           {...versionsTable.tableProps}
-          rowKey="version"
+          rowKey={(record) => record.id || `hub:${record.version}`}
           columns={[
             { title: t('pages.models.version'), dataIndex: 'version', key: 'version' },
             {
@@ -915,14 +1003,11 @@ const Models: React.FC = () => {
                   || record.status === 'deployed'
                   || record.status === 'deploying'
                 );
-                if (stRow?.state === 'terminating') {
-                  return (
-                    <Button type="link" size="small" danger icon={<StopOutlined />} disabled>
-                      {t('pages.models.undeploying')}
-                    </Button>
-                  );
-                }
-                const lifecycleButton = isLive ? (
+                const lifecycleButton = stRow?.state === 'terminating' ? (
+                  <Button type="link" size="small" danger icon={<StopOutlined />} disabled>
+                    {t('pages.models.undeploying')}
+                  </Button>
+                ) : isLive ? (
                   <Button
                     type="link"
                     size="small"
@@ -961,6 +1046,56 @@ const Models: React.FC = () => {
                     {t('pages.models.deployToKfp')}
                   </Button>
                 );
+                const publicationKey = `publication:${record.id || record.version}`;
+                const publicationDisabledReason = !record.id
+                  ? t('pages.models.publicationStableIdRequired')
+                  : !record.base_model_pool_id
+                    && !['ready', 'deployed'].includes(record.status)
+                    ? t('pages.models.publicationStatusRequired')
+                    : '';
+                const publicationButton = record.base_model_pool_id && record.id ? (
+                  <Space size={0}>
+                    <Button
+                      type="link"
+                      size="small"
+                      icon={<CloudUploadOutlined />}
+                      onClick={(e) => { e.stopPropagation(); openPublication(record); }}
+                    >
+                      {t('pages.models.publicationSettings')}
+                    </Button>
+                    <Popconfirm
+                      title={t('pages.models.unpublishConfirm')}
+                      description={t('pages.models.unpublishHint')}
+                      okText={t('pages.models.unpublish')}
+                      cancelText={t('common.cancel')}
+                      okButtonProps={{ danger: true, loading: unpublishingKey === publicationKey }}
+                      onConfirm={() => handleUnpublish(record)}
+                    >
+                      <Button
+                        type="link"
+                        size="small"
+                        danger
+                        loading={unpublishingKey === publicationKey}
+                      >
+                        {t('pages.models.unpublish')}
+                      </Button>
+                    </Popconfirm>
+                  </Space>
+                ) : (
+                  <Tooltip title={publicationDisabledReason || undefined}>
+                    <span>
+                      <Button
+                        type="link"
+                        size="small"
+                        icon={<CloudUploadOutlined />}
+                        disabled={!!publicationDisabledReason}
+                        onClick={(e) => { e.stopPropagation(); openPublication(record); }}
+                      >
+                        {t('pages.models.publishToBase')}
+                      </Button>
+                    </span>
+                  </Tooltip>
+                );
                 const deleteKey = `version:${selectedModel?.id || ''}:${record.version}`;
                 const deleteButton = isSuperAdmin ? (
                   <Tooltip title={isLive ? t('pages.models.deleteUndeployFirst') : undefined}>
@@ -991,6 +1126,7 @@ const Models: React.FC = () => {
                 return (
                   <Space size={0} onClick={(e) => e.stopPropagation()}>
                     {lifecycleButton}
+                    {publicationButton}
                     {deleteButton}
                     {isOpenVinoIRVersion(record) && hasArtifactCapability(record, 'package') && (
                       <Button
@@ -1046,6 +1182,42 @@ const Models: React.FC = () => {
             rowExpandable: () => true,
           }}
         />
+      </Modal>
+      <Modal
+        title={publicationTarget?.base_model_pool_id
+          ? t('pages.models.editPublicationTitle')
+          : t('pages.models.publishTitle')}
+        open={!!publicationTarget}
+        onOk={handlePublish}
+        confirmLoading={publicationSaving}
+        okText={t('common.save')}
+        cancelText={t('common.cancel')}
+        onCancel={() => { if (!publicationSaving) setPublicationTarget(null); }}
+        destroyOnHidden
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message={t('pages.models.publishHint')}
+        />
+        <Form form={publicationForm} layout="vertical" preserve={false}>
+          <Form.Item name="status" label={t('pages.baseModels.status')}>
+            <Select
+              options={['original', 'develop', 'production'].map((value) => ({
+                value,
+                label: t(`pages.baseModels.status_${value}`),
+              }))}
+            />
+          </Form.Item>
+          <Form.Item name="description" label={t('pages.baseModels.description')}>
+            <Input.TextArea
+              rows={3}
+              maxLength={1000}
+              placeholder={t('pages.baseModels.descriptionPlaceholder')}
+            />
+          </Form.Item>
+        </Form>
       </Modal>
       <Modal title={t('pages.models.register')} open={modalVisible} onCancel={() => setModalVisible(false)} footer={null}>
         <Form form={registerForm} onFinish={handleRegister} layout="vertical">

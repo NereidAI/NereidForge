@@ -198,7 +198,7 @@ export const annotationApi = {
 
 // Training endpoints
 export const baseModelPoolApi = {
-  list: (params: { kind?: string; search?: string; page?: number; page_size?: number } = {}) =>
+  list: (params: { kind?: string; source?: string; search?: string; page?: number; page_size?: number } = {}) =>
     apiClient.get<PaginatedResponse<BaseModelPoolEntry>>('/base-model-pool', withParams(params)),
   upload: (
     data: {
@@ -317,6 +317,16 @@ export const modelApi = {
   getVersions: (id: string, params?: { page?: number; page_size?: number }) =>
     apiClient.get<PaginatedResponse<ModelVersion>>(`/models/${id}/versions`, withParams(params)),
   getVersion: (modelId: string, version: string) => apiClient.get<ModelVersion>(`/models/${modelId}/versions/${version}`),
+  // Publication uses the stable PostgreSQL version ID, never the Hub label.
+  publishVersionToBasePool: (
+    versionId: string,
+    data: { status?: 'original' | 'develop' | 'production'; description?: string } = {},
+  ) => apiClient.put<BaseModelPoolEntry>(
+    `/model-versions/${encodeURIComponent(versionId)}/base-publication`, data,
+  ),
+  unpublishVersionFromBasePool: (versionId: string) => apiClient.delete<{ deleted: boolean }>(
+    `/model-versions/${encodeURIComponent(versionId)}/base-publication`,
+  ),
   getArtifactFormats: () => apiClient.get<ArtifactFormatCatalog>('/models/artifact-formats'),
   // List the complete recursive bundle; names remain relative to bundle_uri.
   getVersionFiles: (modelId: string, version: string) =>
