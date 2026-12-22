@@ -322,12 +322,14 @@ jobs:
   publish-base:
     name: Publish ${{ matrix.name }} immutable dev image
     needs: preflight
-    # Content reuse can make every base entry disappear.  Treat an empty
-    # matrix as a deliberate skip instead of allowing GitHub to report an
-    # uncreated matrix job as failure.  The alias job accepts only this skip.
+    # Content reuse can make every base entry disappear. Treat an empty matrix
+    # as a deliberate skip instead of allowing GitHub to report an uncreated
+    # matrix job as failure. GitHub expressions have no array length property:
+    # index zero is null for [] and non-null for every nonempty object array.
+    # The alias job accepts only this skip.
     if: >-
       inputs.image_profile != 'backend-frontend' &&
-      fromJSON(needs.preflight.outputs.base_matrix).length > 0
+      fromJSON(needs.preflight.outputs.base_matrix)[0] != null
     runs-on: ubuntu-latest
     timeout-minutes: 240
     # Regional wheel-index variables are interpolated in this job-level env
@@ -437,21 +439,22 @@ jobs:
   publish-dependent:
     name: Publish ${{ matrix.name }} immutable dev image
     needs: [preflight, publish-base]
-    # The length guard is mandatory: a zero-entry dynamic matrix creates no
-    # job at all, and GitHub then surfaces result=='failure' (not 'skipped')
-    # in the needs context, which fails the whole run even though nothing
-    # actually failed (observed on the first rocm dispatch, run 47035917733).
-    # Skipping through this job-level condition yields result=='skipped',
-    # which the alias-images job accepts. The base tier can likewise become
-    # empty when every base is reused, so publish-base has its own guard.
+    # The nonempty-matrix guard is mandatory: a zero-entry dynamic matrix
+    # creates no job at all, and GitHub then surfaces result=='failure' (not
+    # 'skipped') in the needs context, which fails the whole run even though
+    # nothing actually failed (observed on the first rocm dispatch, run
+    # 47035917733). Skipping through this job-level condition yields
+    # result=='skipped', which the alias-images job accepts. The base tier can
+    # likewise become empty when every base is reused, so publish-base has its
+    # own guard.
     if: >-
       ${{ always() &&
           needs.preflight.result == 'success' &&
           inputs.image_profile != 'backend-frontend' &&
-          fromJSON(needs.preflight.outputs.dependent_matrix).length > 0 &&
+          fromJSON(needs.preflight.outputs.dependent_matrix)[0] != null &&
           (needs.publish-base.result == 'success' ||
            (needs.publish-base.result == 'skipped' &&
-            fromJSON(needs.preflight.outputs.base_matrix).length == 0)) }}
+            fromJSON(needs.preflight.outputs.base_matrix)[0] == null)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     # Same vars passthrough as publish-base: dependent XPU images request
@@ -466,7 +469,7 @@ jobs:
       fail-fast: false
       matrix:
         # Empty for cu/rocm (their partitions have no NF-dependent images);
-        # the job-level if length guard above then skips the whole job.
+        # the job-level nonempty guard above then skips the whole job.
         # Never rely on the empty matrix alone: an uncreated matrix job
         # reports as failure in needs, not as skipped. The needs edge still
         # serializes after publish-base.
@@ -581,10 +584,10 @@ jobs:
            (inputs.image_profile != 'backend-frontend' &&
             (needs.publish-base.result == 'success' ||
              (needs.publish-base.result == 'skipped' &&
-              fromJSON(needs.preflight.outputs.base_matrix).length == 0)) &&
+              fromJSON(needs.preflight.outputs.base_matrix)[0] == null)) &&
             (needs.publish-dependent.result == 'success' ||
              (needs.publish-dependent.result == 'skipped' &&
-              fromJSON(needs.preflight.outputs.dependent_matrix).length == 0)))) }}
+              fromJSON(needs.preflight.outputs.dependent_matrix)[0] == null)))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
