@@ -66,11 +66,11 @@ def _worker() -> tuple[Worker, dict]:
 
     class _Models:
         @staticmethod
-        def mark_undeployed(*_a):
+        def mark_undeployed(*_a, **_kw):
             calls["cleared"] += 1
 
         @staticmethod
-        def mark_undeploy_failed(*_a):
+        def mark_undeploy_failed(*_a, **_kw):
             calls["failed"] += 1
 
     class _Dataset:

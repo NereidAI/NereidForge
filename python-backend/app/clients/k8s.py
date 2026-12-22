@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Optional
 from urllib.parse import quote
@@ -535,8 +536,19 @@ class K8sService:
     access (by design). All mutations go through KFP, lists via the DB.
     """
 
-    def __init__(self, namespace: str = "nereidforge") -> None:
+    def __init__(
+        self,
+        namespace: str = "nereidforge",
+        cancel_check: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """Bind a namespace and an optional task-owned KFP cancellation hook.
+
+        The hook receives only the run id created by this service invocation.
+        Worker deployments use it to interrupt long waits and terminate that
+        exact conversion/rollout run; API-side services leave it unset.
+        """
         self.namespace = namespace
+        self._cancel_check = cancel_check
 
     # -- manifest builders ---------------------------------------------------
 
@@ -1113,6 +1125,7 @@ class K8sService:
             # the in-pipeline KServe wait reaches its own deadline.
             timeout=timeout_minutes * 60 + 180,
             poll_interval=20,
+            cancel_check=self._cancel_check,
         )
         return f"deployed via kfp run {run_id}"
 
@@ -1189,6 +1202,7 @@ class K8sService:
             wait=True,
             timeout=1800,
             poll_interval=30,
+            cancel_check=self._cancel_check,
         )
         return dest_uri
 
@@ -1325,20 +1339,33 @@ class K8sServingReader:
     def available(self) -> bool:
         return _load_kube_config_once(self)
 
-    def _isvc(self, name: str, ns: str) -> Optional[dict[str, Any]]:
-        """Fetch one InferenceService CR; None when missing/unreachable."""
+    def _read_isvc(self, name: str, ns: str) -> tuple[Optional[dict[str, Any]], str]:
+        """Fetch one InferenceService and retain the reason for a missing CR.
+
+        Returns ``(object, "")`` on success, ``(None, "")`` for a confirmed
+        404, and ``(None, error)`` when the API could not answer. Callers that
+        reconcile deletion must distinguish the latter from absence; the
+        legacy :meth:`_isvc` wrapper intentionally exposes only the object.
+        """
         if not self.available:
-            return None
+            return None, "kubernetes API unavailable"
         try:
             return self._custom.get_namespaced_custom_object(
                 "serving.kserve.io", "v1beta1", ns, "inferenceservices", name
-            )
+            ), ""
         except ApiException as e:
-            if e.status != 404:
-                log.warning("read inferenceservice %s/%s failed: %s", ns, name, e)
+            if e.status == 404:
+                return None, ""
+            message = str(e)
+            log.warning("read inferenceservice %s/%s failed: %s", ns, name, e)
+            return None, message
         except Exception as e:  # noqa: BLE001 - reader must never raise
             log.warning("read inferenceservice %s/%s failed: %s", ns, name, e)
-        return None
+            return None, str(e)
+
+    def _isvc(self, name: str, ns: str) -> Optional[dict[str, Any]]:
+        """Fetch one InferenceService CR; None when missing/unreachable."""
+        return self._read_isvc(name, ns)[0]
 
     def isvc_presence(self, name: str, ns: str) -> Optional[bool]:
         """Answer whether an InferenceService exists right now.
@@ -1424,10 +1451,16 @@ class K8sServingReader:
         if not force and cached and now - cached[0] < self._ttl:
             return cached[1]
         result: dict[str, Any] = {
+            "presence": None,
             "ready": False, "error": "", "node": "", "image": "", "created_at": "",
         }
-        cr = self._isvc(name, ns)
-        if cr is not None:
+        cr, read_error = self._read_isvc(name, ns)
+        if read_error:
+            result["error"] = read_error
+        elif cr is None:
+            result["presence"] = False
+        else:
+            result["presence"] = True
             result["created_at"] = str((cr.get("metadata") or {}).get("creationTimestamp") or "")
             for cond in (cr.get("status") or {}).get("conditions") or []:
                 if cond.get("type") == "Ready" and str(cond.get("status")) == "True":
@@ -1445,10 +1478,62 @@ class K8sServingReader:
         self._cache[key] = (now, result)
         return result
 
+    def observe(self, name: str, ns: str) -> dict[str, Any]:
+        """Read presence and readiness for terminal rollout reconciliation.
+
+        The returned ``state`` distinguishes ``absent``, ``present_ready``,
+        ``present_not_ready`` and ``unknown``. ``presence`` is a tri-state so
+        an unreachable Kubernetes API is never reported as a deleted object.
+        Unlike :meth:`describe`, this method first performs a presence probe
+        and therefore can explicitly confirm 404/absent.
+        """
+        result: dict[str, Any] = {
+            "presence": None,
+            "state": "unknown",
+            "ready": False,
+            "error": "",
+            "node": "",
+            "image": "",
+            "created_at": "",
+        }
+        if not self.available:
+            result["error"] = "kubernetes API unavailable"
+            return result
+        presence = self.isvc_presence(name, ns)
+        if presence is False:
+            result.update({"presence": False, "state": "absent"})
+            self._cache.pop((name, ns), None)
+            return result
+        if presence is None:
+            result["error"] = "InferenceService presence could not be determined"
+            return result
+        live = self.describe(name, ns, force=True)
+        result.update(live)
+        if live.get("presence") is None:
+            result["presence"] = None
+            result["state"] = "unknown"
+            result["error"] = str(live.get("error", "") or "InferenceService read failed")
+            return result
+        if live.get("presence") is False:
+            # A confirmed 404 between the probe and full read is still absence.
+            result.update({"presence": False, "state": "absent", "ready": False})
+            self._cache.pop((name, ns), None)
+            return result
+        result.update({
+            "presence": True,
+            "state": "present_ready" if live.get("ready") else "present_not_ready",
+        })
+        return result
+
     # -- Post-mutation verification gates -----------------------------------
 
     def wait_until_ready(
-        self, name: str, ns: str, timeout: float = 120.0, interval: float = 5.0
+        self,
+        name: str,
+        ns: str,
+        timeout: float = 120.0,
+        interval: float = 5.0,
+        cancel_check: Optional[Callable[[], None]] = None,
     ) -> dict[str, Any]:
         """Verify an InferenceService really exists and is Ready.
 
@@ -1456,6 +1541,10 @@ class K8sServingReader:
         enough — a cached/skipped apply reports success while the object was
         never created, and a flaky pipeline failure may hide a good rollout.
         Polls with cache-bypassing reads until Ready=True or `timeout`.
+
+        ``cancel_check`` is called before every live read and before the final
+        deadline classification; it raises to abandon verification without
+        changing or deleting the InferenceService.
 
         Raises K8sServingUnavailable when the cluster never answers, and
         K8sServingVerifyError when the object is missing or still not Ready at
@@ -1469,6 +1558,8 @@ class K8sServingReader:
         last = {}
         unknown_polls = 0
         while _time.time() < deadline:
+            if cancel_check is not None:
+                cancel_check()
             presence = self.isvc_presence(name, ns)
             if presence is None:
                 unknown_polls += 1
@@ -1478,7 +1569,15 @@ class K8sServingReader:
                     last = self.describe(name, ns, force=True)
                     if last.get("ready"):
                         return last
-            _time.sleep(interval)
+            remaining = max(0.0, float(interval))
+            while remaining > 0:
+                if cancel_check is not None:
+                    cancel_check()
+                delay = min(2.0, remaining)
+                _time.sleep(delay)
+                remaining -= delay
+        if cancel_check is not None:
+            cancel_check()
         if unknown_polls and not last:
             raise K8sServingUnavailable(
                 f"kubernetes API did not answer while verifying {ns}/{name}"

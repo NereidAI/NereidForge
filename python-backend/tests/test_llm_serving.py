@@ -327,7 +327,7 @@ def test_worker_expands_s3_bundle_and_records_its_size(monkeypatch) -> None:
     )
     readiness = {}
 
-    def fake_wait(_self, _name, _namespace, *, timeout, interval):
+    def fake_wait(_self, _name, _namespace, *, timeout, interval, cancel_check=None):
         """Capture the independent post-KFP readiness allowance."""
         readiness["timeout"] = timeout
         readiness["interval"] = interval
@@ -343,7 +343,8 @@ def test_worker_expands_s3_bundle_and_records_its_size(monkeypatch) -> None:
     worker = types.SimpleNamespace(
         s3=types.SimpleNamespace(list_files_in_dir=lambda _uri: objects),
         dataset=_Dataset(),
-        models=types.SimpleNamespace(mark_deployed=lambda *_args: None),
+        models=types.SimpleNamespace(mark_deployed=lambda *_args, **_kwargs: None),
+        _check_deploy_cancellation=lambda _task_id, _run_id="": None,
     )
     params = {
         "tenant": "default",
@@ -640,7 +641,8 @@ def test_worker_gguf_deploy_downloads_only_primary_and_passes_rpc(monkeypatch) -
     worker = types.SimpleNamespace(
         s3=types.SimpleNamespace(list_files_in_dir=lambda _uri: objects),
         dataset=_Dataset(),
-        models=types.SimpleNamespace(mark_deployed=lambda *_args: None),
+        models=types.SimpleNamespace(mark_deployed=lambda *_args, **_kwargs: None),
+        _check_deploy_cancellation=lambda _task_id, _run_id="": None,
     )
     params = {
         "tenant": "default",

@@ -797,6 +797,7 @@ const en = {
       copyEndpoint: 'Copy Endpoint',
       deployed: 'Deployed to KFP',
       deployFailed: 'Deploy failed',
+      deployCancelled: 'Deployment cancelled',
       targetDevice: 'Target Device',
       speedup: 'Speedup',
       uploadVersion: 'Upload Version',

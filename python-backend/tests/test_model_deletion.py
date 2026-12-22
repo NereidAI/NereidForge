@@ -215,12 +215,28 @@ def test_platform_admin_deletes_one_version_then_the_whole_model(db) -> None:
         ("deploying", {"deployed": False, "deploy_status": "deploying"}),
         ("deployed", {"deployed": True, "deploy_status": "terminating"}),
         ("deployed", {"deployed": True, "deploy_status": "undeploy_failed"}),
+        (
+            "deploy_cancelled",
+            {
+                "deployed": True,
+                "deploy_status": "cancelled",
+                "deploy_live_state": "present_not_ready",
+            },
+        ),
+        (
+            "deploy_cancelled",
+            {
+                "deployed": False,
+                "deploy_status": "cancelled",
+                "deploy_live_state": "unknown",
+            },
+        ),
     ],
 )
 def test_live_version_blocks_both_delete_operations_without_partial_cleanup(
     db, status, metadata,
 ) -> None:
-    """Deployed, deploying, terminating, and failed-undeploy versions return 409."""
+    """Live, transitioning, uncertain, and failed-undeploy versions return 409."""
     user = _user(db)
     _model(db, status=status, metadata=metadata)
     hub = _Hub()
@@ -318,6 +334,23 @@ def test_failed_initial_deploy_does_not_block_version_deletion(db) -> None:
     """A failed rollout has no live service and remains eligible for registry cleanup."""
     user = _user(db)
     _model(db, status="deploy_failed", metadata={"deployed": False, "deploy_status": "failed"})
+    hub = _Hub()
+    client = _client(db, user, hub)
+
+    response = client.delete("/api/v1/models/demo/versions/target")
+
+    assert response.status_code == 200, response.text
+    assert db.get(ModelVersionORM, "mv-target") is None
+
+
+def test_cancelled_deploy_confirmed_absent_does_not_block_version_deletion(db) -> None:
+    """A confirmed 404 after cancellation is safe to distinguish from unknown presence."""
+    user = _user(db)
+    _model(db, status="deploy_cancelled", metadata={
+        "deployed": False,
+        "deploy_status": "cancelled",
+        "deploy_live_state": "absent",
+    })
     hub = _Hub()
     client = _client(db, user, hub)
 

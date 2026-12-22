@@ -18,6 +18,7 @@ import pathlib
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from typing import Any
 
 from app.core.config import config
@@ -112,12 +113,19 @@ def submit_pipeline(
     wait: bool = True,
     timeout: int = 1800,
     poll_interval: int = 20,
+    cancel_check: Callable[[str], None] | None = None,
 ) -> str:
     """Compile + submit a cluster-op pipeline run via KFP.
 
     Returns the run id. When wait is True it blocks until the run reaches a
     terminal state and raises on failure; otherwise it returns immediately
     and the caller (the worker) polls the run like any other KFP run.
+
+    ``cancel_check`` is an optional owner callback invoked with the run id
+    immediately after submission and at most two seconds between KFP polls.
+    It must raise to interrupt the wait; the owner is responsible for asking
+    KFP to terminate that exact run. Only task-owned deployment/conversion
+    waits supply it, so shared or unrelated runs are never cancelled here.
     """
     import uuid
 
@@ -140,6 +148,21 @@ def submit_pipeline(
     if not wait:
         return run_id
 
+    if cancel_check is not None:
+        cancel_check(run_id)
+
+    def sleep_before_next_poll() -> None:
+        """Wait for the normal poll interval without hiding cancellation for 20s."""
+        if cancel_check is None:
+            time.sleep(poll_interval)
+            return
+        remaining = float(poll_interval)
+        while remaining > 0:
+            cancel_check(run_id)
+            delay = min(2.0, remaining)
+            time.sleep(delay)
+            remaining -= delay
+
     start = time.time()
     while time.time() - start < timeout:
         try:
@@ -147,7 +170,7 @@ def submit_pipeline(
             state = detail.state
         except Exception as e:  # noqa: BLE001
             log.warning("get_run %s failed: %s", run_id, e)
-            time.sleep(poll_interval)
+            sleep_before_next_poll()
             continue
         if state == "SUCCEEDED":
             log.info("%s run %s succeeded", pipeline_name, run_id)
@@ -156,7 +179,7 @@ def submit_pipeline(
             msg = (detail.error or "")[:500]
             log.error("%s run %s %s: %s", pipeline_name, run_id, state, msg)
             raise RuntimeError(f"pipeline run {state}: {msg or 'unknown error'}")
-        time.sleep(poll_interval)
+        sleep_before_next_poll()
     raise RuntimeError(f"pipeline run {run_id} timed out after {timeout}s")
 
 

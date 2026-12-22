@@ -2341,22 +2341,32 @@ components:
             domain: { type: string }
             state:
               type: string
-              enum: [deploying, ready, failed, terminating, undeploy_failed]
-            ready: { type: boolean, description: Live KServe readiness when the serving reader is available }
+              enum: [deploying, ready, failed, cancelled, terminating, undeploy_failed]
+            ready: { type: boolean, description: Live KServe readiness when known; omitted when presence is unknown }
+            live_state:
+              type: string
+              enum: [absent, present_ready, present_not_ready, unknown]
+              description: >-
+                Confirmed InferenceService presence and readiness after a failed or
+                cancelled deployment. unknown does not prove that the object is absent.
             error: { type: string }
 
     DeployedServiceResponse:
       allOf:
         - $ref: '#/components/schemas/OpenAIEndpointFields'
         - type: object
-          required: [name, namespace, ready]
+          required: [name, namespace]
           properties:
             name: { type: string }
             namespace: { type: string }
-            ready: { type: boolean }
+            ready: { type: boolean, description: Live readiness when known; omitted for an unknown terminal rollout read }
             url: { type: string }
             domain: { type: string }
             state: { type: string }
+            live_state:
+              type: string
+              enum: [absent, present_ready, present_not_ready, unknown]
+              description: Latest confirmed rollout presence for failed/cancelled rows
             runtime: { type: string }
             image: { type: string }
             model_uri:

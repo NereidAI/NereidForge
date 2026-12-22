@@ -773,11 +773,15 @@ export interface OpenAIEndpointInfo {
   openai_model?: string;
 }
 
+/** DeployLiveState distinguishes confirmed absence from an unreadable cluster. */
+export type DeployLiveState = 'absent' | 'present_ready' | 'present_not_ready' | 'unknown';
+
 /** ServingStatus combines version lifecycle, live readiness, and LLM endpoints. */
 export interface ServingStatus extends OpenAIEndpointInfo {
   deployed: boolean;
   ready?: boolean;
-  state?: 'deploying' | 'ready' | 'failed' | 'terminating' | 'undeploy_failed' | string;
+  state?: 'deploying' | 'ready' | 'failed' | 'cancelled' | 'terminating' | 'undeploy_failed' | string;
+  live_state?: DeployLiveState;
   error?: string;
   url?: string;
   domain?: string;
@@ -814,7 +818,8 @@ export interface DeployedService extends OpenAIEndpointInfo {
   name: string;
   namespace: string;
   state?: string;
-  ready: boolean;
+  live_state?: DeployLiveState;
+  ready?: boolean;
   url: string;
   domain: string;
   runtime?: string;
@@ -954,6 +959,7 @@ export enum ModelVersionStatus {
   DEPLOYING = 'deploying',
   DEPLOYED = 'deployed',
   DEPLOY_FAILED = 'deploy_failed',
+  DEPLOY_CANCELLED = 'deploy_cancelled',
   ARCHIVED = 'archived',
 }
 
