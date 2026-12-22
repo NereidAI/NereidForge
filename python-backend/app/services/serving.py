@@ -17,6 +17,8 @@ import ipaddress
 import re
 from collections.abc import Iterable
 
+from app.core.util import normalize_k8s_label
+
 # API/UI selection labels are stable product values. They are deliberately not
 # the names of the namespace-scoped ServingRuntime objects submitted by NF.
 RUNTIME_VLLM = "kserve-vllm"
@@ -133,24 +135,6 @@ def normalize_node_name(value: object, *, field_name: str = "node") -> str:
             "or empty"
         )
     return node
-
-
-def normalize_k8s_label(value: object, *, field_name: str) -> str:
-    """Validate an optional Kubernetes DNS-1035 label such as a namespace or Service.
-
-    Empty input means that the binding or override is absent. Namespace and
-    Service names reject dots and are limited to 63 characters, unlike node and
-    Deployment DNS-subdomain names; syntax validation does not prove existence.
-    """
-    name = str(value or "").strip()
-    if not name:
-        return ""
-    if len(name) > 63 or not _NODE_LABEL.fullmatch(name):
-        raise ValueError(
-            f"{field_name} must be a valid Kubernetes DNS label "
-            "(lowercase alphanumeric, '-' boundaries, at most 63 characters)"
-        )
-    return name
 
 
 def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:

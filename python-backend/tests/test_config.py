@@ -57,3 +57,60 @@ def test_upload_limits_env_override(rendered: Path, monkeypatch):
 
     assert cfg.storage.upload_max_files == 350
     assert cfg.storage.upload_max_bytes == 2147483648
+
+
+def test_rpc_worker_namespaces_validate_without_import_cycle(tmp_path: Path):
+    """Non-empty rpc_worker_namespaces must load in a fresh interpreter.
+
+    The validator used to import app.services.serving, whose package __init__
+    imports clients that import app.core.config, so a live config with an
+    enabled Worker namespace crashed every API/Worker startup.
+    """
+    import os
+    import subprocess
+    import sys
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "auth:\n"
+        "  jwt_secret: ''\n"
+        "  enabled: false\n"
+        "database:\n"
+        "  password: pytest-database-password\n"
+        "storage:\n"
+        "  s3_access_key: pytest-storage-access-key\n"
+        "  s3_secret_key: pytest-storage-secret-key\n"
+        "serving:\n"
+        "  rpc_worker_namespaces:\n"
+        "    - llm-serving\n"
+        "    - llm-serving\n"
+    )
+    backend_dir = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(backend_dir)
+    script = (
+        "from pathlib import Path; "
+        "from app.core.config import load_config; "
+        f"cfg = load_config(Path({str(config_path)!r})); "
+        "assert cfg.serving.rpc_worker_namespaces == ['llm-serving']"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=backend_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_rpc_worker_namespaces_reject_invalid_names(rendered: Path):
+    """Namespace allowlist entries must be DNS labels, not arbitrary strings."""
+    from app.core.config import ServingConfig
+
+    with pytest.raises(ValueError):
+        ServingConfig(rpc_worker_namespaces=["Bad.Namespace"])
+
+    with pytest.raises(ValueError):
+        ServingConfig(rpc_worker_namespaces=[""])
