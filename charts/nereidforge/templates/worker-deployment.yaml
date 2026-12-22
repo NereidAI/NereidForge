@@ -119,10 +119,17 @@ spec:
         {{- end }}
         {{- range .Values.config.storage.model_nfs_roots }}
         - name: nfs-{{ .id }}
+          {{- $claimName := index $.Values.config.storage.nfs_pvc_claims .id }}
+          {{- if $claimName }}
+          persistentVolumeClaim:
+            claimName: {{ $claimName | quote }}
+            readOnly: true
+          {{- else }}
           nfs:
             server: {{ .server | quote }}
             path: {{ .export | quote }}
             readOnly: true
+          {{- end }}
         {{- end }}
       {{- with .Values.worker.nodeSelector }}
       nodeSelector:

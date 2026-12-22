@@ -153,7 +153,7 @@ class NfsSource:
 
     The root id is the only user-visible part of ``nfs://<root-id>/<relative>``.
     ``server``/``export`` are administrator-controlled deployment facts used to
-    construct the predictor's read-only Kubernetes NFS volume.
+    validate the approved mount and derive the version's server-side path.
     """
 
     root_id: str

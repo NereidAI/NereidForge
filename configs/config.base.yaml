@@ -112,6 +112,11 @@ storage:
   #     mount_path: /mnt/nfs/models
   #     tenants: ["*"]
   model_nfs_roots: []
+  # Optional root id -> shared PVC for API/Worker imports and Predictor mounts.
+  # Each model version is a subPath below the one claim; create the same claim
+  # name in every Predictor namespace. Unmapped roots cannot be served.
+  # Example: {models: llm-large-models}
+  nfs_pvc_claims: {}
   # Required operator credentials; inject through NEREIDFORGE_STORAGE_S3_*.
   s3_access_key: ""
   s3_secret_key: ""

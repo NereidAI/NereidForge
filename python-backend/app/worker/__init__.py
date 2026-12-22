@@ -1628,6 +1628,7 @@ class Worker:
         checked at every stage boundary so undeploy can stop a queued deploy.
         """
         from app.clients.k8s import (
+            DIRECT_NFS_KSERVE_UNSUPPORTED,
             InferenceServiceSpec,
             K8sService,
             llm_rollout_timeout_minutes,
@@ -1669,6 +1670,14 @@ class Worker:
             artifact_format in (FORMAT_HUGGINGFACE, FORMAT_GGUF)
             or is_llm_runtime(runtime_type)
         )
+        nfs_pvc_claim = (
+            config.storage.nfs_pvc_claims.get(nfs_source.root_id, "")
+            if nfs_source is not None else ""
+        )
+        if nfs_source is not None and is_llm and not nfs_pvc_claim:
+            # Fail before listing a large LLM directory for a legacy queued task.
+            self._check_deploy_cancellation(task.id)
+            raise ValueError(DIRECT_NFS_KSERVE_UNSUPPORTED)
         # KFP has already waited for the new revision. Use the same configured
         # LLM allowance as an upper bound for the independent readiness gate,
         # not a fixed two minutes that can contradict a large-model rollout.
@@ -1734,6 +1743,11 @@ class Worker:
             companion = ir_companion_bin(primary)
             if companion:
                 resolve_nfs_file(nfs_source, companion)
+            if not nfs_pvc_claim:
+                # Preserve more specific conversion/missing-file errors above,
+                # then reject older queued non-LLM tasks before KFP submission.
+                self._check_deploy_cancellation(task.id)
+                raise ValueError(DIRECT_NFS_KSERVE_UNSUPPORTED)
 
         # Stage 2: create InferenceService + Traefik IngressRoute via KFP and
         # wait for KServe to report the predictor ready.
@@ -1831,6 +1845,8 @@ class Worker:
             model_primary_file=str(params.get("primary_file", "") or ""),
             nfs_server=nfs_source.server if nfs_source is not None else "",
             nfs_path=nfs_source.remote_path() if nfs_source is not None else "",
+            nfs_pvc_claim=nfs_pvc_claim,
+            nfs_sub_path=nfs_source.relative_path if nfs_source is not None else "",
             domain=domain,
             ingress_class=ingress_class,
         )

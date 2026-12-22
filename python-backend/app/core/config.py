@@ -304,6 +304,10 @@ class CvatConfig(BaseModel):
 # NFS_ROOT_ID_PATTERN constrains public aliases and derived ``nfs-*`` volume names.
 NFS_ROOT_ID_PATTERN = r"[a-z][a-z0-9-]{0,47}"
 
+# PVC_NAME_PATTERN is the Kubernetes DNS-label shape shared by root mappings
+# and generated predictor manifests; the separate length cap is 63 characters.
+PVC_NAME_PATTERN = r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?"
+
 
 class ModelNfsRootConfig(BaseModel):
     """Define one administrator-approved NFS export for direct model imports.
@@ -393,6 +397,27 @@ class StorageConfig(BaseModel):
     # Empty by default: no caller-supplied NFS server, export, or host path is
     # accepted until an operator explicitly configures an approved root.
     model_nfs_roots: list[ModelNfsRootConfig] = Field(default_factory=list)
+    # NFS root id -> one shared, pre-existing PVC. Helm uses the claim for the
+    # API/Worker import mounts, and predictors mount the same claim with the
+    # version directory as subPath. Every Predictor namespace must contain the
+    # same claim name; unmapped roots retain direct-NFS imports but cannot serve.
+    nfs_pvc_claims: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("nfs_pvc_claims")
+    @classmethod
+    def validate_nfs_pvc_claims(cls, value: dict[str, str]) -> dict[str, str]:
+        """Reject ambiguous root mappings and invalid Kubernetes claim names."""
+        claims: dict[str, str] = {}
+        for root_id, raw_name in value.items():
+            if not re.fullmatch(NFS_ROOT_ID_PATTERN, root_id):
+                raise ValueError(f"invalid NFS root id for PVC mapping: {root_id}")
+            claim_name = str(raw_name or "").strip()
+            if len(claim_name) > 63 or not re.fullmatch(PVC_NAME_PATTERN, claim_name):
+                raise ValueError(
+                    f"invalid PVC name for NFS root {root_id}: {claim_name!r}"
+                )
+            claims[root_id] = claim_name
+        return claims
 
     @model_validator(mode="after")
     def validate_unique_nfs_root_ids(self) -> "StorageConfig":

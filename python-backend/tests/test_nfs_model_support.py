@@ -93,6 +93,10 @@ def test_nfs_root_configuration_rejects_ambiguous_or_unsafe_values() -> None:
         ModelNfsRootConfig(**{**root, "mount_path": "/"})
     with pytest.raises(ValidationError, match="duplicate NFS model root"):
         StorageConfig(model_nfs_roots=[root, root])
+    with pytest.raises(ValidationError, match="invalid PVC name"):
+        StorageConfig(nfs_pvc_claims={"models": "Bad_Name"})
+    with pytest.raises(ValidationError, match="invalid NFS root id"):
+        StorageConfig(nfs_pvc_claims={"BadRoot": "models-pvc"})
 
 
 def test_saved_nfs_roots_override_yaml_only_when_key_is_present(nfs_library) -> None:
@@ -496,10 +500,10 @@ def test_worker_nfs_import_registers_metadata_without_s3_io(
     assert metadata["import_source"]["source_uri"] == _nfs_uri("demo")
 
 
-def test_worker_deploy_passes_nfs_export_and_skips_s3_listing(
+def test_worker_deploy_rejects_legacy_nfs_task_before_kfp(
     nfs_library, monkeypatch,
 ) -> None:
-    """Deployment expands the NFS manifest but derives the volume from config."""
+    """Queued NFS tasks fail clearly instead of waiting for Knative admission."""
     model_dir = nfs_library.mount / "demo"
     _write_hf_bundle(model_dir)
     captured = {}
@@ -541,11 +545,26 @@ def test_worker_deploy_passes_nfs_export_and_skips_s3_listing(
         "gpu": "nvidia",
     }
 
+    with pytest.raises(
+        ValueError,
+        match="direct NFS model volumes are not supported by the KServe/Knative",
+    ):
+        Worker._deploy_model(
+            worker, types.SimpleNamespace(id="task-nfs-deploy"), params,
+        )
+
+    assert captured == {}
+
+    monkeypatch.setattr(
+        config.storage, "nfs_pvc_claims", {"models": "llm-large-models"},
+    )
     Worker._deploy_model(worker, types.SimpleNamespace(id="task-nfs-deploy"), params)
 
     spec = captured["spec"]
     assert spec.nfs_server == "nfs.test"
     assert spec.nfs_path == "/srv/nfs/models/demo"
+    assert spec.nfs_pvc_claim == "llm-large-models"
+    assert spec.nfs_sub_path == "demo"
     assert spec.model_uri == _nfs_uri("demo")
     assert spec.model_size_bytes == 9
     assert spec.model_files == ["config.json", "weights/model.safetensors"]
@@ -634,96 +653,97 @@ def test_worker_nfs_rejects_checkpoint_conversion_before_s3_access(
         )
 
 
-def _isvc_container(spec: InferenceServiceSpec) -> tuple[dict, dict]:
-    """Build one ISVC locally and return its pod spec and model container."""
-    manifest = K8sService("nereidforge")._isvc_manifest(spec)
-    predictor = manifest["spec"]["predictor"]
-    container = predictor.get("model") or predictor["containers"][0]
-    return predictor, container
-
-
-def test_vllm_nfs_manifest_mounts_read_only_without_s3_download(nfs_library) -> None:
-    """Direct vLLM serving omits SigV4, file manifests, secrets, and scratch disk."""
+@pytest.mark.parametrize(
+    ("runtime_type", "artifact_format", "primary", "expected"),
+    [
+        ("kserve-vllm", "huggingface", "config.json", "--model /mnt/models"),
+        (
+            "kserve-openvino",
+            "onnx",
+            "nested/model.onnx",
+            "/tmp/models/model/1/model.onnx",
+        ),
+        (
+            "kserve-openvino",
+            "openvino-ir",
+            "model.xml",
+            "/tmp/models/model/1/model.xml",
+        ),
+    ],
+)
+def test_nfs_kserve_deployment_requires_pvc_and_mounts_model_subpath(
+    nfs_library, monkeypatch, runtime_type: str, artifact_format: str,
+    primary: str, expected: str,
+) -> None:
+    """NFS serving uses a read-only claim and preserves runtime launch behavior."""
     spec = InferenceServiceSpec(
         name="model-nfs-v1",
         namespace="nereidforge",
         model_uri=_nfs_uri("demo") + "/",
-        runtime_type="kserve-vllm",
-        artifact_format="huggingface",
-        gpu="nvidia",
+        runtime_type=runtime_type,
+        artifact_format=artifact_format,
+        gpu="nvidia" if artifact_format == "huggingface" else "cpu",
         model_files=["config.json", "weights/model.safetensors"],
         model_file_sizes={"config.json": 2, "weights/model.safetensors": 7},
         model_size_bytes=9,
-        nfs_server=nfs_library.root.server,
-        nfs_path="/srv/nfs/models/demo",
-    )
-
-    predictor, container = _isvc_container(spec)
-
-    volume = next(
-        item for item in predictor["volumes"] if item["name"] == "model-bundle"
-    )
-    assert volume == {
-        "name": "model-bundle",
-        "nfs": {
-            "server": "nfs.test",
-            "path": "/srv/nfs/models/demo",
-            "readOnly": True,
-        },
-    }
-    mount = next(
-        item for item in container["volumeMounts"]
-        if item["name"] == "model-bundle"
-    )
-    assert mount == {
-        "name": "model-bundle",
-        "mountPath": "/mnt/models",
-        "readOnly": True,
-    }
-    env = _plain_env(container)
-    assert "NF_MODEL_FILES" not in env
-    assert all(
-        item["name"] not in {"NF_S3_ACCESS_KEY", "NF_S3_SECRET_KEY"}
-        for item in container.get("env", [])
-    )
-    assert "X-Amz-Date" not in container["command"][2]
-    assert "ephemeral-storage" not in container["resources"]["requests"]
-    assert "--model /mnt/models" in container["command"][2]
-
-
-@pytest.mark.parametrize(
-    ("primary", "artifact_format", "expected"),
-    [
-        ("nested/model.onnx", "onnx", "/tmp/models/model/1/model.onnx"),
-        ("model.xml", "openvino-ir", "/tmp/models/model/1/model.xml"),
-    ],
-)
-def test_non_llm_nfs_manifest_links_registered_artifacts(
-    nfs_library, primary: str, artifact_format: str, expected: str,
-) -> None:
-    """OVMS/Triton-compatible launch commands link rather than curl NFS files."""
-    spec = InferenceServiceSpec(
-        name="model-nfs-cv",
-        namespace="nereidforge",
-        model_uri=_nfs_uri("demo") + "/",
-        runtime_type="kserve-openvino",
-        artifact_format=artifact_format,
         model_primary_file=primary,
         nfs_server=nfs_library.root.server,
         nfs_path="/srv/nfs/models/demo",
     )
 
-    predictor, container = _isvc_container(spec)
+    def forbidden_submit(*_args, **_kwargs):
+        """Fail the test instead of submitting an unsupported manifest to KFP."""
+        raise AssertionError("unsupported NFS deployment reached KFP")
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", forbidden_submit)
+
+    with pytest.raises(
+        ValueError,
+        match="direct NFS model volumes are not supported by the KServe/Knative",
+    ):
+        K8sService("nereidforge").create_inference_service(spec)
+
+    spec.nfs_pvc_claim = "models-pvc"
+    spec.nfs_sub_path = "demo"
+    manifest = K8sService("nereidforge")._isvc_manifest(spec)
+    predictor = manifest["spec"]["predictor"]
+    container = predictor.get("model") or predictor["containers"][0]
+    volume = next(
+        item for item in predictor["volumes"] if item["name"] == "model-bundle"
+    )
+    assert volume == {
+        "name": "model-bundle",
+        "persistentVolumeClaim": {
+            "claimName": "models-pvc",
+            "readOnly": True,
+        },
+    }
+    assert "nfs" not in volume
+    mount = next(
+        item for item in container["volumeMounts"]
+        if item["name"] == "model-bundle"
+    )
+    assert mount["mountPath"] == "/mnt/models"
+    assert mount["readOnly"] is True
+    assert mount["subPath"] == "demo"
 
     script = container["command"][2]
     env = _plain_env(container)
-    assert "curl -sf" not in script
     assert expected in script
-    assert env["NF_MODEL_PRIMARY_PATH"] == primary
-    assert predictor["volumes"][0]["nfs"]["readOnly"] is True
-    if artifact_format == "openvino-ir":
-        assert env["NF_MODEL_BIN_PATH"] == "model.bin"
-        assert "/tmp/models/model/1/model.bin" in script
+    if artifact_format == "huggingface":
+        assert "NF_MODEL_FILES" not in env
+        assert all(
+            item["name"] not in {"NF_S3_ACCESS_KEY", "NF_S3_SECRET_KEY"}
+            for item in container.get("env", [])
+        )
+        assert "X-Amz-Date" not in script
+        assert "ephemeral-storage" not in container["resources"]["requests"]
+    else:
+        assert "curl -sf" not in script
+        assert env["NF_MODEL_PRIMARY_PATH"] == primary
+        if artifact_format == "openvino-ir":
+            assert env["NF_MODEL_BIN_PATH"] == "model.bin"
+            assert "/tmp/models/model/1/model.bin" in script
 
 
 class _NfsRouteModel:
@@ -827,8 +847,10 @@ def test_nfs_root_catalog_and_import_routes(nfs_library, monkeypatch) -> None:
     assert layouts == ["nfs", "nfs"]
 
 
-def test_nfs_deploy_route_rechecks_tenant_and_passes_source(nfs_library) -> None:
-    """Deployment derives its mount only from registered metadata and allowlist."""
+def test_nfs_deploy_route_requires_claim_mapping_then_enqueues(
+    nfs_library, monkeypatch,
+) -> None:
+    """Tenant authorization precedes PVC gating; a mapped root can be queued."""
     version = {
         "status": "ready",
         "file_path": _nfs_uri("demo/model.onnx"),
@@ -855,7 +877,22 @@ def test_nfs_deploy_route_rechecks_tenant_and_passes_source(nfs_library) -> None
         json={"gpu": "cpu"},
         headers={"X-Tenant-Id": "default"},
     )
-    assert response.status_code == 200, response.text
+    assert response.status_code == 400, response.text
+    assert (
+        "direct NFS model volumes are not supported by the KServe/Knative"
+        in response.json()["detail"]
+    )
+    assert db.tasks == []
+
+    monkeypatch.setattr(
+        config.storage, "nfs_pvc_claims", {"models": "models-pvc"},
+    )
+    accepted = client.post(
+        "/api/v1/models/demo/versions/nfs-onnx/deploy",
+        json={"gpu": "cpu"},
+        headers={"X-Tenant-Id": "default"},
+    )
+    assert accepted.status_code == 200, accepted.text
     params = db.tasks[0].params
     assert params["model_uri"] == _nfs_uri("demo")
     assert params["nfs_uri"] == _nfs_uri("demo")

@@ -172,6 +172,7 @@ nereidforge:
       model_upload_max_files: 1000
       model_import_max_bytes: 274877906944
       model_nfs_roots: []
+      nfs_pvc_claims: {}
     tracing:
       enabled: false
     trainer:

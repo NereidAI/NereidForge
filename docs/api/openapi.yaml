@@ -1473,12 +1473,13 @@ paths:
         quantities and single-node tensor-parallel layout, but does not verify
         VRAM/model fit. A successful vLLM response therefore includes warnings
         that remain the customer's responsibility to size and monitor.
-        Direct NFS versions use the registered nfs://bundle_uri only after the
-        tenant allowlist is rechecked; predictors mount that export directory
-        read-only and bypass S3 credentials, SigV4 downloads, and ephemeral
-        model-disk requests. Converting a .pt checkpoint directly from NFS and
-        running S3-only image trials on NFS artifacts are unsupported; use a
-        ready ONNX/OpenVINO artifact or import the checkpoint through S3.
+        Direct NFS versions remain available for import, browsing, and download.
+        KServe/Knative does not admit direct NFS predictor volumes, so deployment
+        requires an operator-configured PVC mapping for the NFS root. The API
+        rechecks the tenant allowlist and PVC mapping before queueing a task;
+        unmapped roots must use an S3-hosted artifact for serving. Converting a
+        .pt checkpoint directly from NFS and running S3-only image trials on NFS
+        artifacts are also unsupported.
       operationId: deployModelVersion
       parameters:
         - $ref: '#/components/parameters/TenantId'
@@ -1500,8 +1501,8 @@ paths:
         '400':
           description: >-
             Version has no deployable artifact, registration/download-only artifact,
-            incompatible runtime or vendor, invalid domain/resource quantity, or
-            impossible tensor-parallel layout
+            NFS root without a serving PVC mapping, incompatible runtime or vendor,
+            invalid domain/resource quantity, or impossible tensor-parallel layout
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ModelUploadError' }

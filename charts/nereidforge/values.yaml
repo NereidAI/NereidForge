@@ -226,9 +226,9 @@ config:
     upload_max_bytes: 1073741824
     model_upload_max_files: 1000
     model_import_max_bytes: 274877906944
-    # Direct NFS model imports are disabled by default. Each entry also creates
-    # a read-only NFS volume in the API and Worker at mount_path. Users choose
-    # only the public root id and a relative directory, never a server/path.
+    # Direct NFS model imports are disabled by default. Each entry creates a
+    # read-only volume in the API and Worker at mount_path. Users choose only
+    # the public root id and a relative directory, never a server/path.
     model_nfs_roots: []
     # - id: models
     #   label: Shared model library
@@ -236,6 +236,14 @@ config:
     #   export: /exports/models
     #   mount_path: /mnt/nfs/models
     #   tenants: ["*"]
+    # Optional NFS root id -> one shared, pre-existing PVC. When set, API and
+    # Worker import from this claim instead of a direct NFS volume. Predictors
+    # mount the same claim with subPath=<version directory>; the same claim
+    # name must exist in every Predictor namespace. Unmapped roots cannot be
+    # served through Knative and fail before task enqueue. Example:
+    # nfs_pvc_claims:
+    #   models: llm-large-models
+    nfs_pvc_claims: {}
 
   serving:
     namespace: "nereidforge"
