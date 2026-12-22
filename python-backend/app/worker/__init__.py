@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from sqlalchemy import select
@@ -138,6 +139,7 @@ class Worker:
         self.poll_interval = max(1, config.worker.poll_interval or 3)
         self.worker_id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:12]}"
         self._last_task_recovery = 0.0
+        self._last_rpc_reconcile = 0.0
         self.db: Optional[Session] = None
         self.kfp = KFPClient(kfp_config_fn(self._db()))
         self.s3 = s3_client()
@@ -209,6 +211,7 @@ class Worker:
             try:
                 self.process_pending_jobs()
                 self.process_async_tasks()
+                self.reconcile_rpc_worker_leases()
                 ml_backend_sync_counter += 1
                 if ml_backend_sync_counter >= ML_BACKEND_SYNC_INTERVAL:
                     self.sync_ml_backend_status()
@@ -1385,14 +1388,49 @@ class Worker:
         finally:
             session.close()
 
+    def _wait_for_kfp_run_terminal(
+        self, run_id: str, timeout: float = 60.0,
+    ) -> bool | None:
+        """Wait until a task-owned KFP run reaches a terminal state.
+
+        Returns True when terminal, False when it is still nonterminal after
+        the timeout, and None when KFP state cannot be read. Any uncertain
+        result must keep an RPC Worker lease fenced.
+        """
+        from app.clients import cluster_ops
+
+        deadline = time.monotonic() + timeout
+        while True:
+            state, _err = cluster_ops.get_run_state(run_id)
+            if not state:
+                return None
+            if state in cluster_ops.TERMINAL_RUN_STATES:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(2.0)
+
+    def _request_cancel_owned_run(self, run_id: str) -> None:
+        """Best-effort termination request for one task-owned KFP run."""
+        kfp = getattr(self, "kfp", None)
+        if kfp is None:
+            return
+        try:
+            kfp.cancel_run(run_id)
+        except Exception as exc:  # noqa: BLE001 - fence still retains the lease
+            logger.warning("could not request cancellation of KFP run %s: %s", run_id, exc)
+
     def _check_deploy_cancellation(self, task_id: str, run_id: str = "") -> None:
         """Interrupt a deployment wait and terminate its own KFP run if cancelled.
 
         ``run_id`` comes from the exact pipeline submission currently being
         waited on; it is never looked up by shared service name. A termination
         failure is retained in the cancellation reason because the run may
-        still be executing. The method raises AsyncTaskCancelled after asking
-        KFP to stop, and deliberately performs no InferenceService deletion.
+        still be executing. After requesting termination the cancellation path
+        awaits a terminal run state so an in-flight apply cannot race the
+        lease release; uncertain or nonterminal drains keep the lease fenced.
+        The method raises AsyncTaskCancelled and deliberately performs no
+        InferenceService deletion.
         """
         if not self._task_cancelled(task_id):
             return
@@ -1413,6 +1451,19 @@ class Worker:
                 detail += (
                     f"; requested termination of task-owned KFP run {run_id}; "
                     "KFP termination is asynchronous"
+                )
+            drained = self._wait_for_kfp_run_terminal(run_id)
+            if drained is True:
+                detail += "; the run reached a terminal state"
+            elif drained is False:
+                detail += (
+                    f"; KFP run {run_id} is still nonterminal and its RPC Worker "
+                    "lease stays fenced until it drains"
+                )
+            else:
+                detail += (
+                    f"; KFP run {run_id} state is unreadable and its RPC Worker "
+                    "lease stays fenced until termination is confirmed"
                 )
         raise AsyncTaskCancelled(detail)
 
@@ -1619,6 +1670,316 @@ class Worker:
         # is no separate parameter-mutation API and no token-bearing retry flow.
         self.dataset.complete_async_task(task.id)
 
+    def _acquire_rpc_workers(self, task_id: str) -> None:
+        """Start every managed Worker reserved for this deployment task.
+
+        Tests and lightweight Worker doubles without a database have no leases.
+        Production rows were created by the API before task enqueue; directory
+        edits after that point cannot change their Deployment coordinates.
+        """
+        db = getattr(self, "db", None)
+        if db is None:
+            return
+        from app.clients.k8s import serving_reader
+        from app.clients.rpc_worker_client import rpc_worker_client
+        from app.services.rpc_workers import (
+            LEASE_ACTIVE,
+            LEASE_RELEASE_PENDING,
+            RpcWorkerLeaseService,
+        )
+
+        service = RpcWorkerLeaseService(db)
+        endpoints = [lease.endpoint for lease in service.for_task(task_id)]
+        for endpoint in endpoints:
+            # Hold the row lock through preflight and the scale write. Release
+            # reconciliation cannot delete this row and allow a replacement
+            # owner until this task can no longer issue a scale-up write.
+            lease = service.lock_for_update(endpoint, task_id)
+            if lease is None:
+                continue
+            if lease.state == LEASE_RELEASE_PENDING:
+                db.rollback()
+                raise RuntimeError(
+                    f"RPC Worker {lease.endpoint} is pending release and cannot be acquired"
+                )
+            if lease.state == LEASE_ACTIVE:
+                db.rollback()
+                continue
+            if lease.deployment_namespace not in set(config.serving.rpc_worker_namespaces):
+                db.rollback()
+                raise RuntimeError(
+                    "RPC Worker namespace is no longer enabled by "
+                    f"serving.rpc_worker_namespaces: {lease.deployment_namespace}"
+                )
+            presence = serving_reader.predictor_consumer_presence(
+                lease.isvc_name, lease.isvc_namespace,
+            )
+            if presence is None:
+                db.rollback()
+                raise RuntimeError(
+                    "cannot verify that the previous predictor and its Pods are "
+                    f"gone before acquiring RPC Worker {endpoint}"
+                )
+            if presence:
+                db.rollback()
+                raise RuntimeError(
+                    "an existing InferenceService or nonterminal predictor Pod "
+                    f"still uses {lease.isvc_namespace}/{lease.isvc_name}; refusing "
+                    f"to acquire RPC Worker {endpoint}"
+                )
+            self._check_deploy_cancellation(task_id)
+            service.mark_starting(lease)
+            try:
+                rpc_worker_client.scale_up(lease)
+            except Exception:
+                # Preserve the starting state after a refused/failed preflight.
+                # scale_started remains false unless the scale call succeeded.
+                try:
+                    db.commit()
+                except Exception:  # noqa: BLE001 - original scale error is primary
+                    db.rollback()
+                raise
+            target = SimpleNamespace(
+                endpoint=endpoint,
+                deployment_namespace=lease.deployment_namespace,
+                deployment_name=lease.deployment_name,
+                service_name=lease.service_name,
+            )
+            service.mark_scale_started(lease)
+            db.commit()
+
+            # The row lock is now released and the ORM object is expired. Use
+            # immutable coordinates for read-only waiting; reconciliation may
+            # mark this lease pending and scale down while readiness is waited on.
+            rpc_worker_client.wait_for_ready(
+                target,
+                cancel_check=lambda: self._check_deploy_cancellation(task_id),
+            )
+            self._check_deploy_cancellation(task_id)
+
+            lease = service.lock_for_update(endpoint, task_id)
+            if lease is None or lease.state == LEASE_RELEASE_PENDING:
+                db.rollback()
+                raise RuntimeError(
+                    f"RPC Worker {endpoint} was released while becoming ready"
+                )
+            service.mark_active(lease)
+            db.commit()
+
+    def _record_rpc_creation_run(self, task_id: str, run_id: str) -> None:
+        """Persist the accepted KFP creation run on this task's RPC leases.
+
+        Called immediately after KFP accepts the InferenceService apply run.
+        If persistence fails, ``submit_pipeline`` cancels the unrecorded run
+        before the error propagates, and no lease can be released silently.
+        """
+        db = getattr(self, "db", None)
+        if db is None:
+            return
+        try:
+            from app.services.rpc_workers import RpcWorkerLeaseService
+
+            RpcWorkerLeaseService(db).set_creation_run(task_id, run_id)
+        except Exception:
+            self._rollback_db()
+            logger.exception(
+                "model_deploy %s: failed to persist RPC creation run %s",
+                task_id, run_id,
+            )
+            raise
+
+    def _clear_rpc_creation_run(self, task_id: str) -> None:
+        """Clear the creation-run fence after the apply run is terminal."""
+        db = getattr(self, "db", None)
+        if db is None:
+            return
+        try:
+            from app.services.rpc_workers import RpcWorkerLeaseService
+
+            RpcWorkerLeaseService(db).clear_creation_run_for_task(task_id)
+        except Exception:  # noqa: BLE001 - reconciliation re-checks terminal state
+            self._rollback_db()
+            logger.exception(
+                "model_deploy %s: failed to clear RPC creation run fence", task_id,
+            )
+
+    def _clear_terminal_creation_runs(self, task_id: str) -> None:
+        """Clear creation-run fences whose recorded KFP run is terminal now."""
+        db = getattr(self, "db", None)
+        if db is None:
+            return
+        from app.clients import cluster_ops
+        from app.services.rpc_workers import RpcWorkerLeaseService
+
+        service = RpcWorkerLeaseService(db)
+        tokens = [
+            (lease.endpoint, str(lease.creation_run_id or ""))
+            for lease in service.for_task(task_id)
+            if lease.creation_run_id
+        ]
+        db.rollback()
+        if not tokens:
+            return
+        terminal: dict[str, bool] = {}
+        for _endpoint, run_id in tokens:
+            if run_id not in terminal:
+                state, _err = cluster_ops.get_run_state(run_id)
+                terminal[run_id] = bool(state and state in cluster_ops.TERMINAL_RUN_STATES)
+        for endpoint, run_id in tokens:
+            if terminal.get(run_id):
+                service.clear_creation_run(endpoint, task_id, run_id)
+
+    def _request_rpc_release_for_task(self, task_id: str) -> None:
+        """Persist release intent after terminal deployment failure or cancellation."""
+        db = getattr(self, "db", None)
+        if db is None:
+            return
+        try:
+            from app.services.rpc_workers import RpcWorkerLeaseService
+
+            self._clear_terminal_creation_runs(task_id)
+            RpcWorkerLeaseService(db).request_release_for_task(task_id)
+        except Exception:  # noqa: BLE001 - terminal task state must still be recorded
+            self._rollback_db()
+            logger.exception("model_deploy %s: failed to request RPC Worker release", task_id)
+
+    def _request_rpc_release_for_model(self, params: dict, task_id: str) -> None:
+        """Request release after undeploy has confirmed ISVC absence."""
+        db = getattr(self, "db", None)
+        if db is None:
+            return
+        try:
+            from app.services.rpc_workers import RpcWorkerLeaseService
+
+            RpcWorkerLeaseService(db).request_release_for_consumer(
+                tenant_id=str(params.get("tenant", "") or "default"),
+                model_id=str(params.get("model_id", "")),
+                model_version=str(params.get("version", "")),
+                isvc_namespace=str(params.get("namespace", "")),
+                isvc_name=str(params.get("service", "")),
+                undeploy_task_id=task_id,
+            )
+        except Exception:  # noqa: BLE001 - periodic metadata reconciliation can retry
+            self._rollback_db()
+            logger.exception("model_undeploy: failed to request RPC Worker release")
+
+    def reconcile_rpc_worker_leases(self, *, force: bool = False) -> None:
+        """Stop unreferenced managed Workers and durably retry failed scale-down.
+
+        Failed/cancelled task leases always enter release-pending. A completed
+        deploy is eligible only after undeploy clears or supersedes its version
+        lifecycle. Every actual scale-down additionally requires a confirmed
+        absent ISVC and no nonterminal predictor Pods, so an unavailable API or
+        a scaled-to-zero Knative service retains the lease.
+        """
+        db = getattr(self, "db", None)
+        if db is None:
+            return
+        now = time.monotonic()
+        if not force and now - getattr(self, "_last_rpc_reconcile", 0.0) < 30.0:
+            return
+        self._last_rpc_reconcile = now
+        from app.clients.k8s import serving_reader
+        from app.clients.rpc_worker_client import rpc_worker_client
+        from app.models.orm import ModelVersion
+        from app.services.rpc_workers import (
+            LEASE_RELEASE_PENDING,
+            RpcWorkerLeaseService,
+        )
+
+        service = RpcWorkerLeaseService(db)
+        try:
+            leases = service.all()
+            lease_tokens = [(lease.endpoint, lease.owner_task_id) for lease in leases]
+            db.rollback()
+        except Exception:  # noqa: BLE001 - a pre-migration DB must not stop all tasks
+            self._rollback_db()
+            logger.exception("rpc worker lease reconciliation could not read leases")
+            return
+
+        for endpoint, owner_task_id in lease_tokens:
+            lease = None
+            release_entered = False
+            try:
+                lease = service.lock_for_update(endpoint, owner_task_id)
+                if lease is None:
+                    db.rollback()
+                    continue
+                task_status = str(db.scalar(
+                    select(AsyncTask.status)
+                    .where(AsyncTask.id == owner_task_id)
+                    .execution_options(populate_existing=True)
+                ) or "")
+                pending = lease.state == LEASE_RELEASE_PENDING
+                if task_status in {"failed", "cancelled"} and not pending:
+                    service.mark_release_pending(lease)
+                    pending = True
+                elif task_status == "completed" and not pending:
+                    version = db.scalar(select(ModelVersion).where(
+                        ModelVersion.tenant_id == lease.tenant_id,
+                        ModelVersion.model_id == lease.model_id,
+                        ModelVersion.version == lease.model_version,
+                    ).execution_options(populate_existing=True))
+                    metadata = dict(getattr(version, "metadata_", {}) or {}) if version else {}
+                    still_current = (
+                        metadata.get("deploy_status") == "ready"
+                        and str(metadata.get("deploy_task_id", "") or "") == owner_task_id
+                    )
+                    if still_current:
+                        db.rollback()
+                        continue
+                    service.mark_release_pending(lease)
+                    pending = True
+                if not pending:
+                    db.rollback()
+                    continue
+                release_entered = True
+
+                if lease.creation_run_id:
+                    # A task-owned apply run may still create the predictor even
+                    # after the task failed or was cancelled. Keep the lease
+                    # fenced until KFP proves that run is terminal.
+                    from app.clients import cluster_ops
+
+                    run_id = str(lease.creation_run_id)
+                    state, _err = cluster_ops.get_run_state(run_id)
+                    if not state or state not in cluster_ops.TERMINAL_RUN_STATES:
+                        if state:
+                            self._request_cancel_owned_run(run_id)
+                        db.commit()
+                        continue
+                    lease.creation_run_id = ""
+
+                presence = serving_reader.predictor_consumer_presence(
+                    lease.isvc_name, lease.isvc_namespace,
+                )
+                if presence is not False:
+                    # Persist a newly requested release while retaining both
+                    # row lock semantics and the lease until absence is proven.
+                    db.commit()
+                    continue
+                if lease.scale_started:
+                    rpc_worker_client.stop_and_wait(lease)
+                else:
+                    # Failed preflight may have encountered a manually started
+                    # Worker. NF must not turn that failed acquisition into a
+                    # scale-down of somebody else's consumer.
+                    rpc_worker_client.confirm_stopped_without_scaling(lease)
+                if not service.delete_released(endpoint, owner_task_id):
+                    logger.info(
+                        "rpc worker lease %s changed ownership before deletion", endpoint,
+                    )
+            except Exception as exc:  # noqa: BLE001 - one lease must not stop reconciliation
+                logger.warning("rpc worker %s release reconciliation failed: %s", endpoint, exc)
+                self._rollback_db()
+                if not release_entered:
+                    continue
+                try:
+                    service.record_release_error(endpoint, owner_task_id, str(exc))
+                except Exception:  # noqa: BLE001 - preserve the original reconciliation error
+                    self._rollback_db()
+                    logger.exception("rpc worker %s release error could not be persisted", endpoint)
+
     def _deploy_model(self, task: AsyncTask, params: dict) -> None:
         """Run one async model deployment: ONNX conversion then KServe rollout.
 
@@ -1688,6 +2049,7 @@ class Worker:
         k8s = K8sService(
             ns,
             cancel_check=lambda run_id: self._check_deploy_cancellation(task.id, run_id),
+            on_creation_run=lambda run_id: self._record_rpc_creation_run(task.id, run_id),
         )
         # Stage 1: transparent conversion to ONNX for convertible artifacts.
         # HF weight shards often end in .bin, but the version points at the
@@ -1850,6 +2212,7 @@ class Worker:
             domain=domain,
             ingress_class=ingress_class,
         )
+        Worker._acquire_rpc_workers(self, task.id)
         logger.info("model_deploy %s: rolling out %s in %s", task.id, is_name, ns)
         from app.clients.k8s import (
             K8sServingUnavailable,
@@ -1905,6 +2268,9 @@ class Worker:
                         self._finish_superseded_deploy(task.id)
                     return
             raise
+        # The KFP apply run returned only after reaching SUCCEEDED, so its
+        # persisted creation fence can be cleared before the lifecycle check.
+        Worker._clear_rpc_creation_run(self, task.id)
         self._check_deploy_cancellation(task.id)
         logger.info("model_deploy %s: rollout done: %s", task.id, out[:200])
 
@@ -1950,6 +2316,7 @@ class Worker:
         message = "deployment result superseded by a newer lifecycle transition"
         self.dataset.fail_async_task(task_id, message)
         self.dataset.finish_cancelled_async_task(task_id, message)
+        self._request_rpc_release_for_task(task_id)
 
     def _undeploy_model(self, task: AsyncTask, params: dict) -> None:
         """Verify an undeploy submitted by the API actually removed the ISVC.
@@ -1997,6 +2364,7 @@ class Worker:
                 logger.info(
                     "model_undeploy %s: confirmed %s/%s removed", task.id, ns, is_name
                 )
+                self._request_rpc_release_for_model(params, task.id)
                 self.models.mark_undeployed(
                     tenant, model_id, version, task_id=task.id,
                 )
@@ -2148,6 +2516,7 @@ class Worker:
             logger.exception(
                 "model_deploy %s: failed to finalize cancelled task", task_id,
             )
+        self._request_rpc_release_for_task(task_id)
 
     def _deploy_model_failure(self, task: AsyncTask, params: dict, err: Exception) -> str:
         """Record failure together with the observed live ISVC state.
@@ -2183,6 +2552,7 @@ class Worker:
             except Exception:  # noqa: BLE001 - never mask the original error
                 self._rollback_db()
                 logger.exception("model_deploy %s: failed to record failure state", task.id)
+        self._request_rpc_release_for_task(task.id)
         return message
 
     def _import_dataset(self, task: AsyncTask, params: dict) -> None:

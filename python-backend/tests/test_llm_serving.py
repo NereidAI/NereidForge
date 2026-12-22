@@ -433,9 +433,11 @@ def test_gguf_rpc_manifest_uses_selected_object_and_external_workers(monkeypatch
     }]
     manifest = _isvc_manifest(captured)
     predictor = manifest["spec"]["predictor"]
-    model = predictor["model"]
-    assert model["runtime"] == "nereidforge-llama-cpp-rpc"
-    assert model["modelFormat"]["name"] == "gguf"
+    # Custom containers bypass KServe's multi-model ModelSpec detection, which
+    # otherwise injects an agent with a duplicate /mnt/models volume mount.
+    assert "model" not in predictor
+    model = predictor["containers"][0]
+    assert model["name"] == "kserve-container"
     assert model["resources"] == {
         "requests": {
             "cpu": "8", "memory": "32Gi", "ephemeral-storage": "4000000000",
@@ -478,7 +480,7 @@ def test_direct_gguf_uri_downloads_from_its_parent_prefix(monkeypatch) -> None:
     )
 
     manifest = K8sService("nereidforge")._isvc_manifest(spec)
-    env = _plain_env(manifest["spec"]["predictor"]["model"])
+    env = _plain_env(manifest["spec"]["predictor"]["containers"][0])
     files = json.loads(env["NF_MODEL_FILES"])
     assert files["model.gguf"]["url"] == (
         "http://s3.test/bucket/models/demo/model.gguf"
@@ -550,6 +552,58 @@ def test_rpc_worker_directory_is_normalized_and_validated() -> None:
         ])
     with pytest.raises(ValueError, match="must be a list"):
         normalize_rpc_worker_directory("worker:50052")
+
+
+def test_rpc_worker_deployment_bindings_are_normalized_and_validated() -> None:
+    """Managed entries copy explicit coordinates and reject ambiguous bindings."""
+    from app.services.serving import normalize_rpc_worker_directory
+
+    assert normalize_rpc_worker_directory([{
+        "endpoint": "RPC-A.llm-serving.svc:50052",
+        "deployment_namespace": " llm-serving ",
+        "deployment_name": "rpc-a",
+    }]) == [{
+        "endpoint": "rpc-a.llm-serving.svc:50052",
+        "label": "",
+        "node": "",
+        "deployment_namespace": "llm-serving",
+        "deployment_name": "rpc-a",
+        "service": "rpc-a",
+    }]
+
+    invalid = [
+        {"deployment_namespace": "llm-serving"},
+        {"deployment_name": "rpc-a"},
+        {"service": "rpc-a"},
+    ]
+    for fields in invalid:
+        with pytest.raises(ValueError):
+            normalize_rpc_worker_directory([{
+                "endpoint": "worker:50052", **fields,
+            }])
+
+    with pytest.raises(ValueError, match="duplicate RPC Worker Deployment"):
+        normalize_rpc_worker_directory([
+            {
+                "endpoint": "worker-a:50052",
+                "deployment_namespace": "llm-serving",
+                "deployment_name": "shared",
+            },
+            {
+                "endpoint": "worker-b:50052",
+                "deployment_namespace": "llm-serving",
+                "deployment_name": "shared",
+            },
+        ])
+
+    for field in ("deployment_namespace", "service"):
+        with pytest.raises(ValueError, match=f"{field} must be a valid Kubernetes DNS label"):
+            normalize_rpc_worker_directory([{
+                "endpoint": "worker:50052",
+                "deployment_namespace": "llm-serving",
+                "deployment_name": "rpc-a",
+                field: "bad.name",
+            }])
 
 
 def test_rpc_worker_directory_system_config_is_validated_before_save() -> None:

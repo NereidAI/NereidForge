@@ -8,12 +8,12 @@
  * They describe one predictor pod. GPU node pins become hard Kubernetes
  * hostname constraints; vLLM GPU count and tensor parallelism must fit on a
  * single node. llama.cpp RPC keeps the main predictor on CPU while accelerators
- * belong to external, user-managed RPC Workers, whose directory entries are
- * suggestions rather than live health evidence.
+ * belong to existing RPC Workers. Directory entries may opt into scale-only
+ * lifecycle bindings; otherwise they remain user-managed external endpoints.
  */
 
 import React, { useEffect } from 'react';
-import { Alert, Col, Form, Input, InputNumber, Modal, Row, Select } from 'antd';
+import { Alert, Col, Form, Input, InputNumber, Modal, Radio, Row, Select } from 'antd';
 import { useTranslation } from 'react-i18next';
 import type { ComputeResource, RpcWorkerDirectoryEntry } from '@api/endpoints';
 import { formatBytes } from '../utils/format';
@@ -75,6 +75,9 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
   // Version changes reset resource fields in the parent. Watch the version so
   // the defaults are refilled even when two consecutive versions share a mode.
   const selectedVersion = Form.useWatch('version', form);
+  const hasManagedRpcWorker = rpcWorkers.some(worker => !!worker.deployment_name);
+  const defaultRpcSelection = hasManagedRpcWorker ? 'auto' : 'manual';
+  const rpcSelection = Form.useWatch('rpc_selection', form) || defaultRpcSelection;
   const isVllm = mode === 'vllm';
   const isLlamaRpc = mode === 'llama-rpc';
   const isLlm = isVllm || isLlamaRpc;
@@ -88,15 +91,23 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
     }
     if (!isLlamaRpc) {
       form.setFieldValue('rpc_servers', undefined);
+      form.setFieldValue('rpc_selection', undefined);
     }
     if (!isLlm) return;
 
+    if (isLlamaRpc && !form.getFieldValue('rpc_selection')) {
+      form.setFieldValue('rpc_selection', defaultRpcSelection);
+    }
+    if (isLlamaRpc && !hasManagedRpcWorker
+        && form.getFieldValue('rpc_selection') === 'auto') {
+      form.setFieldValue('rpc_selection', 'manual');
+    }
     // These are visible defaults, not merely placeholders. Only fill an empty
     // field so an operator's explicit quantity survives unrelated rerenders.
     if (!form.getFieldValue('cpu_request')) form.setFieldValue('cpu_request', '8');
     if (!form.getFieldValue('memory_request')) form.setFieldValue('memory_request', '32Gi');
     if (isVllm && !form.getFieldValue('gpu_count')) form.setFieldValue('gpu_count', 1);
-  }, [form, isLlamaRpc, isLlm, isVllm, selectedVersion]);
+  }, [defaultRpcSelection, form, hasManagedRpcWorker, isLlamaRpc, isLlm, isVllm, selectedVersion]);
 
   return (
     <>
@@ -204,6 +215,25 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
       )}
       {isLlamaRpc && (
         <Form.Item
+          name="rpc_selection"
+          label={t('pages.models.rpcSelection')}
+          initialValue={defaultRpcSelection}
+          extra={!hasManagedRpcWorker
+            ? t('pages.models.rpcSelectionNoManaged')
+            : rpcSelection === 'auto'
+              ? t('pages.models.rpcSelectionAutoHint')
+              : t('pages.models.rpcSelectionManualHint')}
+        >
+          <Radio.Group optionType="button" buttonStyle="solid">
+            <Radio.Button value="auto" disabled={!hasManagedRpcWorker}>
+              {t('pages.models.rpcSelectionAuto')}
+            </Radio.Button>
+            <Radio.Button value="manual">{t('pages.models.rpcSelectionManual')}</Radio.Button>
+          </Radio.Group>
+        </Form.Item>
+      )}
+      {isLlamaRpc && rpcSelection === 'manual' && (
+        <Form.Item
           name="rpc_servers"
           label={t('pages.models.rpcServers')}
           extra={t('pages.models.rpcServersHint')}
@@ -230,9 +260,9 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
             options={rpcWorkers.map(worker => ({
               value: worker.endpoint,
               label: [
+                worker.node ? `${t('pages.models.rpcWorkerNode')}: ${worker.node}` : '',
                 worker.label || worker.endpoint,
                 worker.label ? worker.endpoint : '',
-                worker.node ? `${t('pages.models.rpcWorkerNode')}: ${worker.node}` : '',
               ].filter(Boolean).join(' · '),
             }))}
             optionFilterProp="label"

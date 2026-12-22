@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from app.api.helpers import get_svc
 from app.api.routers.models import router
+from app.core.auth import Claims, require_auth
 from app.core.config import config
 from app.services.models import _json_safe_int64
 
@@ -124,6 +125,9 @@ def _client(model: _RouteModel, s3: _MemS3) -> TestClient:
     admin = types.SimpleNamespace(get_system_config=lambda: {})
     app.dependency_overrides[get_svc] = lambda: types.SimpleNamespace(
         model=model, s3=s3, db=db, admin=admin,
+    )
+    app.dependency_overrides[require_auth] = lambda: Claims(
+        subject="tester", issuer="nereidforge", tenant_id="default", roles=["user"],
     )
     app.state.route_db = db
     return TestClient(app)
@@ -773,6 +777,7 @@ def test_gguf_status_and_openapi_include_openai_and_rpc_contract() -> None:
     request_ref = deploy["requestBody"]["content"]["application/json"]["schema"]["$ref"]
     properties = schema["components"]["schemas"][request_ref.rsplit("/", 1)[-1]]["properties"]
     assert "rpc_servers" in properties
+    assert "rpc_selection" in properties
     assert "node" in properties
 
 

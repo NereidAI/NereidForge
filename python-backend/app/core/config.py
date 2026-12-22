@@ -455,10 +455,30 @@ class ServingConfig(BaseModel):
         "triton": serving_image("triton"),
         "torch": serving_image("torch"),
         "vllm": serving_image("vllm"),
-        # CPU main service with GGML_RPC enabled; accelerator Workers are
-        # external, explicitly supplied endpoints and are never created by NF.
+        # CPU main service with GGML_RPC enabled. Endpoints may remain external
+        # or bind to an existing Deployment for scale-only lifecycle management.
         "llama_cpp_rpc": nf_image("inference/model-server-llama-cpp"),
     }
+    # Kubernetes namespaces explicitly allowed to contain administrator-bound
+    # RPC Deployments. The Helm chart renders scale/Endpoint RBAC for this same
+    # list; an empty list permits only unmanaged external endpoints.
+    rpc_worker_namespaces: list[str] = Field(default_factory=list)
+
+    @field_validator("rpc_worker_namespaces")
+    @classmethod
+    def _validate_rpc_worker_namespaces(cls, values: object) -> list[str]:
+        """Normalize and deduplicate the scale-only Worker namespace allowlist."""
+        from app.services.serving import normalize_k8s_label
+
+        if not isinstance(values, list):
+            raise ValueError("serving.rpc_worker_namespaces must be a list")
+        normalized = [
+            normalize_k8s_label(value, field_name="rpc_worker_namespaces")
+            for value in values
+        ]
+        if any(not value for value in normalized):
+            raise ValueError("RPC Worker namespaces cannot be empty")
+        return list(dict.fromkeys(normalized))
     # Large model downloads and weight loading can exceed the 30-minute CV
     # rollout window. This is a wait deadline, not a model-size limit.
     llm_rollout_timeout_minutes: int = 120

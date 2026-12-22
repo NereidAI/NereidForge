@@ -6,7 +6,7 @@
 1. 模型注册：训练完成自动注册，也可手动上传散文件、一个所选模型文件夹，或一个 .zip/.tar.gz/.tgz 压缩包。新版本还可从 Hugging Face、ModelScope、已配置的 NF S3 存储桶或管理员批准的 NFS 目录导入。
 2. 版本管理：每个模型支持多版本，优化版本带目标设备与加速比信息。
 3. 对比选型：版本表显示目标设备/加速比，选择最优版本。
-4. 部署：选择版本和运行时，配置加速器与 Predictor 资源，由 NF 创建 KServe 服务和 Ingress。HuggingFace 目录通过 vLLM 部署，GGUF 通过 llama.cpp RPC 配合外部 Worker 部署；两者均提供 OpenAI 兼容 API。
+4. 部署：选择版本和运行时，配置加速器与 Predictor 资源，由 NF 创建 KServe 服务和 Ingress。HuggingFace 目录通过 vLLM 部署，GGUF 通过 llama.cpp RPC 配合自行管理或由 NF 管理生命周期的既有 Worker 部署；两者均提供 OpenAI 兼容 API。
 
 ## 前提条件
 - 手动上传仅支持格式目录中列出的模型文件；OpenVINO IR 必须包含同名 .xml/.bin，歧义压缩包需填写主制品路径。
@@ -54,7 +54,9 @@
 ### GGUF / llama.cpp RPC
 - GGUF 部署使用 API/UI 标签 `kserve-llama-cpp-rpc`；NF 在内部将其映射到自有的 `nereidforge-llama-cpp-rpc` ServingRuntime 对象。不要把 K8s 对象名当作 API 运行时选择值提交。
 - llama.cpp 主 Predictor 仅使用 CPU，不申请 GPU，也不配置张量并行宽度。CPU 和内存默认值分别为 8 和 32Gi。可选的最大上下文长度对应 llama.cpp 的 `--ctx-size`。
-- 可添加 1–16 个外部 Worker，格式为 `host:port`；IPv6 使用 `[IPv6]:port`。端点中不能包含协议、路径、空白或逗号。管理员可在**设置 → 通用 → GGUF 外部 RPC Worker 目录**维护部署建议，部署时可直接选择，也仍可手动输入。目录中的节点和名称只是说明，不是自动发现或健康状态。NF 不会创建、安装、探测这些 `ggml-rpc` Worker，不识别其 GPU，也不验证模型能否放入显存/内存；它们由用户自行管理，并且必须能从 Predictor 访问。
+- 可选择**自动选择**，或指定要使用的节点/Worker。自动选择会从已启用的管理员目录中选取一个当前未被租用的受管 Worker 并拉起其既有 Deployment；没有已启用的受管 Worker 时在入队前返回 HTTP 400，全部被租用时返回 409，且不会使用未绑定 Deployment 的外部条目，因为 NF 无法确认其可用性。目录中没有绑定 Worker 时表单默认“指定节点 / Worker”，否则默认“自动选择”。**指定节点 / Worker** 可选择 1–16 个管理员配置的 Worker（选项会显示所配置的节点），也可手动输入外部端点 `host:port` 或 `[IPv6]:port`；端点中不能包含协议、路径、空白或逗号。管理员可在**设置 → 通用 → GGUF RPC Worker 目录**维护部署建议。目录中的节点和名称只是说明，不代表自动发现的拓扑、GPU 或模型容量验证结果。所有 Worker 都必须能从 Predictor 访问；NF 不验证显存/内存容量或协议兼容性。
+- 未绑定 Deployment 的目录项仍是由管理员自行启停的外部 Worker。如需 NF 管理生命周期，请同时填写既有管理员 Deployment 的 namespace 和名称，并可填写用于就绪检查的 Service 名称（默认与 Deployment 同名）。该 namespace 还必须加入 `serving.rpc_worker_namespaces`；Helm 只会在这些 namespace 授予 Deployment 读取/scale 以及 Pod/Endpoint 读取权限。NF 绝不会创建 Worker，也不会修改其特权/hostNetwork Pod 模板。本 Chart 会在 `serving.namespace` 授予 ISVC/Pod 只读权限；每个单独置备的租户 Predictor namespace（通常为 `nereidforge-<tenant>`）也必须为 NF API/Worker ServiceAccount 配置等价的只读 Role 和 RoleBinding，否则无法确认旧 Predictor 是否消失时，受管发布会按失败关闭策略返回 HTTP 503。
+- 受管端点在部署任务入队前即被独占预留。端点繁忙、Deployment 期望副本数非零或无法确认旧 Predictor 状态时，发布会在滚动前失败。启动新的受管 revision 前，必须先卸载旧服务并等待旧 Predictor Pod 全部消失。失败、取消或卸载的消费者只有在 NF 确认 InferenceService 和所有非终止态 Predictor Pod 均已消失后才会缩容到零；释放状态持久化，并可在 Worker 重启后继续重试。
 - **安全提示：** 上游 llama.cpp RPC 没有认证和加密。RPC 只能运行在可信私有网络中，并应通过网络策略或防火墙限制为 Predictor 与 Worker 之间的必要访问。不要把 RPC 端口暴露到公网。生成的 OpenAI 端点同样没有 NF 登录/TLS 保护；未配置适当的 TLS、认证、授权和网络控制前，不要将其暴露到公网。
 
 ## OpenAI 兼容端点
@@ -83,7 +85,7 @@
 
 ## 常见问题
 - **部署后怎么访问？** 常规运行时使用返回的域名或 URL；vLLM 和 llama.cpp RPC 使用页面显示的 OpenAI `/v1` Base URL，模型名为 `model`。
-- **运行时选哪个？** OpenVINO 是已验证的 CPU 路径；Triton 仍可用于受支持的 GPU 服务；vLLM 用于 HuggingFace 目录且需要 NVIDIA；`kserve-llama-cpp-rpc` 用于 GGUF，并需要用户自行管理的外部 RPC Worker。
+- **运行时选哪个？** OpenVINO 是已验证的 CPU 路径；Triton 仍可用于受支持的 GPU 服务；vLLM 用于 HuggingFace 目录且需要 NVIDIA；`kserve-llama-cpp-rpc` 用于 GGUF，可搭配自行管理的外部 RPC Worker，或绑定由 NF 仅管理扩缩容的既有 Deployment。
 - **NF 会检查模型是否能放入所选 GPU 吗？** 不会。NF 只检查资源语法、张量并行限制和目录结构；显存、KV cache、主机内存和磁盘容量仍由客户负责。
 - **为什么提示 decoder mapping required？** 当前图没有可靠匹配的内置 Decoder。请手动选择已验证 Decoder，或根据实际输出 tensors 配置映射。
 

@@ -1,14 +1,15 @@
 # Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
-"""LLM deployment identities, node placement, and external RPC validation.
+"""LLM deployment identities, node placement, and RPC Worker validation.
 
 The API, worker, manifest builder, and deployment-status serializer share this
 contract so a runtime label cannot acquire different behavior at each layer.
-RPC endpoints are deliberately limited to literal ``host:port`` values: they
-are user-provided remote Workers, never Kubernetes objects created by NF.
-The optional RPC directory is descriptive administrator configuration, not
-service discovery or evidence that an endpoint is reachable.
+RPC endpoints are limited to literal ``host:port`` values. An optional directory
+entry may bind an endpoint to an existing Deployment; NF then scales that object
+under an exclusive lease but never creates or modifies its Pod template.
+Unbound entries retain the legacy external-Worker behavior. Directory data is
+administrator configuration, not live health evidence.
 """
 from __future__ import annotations
 
@@ -107,13 +108,12 @@ def normalize_rpc_endpoints(values: Iterable[str] | None, *, required: bool = Fa
     return normalized
 
 
-def normalize_node_name(value: object) -> str:
-    """Validate an optional Kubernetes node name used as a hostname selector.
+def normalize_node_name(value: object, *, field_name: str = "node") -> str:
+    """Validate a Kubernetes DNS subdomain used for a node or object binding.
 
-    Node names are DNS subdomains consisting of lowercase DNS labels. Empty
-    input means automatic scheduler placement. Rejecting malformed values here
-    prevents arbitrary selector text from reaching the KServe manifest; it does
-    not claim that the node exists or has free capacity.
+    Empty input means that the optional selector or binding is absent. The
+    ``field_name`` only makes validation errors identify the offending field.
+    Validation proves only syntax, not that the object exists or has capacity.
     """
     node = str(value or "").strip()
     if not node:
@@ -123,21 +123,45 @@ def normalize_node_name(value: object) -> str:
         len(node) > 253
         or any(len(label) > 63 or not _NODE_LABEL.fullmatch(label) for label in labels)
     ):
+        if field_name == "node":
+            raise ValueError(
+                "node must be a valid Kubernetes node name (lowercase DNS subdomain) "
+                "or empty for automatic scheduling"
+            )
         raise ValueError(
-            "node must be a valid Kubernetes node name (lowercase DNS subdomain) "
-            "or empty for automatic scheduling"
+            f"{field_name} must be a valid Kubernetes name (lowercase DNS subdomain) "
+            "or empty"
         )
     return node
 
 
-def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
-    """Validate the administrator-maintained RPC Worker suggestion directory.
+def normalize_k8s_label(value: object, *, field_name: str) -> str:
+    """Validate an optional Kubernetes DNS-1035 label such as a namespace or Service.
 
-    Each entry contains an RPC endpoint plus optional human label and node
-    name. Endpoints are unique and normalized with the same strict parser used
-    at deployment. This function performs no network probe and does not infer
-    an endpoint-to-node relationship; the node is only the administrator's
-    descriptive metadata for choosing a Worker.
+    Empty input means that the binding or override is absent. Namespace and
+    Service names reject dots and are limited to 63 characters, unlike node and
+    Deployment DNS-subdomain names; syntax validation does not prove existence.
+    """
+    name = str(value or "").strip()
+    if not name:
+        return ""
+    if len(name) > 63 or not _NODE_LABEL.fullmatch(name):
+        raise ValueError(
+            f"{field_name} must be a valid Kubernetes DNS label "
+            "(lowercase alphanumeric, '-' boundaries, at most 63 characters)"
+        )
+    return name
+
+
+def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
+    """Validate RPC suggestions and optional existing-Deployment bindings.
+
+    Each entry contains an RPC endpoint, optional descriptive label/node, and
+    either no Kubernetes binding or both ``deployment_namespace`` and
+    ``deployment_name``. ``service`` defaults to the Deployment name and names
+    the pre-existing Service used for ready-endpoint verification. Endpoints
+    and Deployment bindings are unique. No network probe or topology discovery
+    is performed here.
     """
     if values is None:
         return []
@@ -150,6 +174,7 @@ def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
 
     workers: list[dict[str, str]] = []
     seen: set[str] = set()
+    seen_deployments: set[tuple[str, str]] = set()
     for index, raw in enumerate(values):
         if not isinstance(raw, dict):
             raise ValueError(f"RPC Worker entry {index + 1} must be an object")
@@ -166,5 +191,51 @@ def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
                 f"RPC Worker label for {endpoint} must be at most 120 printable characters"
             )
         node = normalize_node_name(raw.get("node") or "")
-        workers.append({"endpoint": endpoint, "label": label, "node": node})
+        deployment_namespace = normalize_k8s_label(
+            raw.get("deployment_namespace"), field_name="deployment_namespace",
+        )
+        deployment_name = normalize_node_name(
+            raw.get("deployment_name") or "", field_name="deployment_name",
+        )
+        if bool(deployment_namespace) != bool(deployment_name):
+            raise ValueError(
+                f"RPC Worker {endpoint} must set both deployment_namespace and "
+                "deployment_name, or neither"
+            )
+        service = normalize_k8s_label(
+            raw.get("service"), field_name="service",
+        ) or deployment_name
+        if service:
+            # The default Service inherits the Deployment name, so validate it
+            # again even when the administrator left ``service`` empty.
+            service = normalize_k8s_label(service, field_name="service")
+        if service and not deployment_name:
+            raise ValueError(
+                f"RPC Worker {endpoint} cannot set service without a Deployment binding"
+            )
+        if deployment_name:
+            deployment_key = (deployment_namespace, deployment_name)
+            if deployment_key in seen_deployments:
+                raise ValueError(
+                    f"duplicate RPC Worker Deployment: "
+                    f"{deployment_namespace}/{deployment_name}"
+                )
+            seen_deployments.add(deployment_key)
+        entry = {"endpoint": endpoint, "label": label, "node": node}
+        if deployment_name:
+            entry.update({
+                "deployment_namespace": deployment_namespace,
+                "deployment_name": deployment_name,
+                "service": service,
+            })
+        workers.append(entry)
     return workers
+
+
+def managed_rpc_workers(values: object) -> dict[str, dict[str, str]]:
+    """Return normalized directory entries that NF may scale, keyed by endpoint."""
+    return {
+        entry["endpoint"]: entry
+        for entry in normalize_rpc_worker_directory(values)
+        if entry.get("deployment_name")
+    }

@@ -71,6 +71,7 @@ export interface ServingDeployValues {
   tensor_parallel_size?: number;
   max_model_len?: number;
   rpc_servers?: unknown;
+  rpc_selection?: unknown;
 }
 
 /** ServingDeployOptions is the mode-correct subset of the deploy API request. */
@@ -83,6 +84,7 @@ export interface ServingDeployOptions {
   tensor_parallel_size?: number;
   max_model_len?: number;
   rpc_servers: string[];
+  rpc_selection?: 'auto' | 'manual';
 }
 
 /** EndpointLinkKind identifies which localized label an endpoint row receives. */
@@ -128,6 +130,9 @@ export const buildServingDeployOptions = (
   const cpuRequest = values.cpu_request?.trim();
   const memoryRequest = values.memory_request?.trim();
   const maxModelLen = mode !== 'vision' ? values.max_model_len : undefined;
+  const rpcSelection: 'auto' | 'manual' = (
+    String(values.rpc_selection ?? 'manual') === 'auto' ? 'auto' : 'manual'
+  );
   const gpu = mode === 'vllm'
     ? 'nvidia'
     : mode === 'llama-rpc' ? 'cpu' : (values.gpu || '0');
@@ -144,7 +149,8 @@ export const buildServingDeployOptions = (
       ? { tensor_parallel_size: values.tensor_parallel_size }
       : {}),
     ...(maxModelLen !== undefined ? { max_model_len: maxModelLen } : {}),
-    rpc_servers: mode === 'llama-rpc'
+    ...(mode === 'llama-rpc' ? { rpc_selection: rpcSelection } : {}),
+    rpc_servers: mode === 'llama-rpc' && rpcSelection === 'manual'
       ? normalizeRpcServers(values.rpc_servers)
       : [],
   };

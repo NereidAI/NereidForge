@@ -402,8 +402,19 @@ class DeployRequest(BaseModel):
         default_factory=list,
         max_length=16,
         description=(
-            "Externally managed ggml-rpc Worker host:port endpoints for llama.cpp; "
-            "NF never creates these Workers."
+            "ggml-rpc Worker host:port endpoints for llama.cpp. Directory entries "
+            "bound to an existing Deployment are exclusively leased and scaled by "
+            "NF; unbound endpoints remain externally managed. NF never creates "
+            "Worker Pod templates."
+        ),
+    )
+    rpc_selection: Optional[str] = Field(
+        default="manual",
+        description=(
+            "llama.cpp RPC Worker selection mode: 'manual' uses the supplied "
+            "rpc_servers list, while 'auto' selects one currently unleased "
+            "NF-managed Worker from the enabled administrator directory and "
+            "requires rpc_servers to be empty."
         ),
     )
     domain: Optional[str] = Field(
@@ -412,6 +423,15 @@ class DeployRequest(BaseModel):
     )
     # Optional: override the model URI (e.g., for deploying a specific artifact URI directly)
     model_uri: Optional[str] = None
+
+
+class VersionUndeployResponse(BaseModel):
+    """Accepted undeployment verification task for a model version."""
+
+    undeployed: bool
+    service: str
+    run_id: str
+    task_id: str
 
 
 class DeployResponse(BaseModel):
@@ -1577,12 +1597,16 @@ async def try_model_version(
     operation_id="deployModelVersion",
     responses={
         400: {"model": ModelUploadErrorResponse, "description": "Version has no deployable artifact, the NFS root has no serving PVC mapping, or artifact/runtime/resources are invalid"},
+        403: {"model": ModelUploadErrorResponse, "description": "Tenant header conflicts with verified tenant claims"},
         404: {"model": ModelUploadErrorResponse, "description": "Model not found"},
-        409: {"model": ModelUploadErrorResponse, "description": "A deployment or undeployment transition is already in progress"},
+        409: {"model": ModelUploadErrorResponse, "description": "A lifecycle transition is in progress, a managed RPC Worker is busy, or its previous predictor still exists"},
+        503: {"model": ModelUploadErrorResponse, "description": "Kubernetes could not confirm previous predictor absence before managed RPC reservation"},
     },
 )
 async def deploy_model_version(
-    model_name: str, version: str, req: DeployRequest, request: Request, svc: Services = Depends(get_svc),
+    model_name: str, version: str, req: DeployRequest, request: Request,
+    svc: Services = Depends(get_svc),
+    tenant_scope: str = Depends(tenant_id),
 ):
     """Deploy a model version to KServe (async: enqueues a model_deploy task).
 
@@ -1590,7 +1614,10 @@ async def deploy_model_version(
     endpoint. The worker performs the long ONNX conversion (5-10 minutes for
     big artifacts) and the KServe rollout; the UI follows progress through
     GET .../serving. IngressRoute + InferenceService are created together by
-    the deploy pipeline once conversion finishes.
+    the deploy pipeline once conversion finishes. Managed RPC endpoints are
+    reserved before commit and rejected while busy or while an old predictor
+    may still consume them; their scale-down is reconciled after the consumer
+    is confirmed absent.
     """
     import logging
     from app.clients.k8s import (
@@ -1605,7 +1632,7 @@ async def deploy_model_version(
 
     log = logging.getLogger("app.deploy")
 
-    tenant = request.headers.get("X-Tenant-Id", "default")
+    tenant = tenant_scope
     m = svc.model.get_model(tenant, model_name)
     if not m:
         raise not_found()
@@ -1707,6 +1734,7 @@ async def deploy_model_version(
     node = ""
     requested_domain = (req.domain or "").strip()
     nfs_uri = ""
+    syscfg = svc.admin.get_system_config()
     try:
         node = normalize_node_name(req.node)
         if model_uri.startswith("nfs://"):
@@ -1754,10 +1782,48 @@ async def deploy_model_version(
                 raise ValueError("the llama.cpp RPC main predictor does not request GPUs")
             if req.tensor_parallel_size is not None:
                 raise ValueError("tensor_parallel_size applies only to single-node vLLM")
-            rpc_servers = normalize_rpc_endpoints(req.rpc_servers, required=True)
+            rpc_selection = (req.rpc_selection or "manual").strip().lower()
+            if rpc_selection not in {"manual", "auto"}:
+                raise ValueError("rpc_selection must be 'manual' or 'auto'")
+            if rpc_selection == "auto":
+                if req.rpc_servers:
+                    raise ValueError(
+                        "rpc_servers must be empty when rpc_selection is auto"
+                    )
+                from app.services.rpc_workers import (
+                    RpcWorkerBusy,
+                    RpcWorkerLeaseService,
+                    managed_bindings,
+                )
+
+                enabled = {
+                    endpoint: binding
+                    for endpoint, binding in managed_bindings(syscfg).items()
+                    if binding["deployment_namespace"]
+                    in set(config.serving.rpc_worker_namespaces)
+                }
+                if not enabled:
+                    raise ValueError(
+                        "automatic RPC selection requires at least one enabled "
+                        "NF-managed RPC Worker with an existing Deployment binding"
+                    )
+                chosen = RpcWorkerLeaseService(svc.db).choose_free_endpoint(list(enabled))
+                if not chosen:
+                    raise RpcWorkerBusy(
+                        "",
+                        message=(
+                            "all enabled NF-managed RPC Workers are already in use; "
+                            "no deployment task was enqueued"
+                        ),
+                    )
+                rpc_servers = [chosen]
+            else:
+                rpc_servers = normalize_rpc_endpoints(req.rpc_servers, required=True)
         else:
             if req.rpc_servers:
                 raise ValueError("rpc_servers apply only to the llama.cpp RPC runtime")
+            if (req.rpc_selection or "manual").strip().lower() != "manual":
+                raise ValueError("rpc_selection applies only to the llama.cpp RPC runtime")
             if req.tensor_parallel_size is not None or req.max_model_len is not None:
                 raise ValueError(
                     "tensor_parallel_size applies only to vLLM and max_model_len "
@@ -1775,6 +1841,12 @@ async def deploy_model_version(
             )
     except ValueError as exc:
         raise error(400, str(exc)) from exc
+    except Exception as exc:
+        from app.services.rpc_workers import RpcWorkerBusy
+
+        if isinstance(exc, RpcWorkerBusy):
+            raise error(409, str(exc)) from exc
+        raise
 
     runtime_image = req.runtime_image or ""
     if not runtime_image:
@@ -1804,12 +1876,54 @@ async def deploy_model_version(
     if tenant and tenant != "default":
         ns = f"nereidforge-{tenant}"
 
+    # Managed RPC endpoints are exclusively leased and may have only one
+    # predictor consumer. Require a confirmed absent previous ISVC and no
+    # terminating predictor Pods before queueing a replacement revision.
+    managed_rpc: dict[str, dict[str, str]] = {}
+    if artifact_fmt == FORMAT_GGUF:
+        from app.clients.k8s import serving_reader
+        from app.services.rpc_workers import managed_bindings
+
+        all_bindings = managed_bindings(syscfg)
+        managed_rpc = {
+            endpoint: all_bindings[endpoint]
+            for endpoint in rpc_servers if endpoint in all_bindings
+        }
+        allowed_namespaces = set(config.serving.rpc_worker_namespaces)
+        disallowed = sorted({
+            binding["deployment_namespace"]
+            for binding in managed_rpc.values()
+            if binding["deployment_namespace"] not in allowed_namespaces
+        })
+        if disallowed:
+            raise error(
+                400,
+                "RPC Worker Deployment namespace is not enabled by "
+                "serving.rpc_worker_namespaces: " + ", ".join(disallowed),
+            )
+        if managed_rpc:
+            presence = await asyncio.to_thread(
+                serving_reader.predictor_consumer_presence, is_name, ns,
+            )
+            if presence is None:
+                raise error(
+                    503,
+                    "cannot verify that the previous predictor and its Pods are "
+                    "gone; managed RPC deployment was not enqueued",
+                )
+            if presence:
+                raise error(
+                    409,
+                    "an existing InferenceService or predictor Pod still uses "
+                    "this service name; undeploy it and wait for removal before "
+                    "starting a managed RPC deployment",
+                )
+
     # Build inference domain from platform_domain + serving.domain_suffix when
     # configured. system_config (Admin settings) wins; fall back to the
     # serving.platform_domain from the config file. Without either, no
     # IngressRoute is created and the predictor stays cluster-internal.
     domain = requested_domain
-    syscfg = svc.admin.get_system_config()
     platform_domain = str(syscfg.get("platform_domain", "") or config.serving.platform_domain or "")
     if not domain and platform_domain:
         model_type = sanitize_k8s_label(m["id"])[:24].rstrip("-") or "model"
@@ -1847,6 +1961,10 @@ async def deploy_model_version(
         "tensor_parallel_size": req.tensor_parallel_size,
         "max_model_len": req.max_model_len,
         "rpc_servers": rpc_servers,
+        "rpc_selection": (
+            (req.rpc_selection or "manual").strip().lower()
+            if artifact_fmt == FORMAT_GGUF else ""
+        ),
         "primary_file": primary_file,
         "is_name": is_name,
         "ns": ns,
@@ -1856,9 +1974,30 @@ async def deploy_model_version(
         "architecture": architecture,
     }
 
-    # Persist the deploying state first so a crash between task insert and
-    # state update can never strand the version in "ready" while a task runs.
-    svc.model.mark_deploying(tenant, m["id"], version, is_name, runtime_type, domain, task_id)
+    # Reserve every selected managed Deployment before the version/task
+    # transaction commits. A busy endpoint therefore cannot leave a queued
+    # deployment behind; mark_deploying's commit persists the pending task and
+    # all new lease rows atomically in the same database transaction.
+    if managed_rpc:
+        from sqlalchemy.exc import IntegrityError
+
+        from app.services.rpc_workers import RpcWorkerBusy, RpcWorkerLeaseService
+
+        try:
+            RpcWorkerLeaseService(svc.db).reserve(
+                task_id=task_id,
+                tenant_id=tenant,
+                model_id=m["id"],
+                model_version=version,
+                isvc_namespace=ns,
+                isvc_name=is_name,
+                endpoints=rpc_servers,
+                bindings=managed_rpc,
+            )
+        except RpcWorkerBusy as exc:
+            svc.db.rollback()
+            raise error(409, str(exc)) from exc
+
     task = AsyncTask(
         id=task_id,
         tenant_id=tenant,
@@ -1869,7 +2008,18 @@ async def deploy_model_version(
         created_by="",
     )
     svc.db.add(task)
-    svc.db.commit()
+    try:
+        svc.model.mark_deploying(tenant, m["id"], version, is_name, runtime_type, domain, task_id)
+        svc.db.commit()
+    except IntegrityError as exc:
+        svc.db.rollback()
+        if managed_rpc and "rpc_worker_lease" in str(getattr(exc, "orig", exc)).lower():
+            raise error(
+                409,
+                "a selected RPC Worker was reserved by another deployment; "
+                "no deployment task was enqueued",
+            ) from exc
+        raise
     log.info("deploy task enqueued: task=%s service=%s ns=%s", task_id, is_name, ns)
     return {
         "task_id": task_id,
@@ -1885,14 +2035,29 @@ async def deploy_model_version(
     }
 
 
-@router.post("/models/{model_name}/versions/{version}/undeploy")
-async def undeploy_model_version(model_name: str, version: str, request: Request, svc: Services = Depends(get_svc)):
+@router.post(
+    "/models/{model_name}/versions/{version}/undeploy",
+    response_model=VersionUndeployResponse,
+    summary="Undeploy a model version and verify live InferenceService removal",
+    operation_id="undeployModelVersion",
+    responses={
+        403: {"model": ModelUploadErrorResponse, "description": "Tenant header conflicts with verified tenant claims"},
+        404: {"model": ModelUploadErrorResponse, "description": "Model not found"},
+        409: {"model": ModelUploadErrorResponse, "description": "An undeployment is already in progress for this model version"},
+        500: {"model": ModelUploadErrorResponse, "description": "The KFP undeploy pipeline could not be submitted"},
+    },
+)
+async def undeploy_model_version(
+    model_name: str, version: str, request: Request,
+    svc: Services = Depends(get_svc),
+    tenant_scope: str = Depends(tenant_id),
+):
     """Undeploy a model version (submits KFP deletion, verifies removal async)."""
     from app.clients.k8s import serving_isvc_name
     from app.core.util import new_id
     from app.models.orm import AsyncTask
 
-    tenant = request.headers.get("X-Tenant-Id", "default")
+    tenant = tenant_scope
     m = svc.model.get_model(tenant, model_name)
     if not m:
         raise not_found()

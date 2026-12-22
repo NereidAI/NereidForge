@@ -60,3 +60,81 @@ subjects:
     name: {{ $serviceAccount }}
     namespace: {{ $subjectNamespace }}
 {{- end }}
+---
+{{/*
+The API/Worker deployment owner needs live consumer-absence evidence before
+and after exclusive RPC lease use. This Role is separate from the write-capable
+KFP Role above. Tenant namespaces provisioned outside this chart need the same
+read-only ISVC/Pod rules for the backend ServiceAccount.
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "nereidforge.fullname" . }}-serving-read
+  namespace: {{ $servingNamespace }}
+  labels:
+    {{- include "nereidforge.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["serving.kserve.io"]
+    resources: ["inferenceservices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods", "endpoints"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "nereidforge.fullname" . }}-serving-read
+  namespace: {{ $servingNamespace }}
+  labels:
+    {{- include "nereidforge.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "nereidforge.fullname" . }}-serving-read
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "nereidforge.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- $backendServiceAccount := include "nereidforge.serviceAccountName" . }}
+{{- $releaseNamespace := .Release.Namespace }}
+{{- range $workerNamespace := .Values.config.serving.rpc_worker_namespaces | default (list) | uniq }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "nereidforge.fullname" $ }}-rpc-worker-scale
+  namespace: {{ $workerNamespace }}
+  labels:
+    {{- include "nereidforge.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["endpoints"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "nereidforge.fullname" $ }}-rpc-worker-scale
+  namespace: {{ $workerNamespace }}
+  labels:
+    {{- include "nereidforge.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "nereidforge.fullname" $ }}-rpc-worker-scale
+subjects:
+  - kind: ServiceAccount
+    name: {{ $backendServiceAccount }}
+    namespace: {{ $releaseNamespace }}
+{{- end }}
