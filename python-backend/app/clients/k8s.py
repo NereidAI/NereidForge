@@ -20,7 +20,7 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 from app.clients import cluster_ops
-from app.core.config import config, require_s3_credentials
+from app.core.config import PVC_NAME_PATTERN, config, require_s3_credentials
 from app.core.images import nf_image, serving_image
 from app.services.model_format import (
     FORMAT_GGUF,
@@ -149,6 +149,15 @@ def validate_resource_quantity(value: str, field_name: str) -> str:
     if parsed <= 0:
         raise ValueError(f"{field_name} must be greater than zero")
     return raw
+
+
+# DIRECT_NFS_KSERVE_UNSUPPORTED explains why an NFS root without a serving PVC
+# fails before KFP: Knative rejects direct NFS predictor volumes, so waiting for
+# rollout cannot succeed. A configured claim uses the supported PVC branch.
+DIRECT_NFS_KSERVE_UNSUPPORTED = (
+    "direct NFS model volumes are not supported by the KServe/Knative runtime; "
+    "configure a serving PVC for this NFS root or import the artifact to S3"
+)
 
 
 def llm_rollout_timeout_minutes() -> int:
@@ -520,10 +529,13 @@ class InferenceServiceSpec:
     model_size_bytes: int = 0
     # Primary relative artifact for non-LLM NFS bundles and GGUF selection.
     model_primary_file: str = ""
-    # Administrator-approved direct NFS source. nfs_path is the absolute export
-    # directory containing this version; when set, no S3 copy or download exists.
+    # Administrator-approved NFS source. nfs_path is the absolute export directory
+    # containing this version. Serving uses nfs_pvc_claim at the approved root and
+    # nfs_sub_path as the model directory inside that PVC; no S3 copy is made.
     nfs_server: str = ""
     nfs_path: str = ""
+    nfs_pvc_claim: str = ""
+    nfs_sub_path: str = ""
     domain: str = ""
     ingress_class: str = "traefik"
     convert_to_onnx: bool = False  # True when the model is a .pt needing ONNX export
@@ -606,6 +618,21 @@ class K8sService:
         nfs_server = str(spec.nfs_server or "").strip()
         nfs_path = str(spec.nfs_path or "").strip()
         direct_nfs = bool(nfs_server or nfs_path)
+        nfs_pvc_claim = str(spec.nfs_pvc_claim or "").strip()
+        nfs_sub_path = (
+            normalize_artifact_relative_path(spec.nfs_sub_path)
+            if str(spec.nfs_sub_path or "").strip()
+            else ""
+        )
+        if direct_nfs and not nfs_pvc_claim:
+            raise ValueError(DIRECT_NFS_KSERVE_UNSUPPORTED)
+        if nfs_pvc_claim and not direct_nfs:
+            raise ValueError("an NFS PVC claim requires the matching NFS source")
+        if nfs_pvc_claim and (
+            len(nfs_pvc_claim) > 63
+            or not re.fullmatch(PVC_NAME_PATTERN, nfs_pvc_claim)
+        ):
+            raise ValueError("NFS PVC claim name is not a valid Kubernetes name")
         if direct_nfs:
             if (
                 not nfs_server
@@ -815,6 +842,11 @@ class K8sService:
                     "name": "model-bundle",
                     "mountPath": "/mnt/models",
                     **({"readOnly": True} if direct_nfs else {}),
+                    **(
+                        {"subPath": nfs_sub_path}
+                        if direct_nfs and nfs_sub_path
+                        else {}
+                    ),
                 },
             ]
             volumes = [
@@ -822,9 +854,8 @@ class K8sService:
                 (
                     {
                         "name": "model-bundle",
-                        "nfs": {
-                            "server": nfs_server,
-                            "path": nfs_path,
+                        "persistentVolumeClaim": {
+                            "claimName": nfs_pvc_claim,
                             "readOnly": True,
                         },
                     }
@@ -909,10 +940,14 @@ class K8sService:
                 "name": "model-bundle",
                 "mountPath": "/mnt/models",
                 "readOnly": True,
+                **({"subPath": nfs_sub_path} if nfs_sub_path else {}),
             }]
             volumes = [{
                 "name": "model-bundle",
-                "nfs": {"server": nfs_server, "path": nfs_path, "readOnly": True},
+                "persistentVolumeClaim": {
+                    "claimName": nfs_pvc_claim,
+                    "readOnly": True,
+                },
             }]
         limits: dict = {"cpu": cpu_req, "memory": mem_req}
         requests: dict = {"cpu": cpu_req, "memory": mem_req}

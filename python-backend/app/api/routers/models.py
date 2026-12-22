@@ -1576,7 +1576,7 @@ async def try_model_version(
     summary="Deploy a model version with explicit compute and runtime settings",
     operation_id="deployModelVersion",
     responses={
-        400: {"model": ModelUploadErrorResponse, "description": "Version has no deployable artifact, or artifact/runtime/resources are invalid"},
+        400: {"model": ModelUploadErrorResponse, "description": "Version has no deployable artifact, the NFS root has no serving PVC mapping, or artifact/runtime/resources are invalid"},
         404: {"model": ModelUploadErrorResponse, "description": "Model not found"},
         409: {"model": ModelUploadErrorResponse, "description": "A deployment or undeployment transition is already in progress"},
     },
@@ -1594,6 +1594,7 @@ async def deploy_model_version(
     """
     import logging
     from app.clients.k8s import (
+        DIRECT_NFS_KSERVE_UNSUPPORTED,
         sanitize_k8s_label,
         serving_isvc_name,
         validate_resource_quantity,
@@ -1716,10 +1717,14 @@ async def deploy_model_version(
                 tenant,
                 configured_nfs_roots(svc.admin.get_system_config()),
             )
-            # Canonicalize quoting and require the same tenant allowlist at
-            # deployment time instead of trusting stored metadata indefinitely.
+            # Canonicalize quoting and recheck the tenant allowlist. Serving is
+            # allowed only through an operator-provisioned PVC; Knative rejects
+            # direct NFS predictor volumes and an unconfigured root must fail
+            # before a task is queued.
             model_uri = nfs_source.uri()
             nfs_uri = model_uri
+            if not config.storage.nfs_pvc_claims.get(nfs_source.root_id):
+                raise ValueError(DIRECT_NFS_KSERVE_UNSUPPORTED)
         if req.cpu_request and req.cpu_request.strip():
             validate_resource_quantity(req.cpu_request, "cpu_request")
         if req.memory_request and req.memory_request.strip():

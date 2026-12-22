@@ -157,6 +157,7 @@ storage:
   model_import_max_bytes: 274877906944
   # Operator-managed direct NFS roots; see config.base.yaml for the contract.
   model_nfs_roots: []
+  nfs_pvc_claims: {}
 
   endpoint: "http://seaweedfs-filer.nereidforge.svc.cluster.local:8888"
   s3_endpoint: "http://seaweedfs-s3.nereidforge.svc.cluster.local:8333"
