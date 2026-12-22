@@ -319,8 +319,8 @@ def test_dev_matrix_composition_is_profile_exact_and_partition_pure(
     Each composed profile equals the inventory membership exactly (no image
     from another vendor partition leaks in), the base/dependent split follows
     the declared NF dependencies, and the rocm/cu profiles have an empty
-    dependent tier whose workflow job skips via its own length guard rather
-    than relying on matrix emptiness (an uncreated matrix job reports as
+    dependent tier whose workflow job skips via its own nonempty-matrix guard
+    rather than relying on matrix emptiness (an uncreated matrix job reports as
     failure in the needs context, not skipped).
     """
     for profile in HARDWARE_PROFILES:
@@ -411,22 +411,34 @@ def test_publish_dev_workflow_uses_dynamic_profile_matrices() -> None:
     # result=='failure' (not 'skipped') in the needs context, which marks the
     # whole run red even though nothing failed (first rocm dispatch, run
     # 47035917733). The dependent tier is empty for cu/rocm, so
-    # publish-dependent must skip through its OWN job-level length guard.
+    # publish-dependent must skip through its OWN job-level nonempty guard.
+    # GitHub expressions have no array length property: index zero is null
+    # for an empty object array and non-null for every nonempty one.
     dependent_if = jobs["publish-dependent"]["if"]
     assert (
-        "fromJSON(needs.preflight.outputs.dependent_matrix).length > 0"
+        "fromJSON(needs.preflight.outputs.dependent_matrix)[0] != null"
         in dependent_if
     )
     assert "inputs.image_profile != 'backend-frontend'" in dependent_if
     # Content reuse can empty the base tier too, so publish-base must skip
     # explicitly rather than allowing GitHub to report an uncreated matrix as
-    # failure.  The dependent job accepts that skip only for an empty tier.
+    # failure. The dependent job accepts that skip only for an empty tier.
     base_if = jobs["publish-base"]["if"]
-    assert "fromJSON(needs.preflight.outputs.base_matrix).length > 0" in base_if
+    assert "fromJSON(needs.preflight.outputs.base_matrix)[0] != null" in base_if
     assert "needs.publish-base.result == 'skipped'" in dependent_if
-    assert "fromJSON(needs.preflight.outputs.base_matrix).length == 0" in dependent_if
+    assert (
+        "fromJSON(needs.preflight.outputs.base_matrix)[0] == null"
+        in dependent_if
+    )
+    alias_if = jobs["alias-images"]["if"]
+    assert "fromJSON(needs.preflight.outputs.base_matrix)[0] == null" in alias_if
+    assert (
+        "fromJSON(needs.preflight.outputs.dependent_matrix)[0] == null"
+        in alias_if
+    )
+    assert ").length" not in str(document)
     # Fail-closed: the alias job must never accept an empty-matrix failure.
-    assert "result == 'failure'" not in str(jobs["alias-images"]["if"])
+    assert "result == 'failure'" not in alias_if
 
     # ROCm storage preparation stays tied to actual rocm membership.
     rocm_step = next(

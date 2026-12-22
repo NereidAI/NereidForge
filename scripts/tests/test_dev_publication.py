@@ -378,6 +378,11 @@ class DevelopmentPublicationTest(unittest.TestCase):
         for job_name in ("publish-base", "publish-dependent"):
             job = job_block(self.text, job_name)
             self.assertIn("inputs.image_profile != 'backend-frontend'", job)
+        base_condition = " ".join(job_block(self.text, "publish-base").split())
+        self.assertIn(
+            "fromJSON(needs.preflight.outputs.base_matrix)[0] != null",
+            base_condition,
+        )
         # The dependent job folds profile exclusion together with the mandatory
         # non-empty-matrix guard. Normalize YAML line wrapping so both clauses
         # are checked independently of their physical formatting (pit 371).
@@ -386,15 +391,16 @@ class DevelopmentPublicationTest(unittest.TestCase):
         )
         self.assertIn(
             "inputs.image_profile != 'backend-frontend' && "
-            "fromJSON(needs.preflight.outputs.dependent_matrix).length > 0",
+            "fromJSON(needs.preflight.outputs.dependent_matrix)[0] != null",
             dependent_condition,
         )
         self.assertIn(
             "needs.publish-base.result == 'success' || "
             "(needs.publish-base.result == 'skipped' && "
-            "fromJSON(needs.preflight.outputs.base_matrix).length == 0)",
+            "fromJSON(needs.preflight.outputs.base_matrix)[0] == null)",
             dependent_condition,
         )
+        self.assertNotIn(").length", self.text)
 
         alias = job_block(self.text, "alias-images")
         self.assertIn(
@@ -402,6 +408,15 @@ class DevelopmentPublicationTest(unittest.TestCase):
             alias,
         )
         self.assertIn("needs.publish-applications.result == 'success'", alias)
+        alias_condition = " ".join(alias.split())
+        self.assertIn(
+            "fromJSON(needs.preflight.outputs.base_matrix)[0] == null",
+            alias_condition,
+        )
+        self.assertIn(
+            "fromJSON(needs.preflight.outputs.dependent_matrix)[0] == null",
+            alias_condition,
+        )
         self.assertIn(
             "python3 scripts/lib/dev_image_publication.py verify", alias
         )
