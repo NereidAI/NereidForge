@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 """S3 access for job inputs and artifacts (SeaweedFS gateway in-cluster)."""

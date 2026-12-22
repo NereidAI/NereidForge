@@ -1,4 +1,4 @@
-<!-- Copyright (C) 2026 YIQISOFT; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright (C) 2026 NereidAI; SPDX-License-Identifier: Apache-2.0 -->
 
 # Contributing to NereidForge
 
@@ -59,7 +59,7 @@ The DCO workflow checks every non-merge commit in a pull request. Configure your
 New and modified first-party source files must carry the following copyright and SPDX identifiers in the file's native comment syntax:
 
 ```text
-Copyright (C) 2026 YIQISOFT
+Copyright (C) 2026 NereidAI
 SPDX-License-Identifier: Apache-2.0
 ```
 

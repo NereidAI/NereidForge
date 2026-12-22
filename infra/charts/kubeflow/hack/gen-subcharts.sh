@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # gen-subcharts.sh - generate one helm subchart per Kubeflow component.
@@ -68,7 +68,7 @@ version: 0.1.0
 EOF
 
   cat > "$d/values.yaml" <<EOF
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Per-component subchart values. Global config (dex, tenant, manifests,
@@ -93,7 +93,7 @@ data:
 CM_EOF
 
   cat > "$d/templates/install-hook.yaml" <<HOOK_EOF
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 apiVersion: batch/v1
@@ -148,7 +148,7 @@ HOOK_EOF
 
   cat > "$d/files/apply.sh" <<'APPLY_EOF'
 #!/bin/bash
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Per-component install hook: kustomize build the upstream target(s) keeping

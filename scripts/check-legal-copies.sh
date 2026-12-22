@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # check-legal-copies.sh - verify that every non-root Docker build context

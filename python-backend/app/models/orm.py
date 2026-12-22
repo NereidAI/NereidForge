@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 """ORM models mirroring the 13 tables defined in the Go schema (internal/store/schema.go)."""

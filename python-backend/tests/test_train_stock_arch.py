@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for architecture resolution when training starts from pool weights.
@@ -141,7 +141,7 @@ def test_stock_arch_flows_to_custom_yolo_trainer_image():
         "base_model": "s3://nereidforge/base-models/cv/yolov8n.pt",
     }, params={
         "dataset_id": "ds",
-        "custom_image": "registry.example.com/yiqisoft/yolov8-trainer-xpu:v1",
+        "custom_image": "registry.example.com/nereidai/yolov8-trainer-xpu:v1",
     })
 
     assert cfg["image"].endswith("yolov8-trainer-xpu:v1")

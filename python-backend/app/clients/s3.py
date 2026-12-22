@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 """SeaweedFS S3 client (boto3), mirroring the Go SeaweedFSClient semantics.

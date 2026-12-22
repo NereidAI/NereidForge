@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 # CVAT 2.73.0 official chart values (public deployment default).
 # Decision (Q6): use the official chart with its built-in PG/cache/analytics/

@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 # NereidForge consolidated Helm Chart Values
 # Shared configuration for the API, Worker and frontend deployments of the

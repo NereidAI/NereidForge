@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # NereidForge llama.cpp main predictor — CPU server with GGML RPC support.
@@ -79,10 +79,10 @@ ARG LLAMA_CPP_VERSION=v1.2.0
 ARG LLAMA_CPP_COMMIT=7b923e60af99239b876f33c192b736623ab573cf
 
 LABEL license='SPDX-License-Identifier: Apache-2.0' \
-      copyright='Copyright (c) 2026: YIQISOFT' \
+      copyright='Copyright (c) 2026: NereidAI' \
       org.opencontainers.image.title='inference-model-server-llama-cpp' \
       org.opencontainers.image.description='CPU llama.cpp main server with external GGML RPC workers for NereidForge.' \
-      org.opencontainers.image.vendor='YIQISOFT' \
+      org.opencontainers.image.vendor='NereidAI' \
       org.opencontainers.image.licenses='Apache-2.0' \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${GIT_SHA}" \

@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 """`nf-trainer` — component-author CLI (profile validation + custom trainer scaffold).
@@ -110,7 +110,7 @@ if __name__ == "__main__":
 '''
 
 # DOCKERFILE_TEMPLATE generates pristine-by-default, locally overridable builds.
-DOCKERFILE_TEMPLATE = '''# Copyright (C) 2026 YIQISOFT
+DOCKERFILE_TEMPLATE = '''# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Build context: this directory.

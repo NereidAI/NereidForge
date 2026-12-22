@@ -1,4 +1,4 @@
-# Copyright (C) 2026 YIQISOFT
+# Copyright (C) 2026 NereidAI
 # SPDX-License-Identifier: Apache-2.0
 
 # Pre-NereidForge development publication. The shared chart workflow explicitly
@@ -134,7 +134,7 @@ jobs:
           charts=(postgresql valkey seaweedfs labelstudio cvat)
           manifest="${RELEASE_DIR}/pre-nereidforge-charts-${IMMUTABLE}.txt"
           {
-            echo '# Copyright (C) 2026 YIQISOFT'
+            echo '# Copyright (C) 2026 NereidAI'
             echo '# SPDX-License-Identifier: Apache-2.0'
             echo '# Immutable OCI reference | floating OCI reference | appVersion | chart archive SHA-256 | shared OCI manifest digest'
           } > "$manifest"

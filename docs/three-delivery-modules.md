@@ -1,4 +1,4 @@
-<!-- Copyright (C) 2026 YIQISOFT; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright (C) 2026 NereidAI; SPDX-License-Identifier: Apache-2.0 -->
 
 # ADR 0001: Establish Three NereidForge Delivery Modules
 
