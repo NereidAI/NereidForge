@@ -511,9 +511,35 @@ async def list_compute_resources(svc: Services = Depends(get_svc)):
     except Exception:  # noqa: BLE001 - endpoint must answer offline too
         pass
     system_config = svc.admin.get_system_config()
-    rpc_workers = normalize_rpc_worker_directory(
+    directory = normalize_rpc_worker_directory(
         system_config.get("model_rpc_workers") or []
     )
+    from app.core.config import config
+    from app.models.orm import RpcWorkerLease as RpcWorkerLeaseORM
+
+    allowed_namespaces = set(config.serving.rpc_worker_namespaces)
+    leased: set[str] = set()
+    db = getattr(svc, "db", None)
+    if db is not None:
+        try:
+            leased = set(db.scalars(select(RpcWorkerLeaseORM.endpoint)).all())
+        except Exception:  # noqa: BLE001 - availability is best effort for selectors
+            leased = set()
+    rpc_workers: list[dict[str, Any]] = []
+    for entry in directory:
+        managed = bool(entry.get("deployment_name"))
+        enabled = bool(
+            managed
+            and entry.get("deployment_namespace") in allowed_namespaces
+        )
+        in_use = entry["endpoint"] in leased
+        rpc_workers.append({
+            **entry,
+            "managed": managed,
+            "enabled": enabled,
+            "in_use": in_use,
+            "available": enabled and not in_use,
+        })
     return {"resources": resources, "rpc_workers": rpc_workers}
 
 

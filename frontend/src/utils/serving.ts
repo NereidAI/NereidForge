@@ -104,9 +104,103 @@ export interface ServingDeployOptions {
   tensor_parallel_size?: number;
   max_model_len?: number;
   rpc_servers: string[];
-  rpc_selection?: 'auto' | 'manual';
+  rpc_selection?: 'auto' | 'manual' | 'selected';
   rpc_worker_nodes?: string[];
 }
+
+/** RpcWorkerLike is the directory subset needed by pure selection helpers. */
+export interface RpcWorkerLike {
+  endpoint: string;
+  label?: string;
+  node?: string;
+  deployment_namespace?: string;
+  deployment_name?: string;
+  managed?: boolean;
+  enabled?: boolean;
+  in_use?: boolean;
+  available?: boolean;
+}
+
+/** isManagedRpcWorker reports whether the directory entry has a scale binding. */
+export const isManagedRpcWorker = (worker: RpcWorkerLike): boolean => (
+  worker.managed ?? Boolean(worker.deployment_name)
+);
+
+/** isEnabledManagedRpcWorker reports whether NF may lease and scale this Worker. */
+export const isEnabledManagedRpcWorker = (worker: RpcWorkerLike): boolean => (
+  isManagedRpcWorker(worker) && worker.enabled !== false
+);
+
+/** isSelectableManagedRpcWorker requires node metadata to enforce one per node. */
+export const isSelectableManagedRpcWorker = (worker: RpcWorkerLike): boolean => (
+  isEnabledManagedRpcWorker(worker) && Boolean(String(worker.node || '').trim())
+);
+
+/** isAvailableManagedRpcWorker reports whether a managed Worker is free to lease. */
+export const isAvailableManagedRpcWorker = (worker: RpcWorkerLike): boolean => (
+  isSelectableManagedRpcWorker(worker)
+  && !worker.in_use
+  && worker.available !== false
+);
+
+/** defaultRpcSelectionForWorkers picks managed multi-select only when usable. */
+export const defaultRpcSelectionForWorkers = (
+  workers: RpcWorkerLike[] | undefined,
+): 'selected' | 'manual' => (
+  (workers || []).some(isSelectableManagedRpcWorker) ? 'selected' : 'manual'
+);
+
+/** RpcSelectionValidationCode identifies a translated managed-selection error. */
+export type RpcSelectionValidationCode =
+  | 'required'
+  | 'too_many'
+  | 'not_managed'
+  | 'missing_node'
+  | 'unavailable'
+  | 'duplicate_node';
+
+/** RpcSelectionValidationResult reports the first invalid managed selection. */
+export interface RpcSelectionValidationResult {
+  code: RpcSelectionValidationCode;
+  endpoint?: string;
+  node?: string;
+}
+
+/**
+ * validateSelectedRpcWorkers validates explicit managed Worker selection.
+ * Endpoints must exist in the enabled directory, carry node metadata, be
+ * currently available, and resolve to distinct nodes so one host cannot run
+ * two selected RPC Workers for the same predictor.
+ */
+export const validateSelectedRpcWorkers = (
+  value: unknown,
+  workers: RpcWorkerLike[] | undefined,
+): RpcSelectionValidationResult | null => {
+  const entries = normalizeRpcServers(value);
+  if (!entries.length) return { code: 'required' };
+  if (entries.length > RPC_SERVER_LIMIT) return { code: 'too_many' };
+  const byEndpoint = new Map(
+    (workers || []).map(worker => [worker.endpoint, worker]),
+  );
+  const selectedNodes = new Map<string, string>();
+  for (const endpoint of entries) {
+    const worker = byEndpoint.get(endpoint);
+    if (!worker || !isEnabledManagedRpcWorker(worker)) {
+      return { code: 'not_managed', endpoint };
+    }
+    const node = String(worker.node || '').trim();
+    if (!node) return { code: 'missing_node', endpoint };
+    if (!isAvailableManagedRpcWorker(worker)) {
+      return { code: 'unavailable', endpoint };
+    }
+    const previous = selectedNodes.get(node);
+    if (previous) {
+      return { code: 'duplicate_node', endpoint, node };
+    }
+    selectedNodes.set(node, endpoint);
+  }
+  return null;
+};
 
 /** EndpointLinkKind identifies which localized label an endpoint row receives. */
 export type EndpointLinkKind = 'external' | 'cluster' | 'service';
@@ -151,8 +245,11 @@ export const buildServingDeployOptions = (
   const cpuRequest = values.cpu_request?.trim();
   const memoryRequest = values.memory_request?.trim();
   const maxModelLen = mode !== 'vision' ? values.max_model_len : undefined;
-  const rpcSelection: 'auto' | 'manual' = (
-    String(values.rpc_selection ?? 'manual') === 'auto' ? 'auto' : 'manual'
+  const requestedRpcSelection = String(values.rpc_selection ?? 'manual');
+  const rpcSelection: 'auto' | 'manual' | 'selected' = (
+    requestedRpcSelection === 'auto'
+      ? 'auto'
+      : requestedRpcSelection === 'selected' ? 'selected' : 'manual'
   );
   const gpu = mode === 'vllm'
     ? 'nvidia'
@@ -183,7 +280,7 @@ export const buildServingDeployOptions = (
     ...(maxModelLen !== undefined ? { max_model_len: maxModelLen } : {}),
     ...(mode === 'llama-rpc' ? { rpc_selection: rpcSelection } : {}),
     ...(rpcWorkerNodes.length ? { rpc_worker_nodes: rpcWorkerNodes } : {}),
-    rpc_servers: mode === 'llama-rpc' && rpcSelection === 'manual'
+    rpc_servers: mode === 'llama-rpc' && rpcSelection !== 'auto'
       ? normalizeRpcServers(values.rpc_servers)
       : [],
   };

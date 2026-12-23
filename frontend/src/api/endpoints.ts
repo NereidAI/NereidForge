@@ -436,7 +436,7 @@ export const modelApi = {
     tensor_parallel_size?: number;
     max_model_len?: number;
     rpc_servers?: string[];
-    rpc_selection?: 'auto' | 'manual';
+    rpc_selection?: 'auto' | 'manual' | 'selected';
     rpc_worker_nodes?: string[];
     domain?: string;
     model_uri?: string;
@@ -550,6 +550,11 @@ export interface RpcWorkerDirectoryEntry {
   deployment_namespace?: string;
   deployment_name?: string;
   service?: string;
+  /** Computed by GET /system/compute-resources; never persisted by settings. */
+  managed?: boolean;
+  enabled?: boolean;
+  in_use?: boolean;
+  available?: boolean;
 }
 
 /** GpuVendorCapacity reports the schedulable devices of one accelerator vendor. */

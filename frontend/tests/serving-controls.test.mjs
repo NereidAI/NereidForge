@@ -82,6 +82,15 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
   assert.equal(ggufAuto.rpc_selection, 'auto');
   assert.deepEqual(ggufAuto.rpc_worker_nodes, ['amd-9060xt', 'nuc']);
 
+  const ggufSelected = buildServingDeployOptions({
+    rpc_selection: 'selected',
+    rpc_servers: [' worker:50052 ', 'worker:50052', 'other:50052'],
+    rpc_worker_nodes: ['ignored-node'],
+  }, 'llama-rpc');
+  assert.equal(ggufSelected.rpc_selection, 'selected');
+  assert.deepEqual(ggufSelected.rpc_servers, ['worker:50052', 'other:50052']);
+  assert.equal(Object.hasOwn(ggufSelected, 'rpc_worker_nodes'), false);
+
   const ggufCandidates = buildServingDeployOptions({
     nodes: [' nuc ', 'amd-9060xt', 'nuc'],
     rpc_selection: 'manual',
@@ -148,6 +157,58 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
   assert.equal(Object.hasOwn(cpuVision, 'node'), false);
   assert.equal(Object.hasOwn(cpuVision, 'nodes'), false);
   assert.equal(Object.hasOwn(cpuVision, 'colocate_predictor'), false);
+});
+
+test('managed Worker selection defaults and enforces availability and one per node', () => {
+  const {
+    defaultRpcSelectionForWorkers,
+    validateSelectedRpcWorkers,
+  } = loadServingUtils();
+  const workers = [
+    {
+      endpoint: 'a:50052', node: 'node-a', deployment_name: 'rpc-a',
+      enabled: true, in_use: false, available: true,
+    },
+    {
+      endpoint: 'b:50052', node: 'node-b', deployment_name: 'rpc-b',
+      enabled: true, in_use: false, available: true,
+    },
+    {
+      endpoint: 'c:50052', node: 'node-a', deployment_name: 'rpc-c',
+      enabled: true, in_use: false, available: true,
+    },
+    {
+      endpoint: 'busy:50052', node: 'node-c', deployment_name: 'rpc-d',
+      enabled: true, in_use: true, available: false,
+    },
+    {
+      endpoint: 'nonode:50052', node: '', deployment_name: 'rpc-e',
+      enabled: true, in_use: false, available: true,
+    },
+    { endpoint: 'external:50052', node: 'node-x' },
+  ];
+
+  assert.equal(defaultRpcSelectionForWorkers([]), 'manual');
+  assert.equal(defaultRpcSelectionForWorkers([workers[5]]), 'manual');
+  assert.equal(defaultRpcSelectionForWorkers(workers), 'selected');
+  assert.deepEqual(validateSelectedRpcWorkers([], workers), { code: 'required' });
+  assert.equal(validateSelectedRpcWorkers(['a:50052', 'b:50052'], workers), null);
+  assert.deepEqual(
+    validateSelectedRpcWorkers(['a:50052', 'c:50052'], workers),
+    { code: 'duplicate_node', endpoint: 'c:50052', node: 'node-a' },
+  );
+  assert.deepEqual(
+    validateSelectedRpcWorkers(['busy:50052'], workers),
+    { code: 'unavailable', endpoint: 'busy:50052' },
+  );
+  assert.deepEqual(
+    validateSelectedRpcWorkers(['nonode:50052'], workers),
+    { code: 'missing_node', endpoint: 'nonode:50052' },
+  );
+  assert.deepEqual(
+    validateSelectedRpcWorkers(['external:50052'], workers),
+    { code: 'not_managed', endpoint: 'external:50052' },
+  );
 });
 
 test('RPC validation enforces presence, the 16-endpoint cap, and URL-free host:port', () => {

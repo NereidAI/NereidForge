@@ -17,6 +17,7 @@ import { apiErrorMessage } from '../utils/apiErrors';
 import { formatDateTime } from '../utils/format';
 import {
   buildServingDeployOptions,
+  defaultRpcSelectionForWorkers,
   runtimeLabelForMode,
   servingModeForArtifact,
 } from '../utils/serving';
@@ -114,7 +115,7 @@ const Deployments: React.FC = () => {
       tensor_parallel_size: undefined,
       max_model_len: undefined,
       rpc_servers: [],
-      rpc_selection: rpcWorkers.some(worker => !!worker.deployment_name) ? 'auto' : 'manual',
+      rpc_selection: defaultRpcSelectionForWorkers(rpcWorkers),
       rpc_worker_nodes: [],
     });
   };
@@ -161,7 +162,9 @@ const Deployments: React.FC = () => {
       ]);
       setModels(mRes.data.items ?? []);
       setComputeResources(rRes.data.resources ?? []);
-      setRpcWorkers(rRes.data.rpc_workers ?? []);
+      const workers = rRes.data.rpc_workers ?? [];
+      setRpcWorkers(workers);
+      form.setFieldValue('rpc_selection', defaultRpcSelectionForWorkers(workers));
     } catch {
       setModels([]);
     }
@@ -367,7 +370,7 @@ const Deployments: React.FC = () => {
                 tensor_parallel_size: undefined,
                 max_model_len: undefined,
                 rpc_servers: [],
-                rpc_selection: rpcWorkers.some(worker => !!worker.deployment_name) ? 'auto' : 'manual',
+                rpc_selection: defaultRpcSelectionForWorkers(rpcWorkers),
                 rpc_worker_nodes: [],
               })}
             />
