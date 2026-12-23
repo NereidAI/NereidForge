@@ -432,10 +432,13 @@ class DeployRequest(BaseModel):
     rpc_selection: Optional[str] = Field(
         default="manual",
         description=(
-            "llama.cpp RPC Worker selection mode: 'manual' uses the supplied "
-            "rpc_servers list, while 'auto' selects one currently unleased "
-            "NF-managed Worker from the enabled administrator directory and "
-            "requires rpc_servers to be empty."
+            "llama.cpp RPC Worker selection mode. 'manual' accepts arbitrary "
+            "host:port endpoints (managed directory endpoints are leased, "
+            "unbound endpoints stay external). 'selected' requires rpc_servers "
+            "to list one or more currently unleased enabled NF-managed Workers "
+            "with node metadata and at most one Worker per node. 'auto' selects "
+            "one currently unleased enabled NF-managed Worker and requires "
+            "rpc_servers to be empty."
         ),
     )
     rpc_worker_nodes: list[str] = Field(
@@ -1841,8 +1844,10 @@ async def deploy_model_version(
             if req.tensor_parallel_size is not None:
                 raise ValueError("tensor_parallel_size applies only to single-node vLLM")
             rpc_selection = (req.rpc_selection or "manual").strip().lower()
-            if rpc_selection not in {"manual", "auto"}:
-                raise ValueError("rpc_selection must be 'manual' or 'auto'")
+            if rpc_selection not in {"manual", "selected", "auto"}:
+                raise ValueError(
+                    "rpc_selection must be 'manual', 'selected', or 'auto'"
+                )
             if rpc_worker_nodes and rpc_selection != "auto":
                 raise ValueError(
                     "rpc_worker_nodes applies only when rpc_selection is auto"
@@ -1850,6 +1855,7 @@ async def deploy_model_version(
             from app.services.rpc_workers import managed_bindings
 
             bindings = managed_bindings(syscfg)
+            allowed_worker_namespaces = set(config.serving.rpc_worker_namespaces)
             if rpc_selection == "auto":
                 if req.rpc_servers:
                     raise ValueError(
@@ -1863,8 +1869,7 @@ async def deploy_model_version(
                 enabled = {
                     endpoint: binding
                     for endpoint, binding in bindings.items()
-                    if binding["deployment_namespace"]
-                    in set(config.serving.rpc_worker_namespaces)
+                    if binding["deployment_namespace"] in allowed_worker_namespaces
                     and (
                         not rpc_worker_nodes
                         or binding.get("node") in set(rpc_worker_nodes)
@@ -1890,6 +1895,52 @@ async def deploy_model_version(
                         ),
                     )
                 rpc_servers = [chosen]
+            elif rpc_selection == "selected":
+                # Explicit multi-Worker selection: every endpoint must be an
+                # enabled managed directory entry, and node metadata is required
+                # so at most one Worker can be chosen per host. Availability is
+                # enforced atomically by the exclusive lease reservation below.
+                rpc_servers = normalize_rpc_endpoints(req.rpc_servers, required=True)
+                unmanaged = [endpoint for endpoint in rpc_servers if endpoint not in bindings]
+                if unmanaged:
+                    raise ValueError(
+                        "rpc_selection=selected requires every endpoint to be an "
+                        "enabled NF-managed RPC Worker; unmanaged: "
+                        + ", ".join(unmanaged)
+                    )
+                disabled = sorted({
+                    bindings[endpoint]["deployment_namespace"]
+                    for endpoint in rpc_servers
+                    if bindings[endpoint]["deployment_namespace"]
+                    not in allowed_worker_namespaces
+                })
+                if disabled:
+                    raise ValueError(
+                        "rpc_selection=selected requires Worker Deployment namespaces "
+                        "enabled by serving.rpc_worker_namespaces: "
+                        + ", ".join(disabled)
+                    )
+                missing_node = [
+                    endpoint for endpoint in rpc_servers
+                    if not bindings[endpoint].get("node")
+                ]
+                if missing_node:
+                    raise ValueError(
+                        "rpc_selection=selected requires managed RPC Worker "
+                        "directory node metadata for every selected endpoint; "
+                        "missing: " + ", ".join(sorted(missing_node))
+                    )
+                selected_by_node: dict[str, str] = {}
+                for endpoint in rpc_servers:
+                    endpoint_node = bindings[endpoint]["node"]
+                    previous = selected_by_node.get(endpoint_node)
+                    if previous is not None:
+                        raise ValueError(
+                            "rpc_selection=selected allows at most one RPC Worker "
+                            f"per node; node {endpoint_node} has both "
+                            f"{previous} and {endpoint}"
+                        )
+                    selected_by_node[endpoint_node] = endpoint
             else:
                 rpc_servers = normalize_rpc_endpoints(req.rpc_servers, required=True)
             if req.colocate_predictor:

@@ -21,7 +21,11 @@ import type { ComputeResource, RpcWorkerDirectoryEntry } from '@api/endpoints';
 import { formatBytes } from '../utils/format';
 import {
   ServingMode,
+  defaultRpcSelectionForWorkers,
+  isEnabledManagedRpcWorker,
+  isSelectableManagedRpcWorker,
   validateRpcServers,
+  validateSelectedRpcWorkers,
 } from '../utils/serving';
 
 /**
@@ -77,9 +81,15 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
   // Version changes reset resource fields in the parent. Watch the version so
   // the defaults are refilled even when two consecutive versions share a mode.
   const selectedVersion = Form.useWatch('version', form);
-  const hasManagedRpcWorker = rpcWorkers.some(worker => !!worker.deployment_name);
-  const defaultRpcSelection = hasManagedRpcWorker ? 'auto' : 'manual';
+  const enabledManagedRpcWorkers = rpcWorkers.filter(isEnabledManagedRpcWorker);
+  const selectableManagedRpcWorkers = rpcWorkers.filter(isSelectableManagedRpcWorker);
+  const hasManagedRpcWorker = selectableManagedRpcWorkers.length > 0;
+  const defaultRpcSelection = defaultRpcSelectionForWorkers(rpcWorkers);
   const rpcSelection = Form.useWatch('rpc_selection', form) || defaultRpcSelection;
+  const rpcServerValues = Form.useWatch('rpc_servers', form);
+  const selectedRpcServers = Array.isArray(rpcServerValues)
+    ? rpcServerValues.map(item => String(item ?? '').trim()).filter(Boolean)
+    : [];
   const placementMode = Form.useWatch('placement_mode', form) || 'auto';
   const isVllm = mode === 'vllm';
   const isLlamaRpc = mode === 'llama-rpc';
@@ -97,11 +107,40 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
     ...rpcWorkers.map(worker => worker.node || ''),
   ].filter(Boolean))).sort();
   const knownNodeOptions = knownNodeNames.map(name => ({ value: name, label: name }));
-  const managedWorkerNodeOptions = Array.from(new Set(
-    rpcWorkers
-      .filter(worker => worker.deployment_name && worker.node)
-      .map(worker => worker.node as string),
-  )).sort().map(name => ({ value: name, label: name }));
+  const workerNodeByEndpoint = new Map(
+    selectableManagedRpcWorkers.map(worker => [
+      worker.endpoint,
+      String(worker.node || '').trim(),
+    ]),
+  );
+  const selectedWorkerNodes = new Set(
+    selectedRpcServers
+      .map(endpoint => workerNodeByEndpoint.get(endpoint))
+      .filter((node): node is string => Boolean(node)),
+  );
+  const managedWorkerOptions = enabledManagedRpcWorkers.map(worker => {
+    const node = String(worker.node || '').trim();
+    const inUse = Boolean(worker.in_use) || worker.available === false;
+    const selected = selectedRpcServers.includes(worker.endpoint);
+    const nodeTaken = Boolean(node) && selectedWorkerNodes.has(node) && !selected;
+    const details = [
+      node
+        ? `${t('pages.models.rpcWorkerNode')}: ${node}`
+        : t('pages.models.rpcWorkerMissingNode'),
+      worker.label || worker.endpoint,
+      worker.label ? worker.endpoint : '',
+    ].filter(Boolean).join(' · ');
+    const suffix = inUse
+      ? ` (${t('pages.models.rpcWorkerInUse')})`
+      : (!node
+        ? ` (${t('pages.models.rpcWorkerMissingNode')})`
+        : (nodeTaken ? ` (${t('pages.models.rpcWorkerNodeTaken')})` : ''));
+    return {
+      value: worker.endpoint,
+      label: `${details}${suffix}`,
+      disabled: !selected && (!node || inUse || nodeTaken),
+    };
+  });
   const nodeOptions = isLlamaRpc ? knownNodeOptions : gpuNodeOptions;
   const placementOptions = [
     { value: 'auto', label: t('pages.models.placementAuto') },
@@ -145,12 +184,15 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
     }
     if (!isLlm) return;
 
-    if (isLlamaRpc && !form.getFieldValue('rpc_selection')) {
-      form.setFieldValue('rpc_selection', defaultRpcSelection);
-    }
-    if (isLlamaRpc && !hasManagedRpcWorker
-        && form.getFieldValue('rpc_selection') === 'auto') {
-      form.setFieldValue('rpc_selection', 'manual');
+    if (isLlamaRpc) {
+      const currentRpcSelection = form.getFieldValue('rpc_selection');
+      if (!currentRpcSelection || currentRpcSelection === 'auto') {
+        form.setFieldValue('rpc_selection', defaultRpcSelection);
+      }
+      if (!hasManagedRpcWorker
+          && form.getFieldValue('rpc_selection') === 'selected') {
+        form.setFieldValue('rpc_selection', 'manual');
+      }
     }
     // These are visible defaults, not merely placeholders. Only fill an empty
     // field so an operator's explicit quantity survives unrelated rerenders.
@@ -353,52 +395,70 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
           name="rpc_selection"
           label={t('pages.models.rpcSelection')}
           initialValue={defaultRpcSelection}
-          extra={!hasManagedRpcWorker
-            ? t('pages.models.rpcSelectionNoManaged')
-            : rpcSelection === 'auto'
-              ? t('pages.models.rpcSelectionAutoHint')
+          extra={rpcSelection === 'selected'
+            ? t('pages.models.rpcSelectionSelectedHint')
+            : !hasManagedRpcWorker
+              ? t('pages.models.rpcSelectionNoManaged')
               : t('pages.models.rpcSelectionManualHint')}
         >
           <Radio.Group
             optionType="button"
             buttonStyle="solid"
-            onChange={(event) => {
-              if (event.target.value !== 'auto') {
-                form.setFieldValue('rpc_worker_nodes', undefined);
-              }
+            onChange={() => {
+              form.setFieldValue('rpc_servers', []);
+              form.setFieldValue('rpc_worker_nodes', undefined);
             }}
           >
-            <Radio.Button value="auto" disabled={!hasManagedRpcWorker}>
-              {t('pages.models.rpcSelectionAuto')}
+            <Radio.Button value="selected" disabled={!hasManagedRpcWorker}>
+              {t('pages.models.rpcSelectionSelected')}
             </Radio.Button>
             <Radio.Button value="manual">{t('pages.models.rpcSelectionManual')}</Radio.Button>
           </Radio.Group>
         </Form.Item>
       )}
-      {isLlamaRpc && rpcSelection === 'auto' && (
+      {isLlamaRpc && rpcSelection === 'selected' && (
         <Form.Item
-          name="rpc_worker_nodes"
-          label={t('pages.models.rpcWorkerNodes')}
-          extra={t('pages.models.rpcWorkerNodesHint')}
+          name="rpc_servers"
+          label={t('pages.models.rpcSelectionManagedWorkers')}
+          extra={t('pages.models.rpcSelectionManagedWorkersHint')}
           rules={[
             {
               validator(_rule, value) {
-                const entries = Array.isArray(value)
-                  ? value.map(item => String(item ?? '').trim()).filter(Boolean)
-                  : [];
-                if (entries.length > 16) {
-                  return Promise.reject(new Error(t('pages.models.candidateNodesTooMany')));
+                const result = validateSelectedRpcWorkers(value, rpcWorkers);
+                if (!result) return Promise.resolve();
+                if (result.code === 'too_many') {
+                  return Promise.reject(new Error(t('pages.models.rpcServersTooMany')));
                 }
-                return Promise.resolve();
+                if (result.code === 'not_managed') {
+                  return Promise.reject(new Error(t('pages.models.rpcSelectionNotManaged', {
+                    endpoint: result.endpoint || '',
+                  })));
+                }
+                if (result.code === 'missing_node') {
+                  return Promise.reject(new Error(t('pages.models.rpcSelectionMissingNode', {
+                    endpoint: result.endpoint || '',
+                  })));
+                }
+                if (result.code === 'unavailable') {
+                  return Promise.reject(new Error(t('pages.models.rpcSelectionUnavailable', {
+                    endpoint: result.endpoint || '',
+                  })));
+                }
+                if (result.code === 'duplicate_node') {
+                  return Promise.reject(new Error(t('pages.models.rpcSelectionDuplicateNode', {
+                    node: result.node || '',
+                  })));
+                }
+                return Promise.reject(new Error(t('pages.models.rpcSelectionRequired')));
               },
             },
           ]}
         >
           <Select
-            mode="tags"
-            options={managedWorkerNodeOptions}
-            tokenSeparators={[',', ' ']}
-            placeholder={t('pages.models.rpcWorkerNodesPlaceholder')}
+            mode="multiple"
+            options={managedWorkerOptions}
+            optionFilterProp="label"
+            placeholder={t('pages.models.rpcSelectionManagedWorkersPlaceholder')}
             style={{ width: '100%' }}
           />
         </Form.Item>

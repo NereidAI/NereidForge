@@ -39,6 +39,7 @@ import { apiErrorMessage, primaryCandidatesFromError } from '../utils/apiErrors'
 import { formatBytes, formatDateTime } from '../utils/format';
 import {
   buildServingDeployOptions,
+  defaultRpcSelectionForWorkers,
   runtimeLabelForMode,
   servingModeForArtifact,
 } from '../utils/serving';
@@ -673,8 +674,10 @@ const Models: React.FC = () => {
     // Load cluster compute resources (select based on available hardware)
     try {
       const res = await settingsApi.getComputeResources();
+      const workers = res.data.rpc_workers ?? [];
       setComputeResources(res.data.resources ?? []);
-      setRpcWorkers(res.data.rpc_workers ?? []);
+      setRpcWorkers(workers);
+      deployForm.setFieldValue('rpc_selection', defaultRpcSelectionForWorkers(workers));
     } catch {
       setComputeResources([]);
       setRpcWorkers([]);

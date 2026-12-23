@@ -169,4 +169,49 @@ def test_compute_resources_exposes_node_details_and_rpc_directory(monkeypatch):
         "endpoint": "worker-a.lan:50052",
         "label": "RTX worker",
         "node": "gpu-a",
+        "managed": False,
+        "enabled": False,
+        "in_use": False,
+        "available": False,
+    }]
+
+
+def test_compute_resources_marks_enabled_managed_worker_available(monkeypatch):
+    """Managed directory entries expose enablement and availability flags."""
+    from app.api.routers.system import list_compute_resources
+
+    nodes = [_node("gpu-a", {})]
+    _patch_k8s(monkeypatch, nodes)
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+
+    class _Admin:
+        """Return one enabled managed Worker with node metadata."""
+
+        def get_system_config(self):
+            """Provide one managed RPC Worker directory entry."""
+            return {"model_rpc_workers": [{
+                "endpoint": "rpc-a.llm-serving.svc.cluster.local:50052",
+                "label": "RX 9060 XT",
+                "node": "amd-9060xt",
+                "deployment_namespace": "llm-serving",
+                "deployment_name": "rpc-a",
+                "service": "rpc-a",
+            }]}
+
+    result = asyncio.run(list_compute_resources(
+        types.SimpleNamespace(admin=_Admin()),
+    ))
+    assert result["rpc_workers"] == [{
+        "endpoint": "rpc-a.llm-serving.svc.cluster.local:50052",
+        "label": "RX 9060 XT",
+        "node": "amd-9060xt",
+        "deployment_namespace": "llm-serving",
+        "deployment_name": "rpc-a",
+        "service": "rpc-a",
+        "managed": True,
+        "enabled": True,
+        "in_use": False,
+        "available": True,
     }]

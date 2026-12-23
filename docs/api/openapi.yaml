@@ -572,12 +572,13 @@ paths:
   /system/compute-resources:
     get:
       tags: [system]
-      summary: List predictor accelerator options and RPC Worker suggestions
+      summary: List predictor accelerator options and RPC Worker availability
       description: >-
         Returns CPU plus accelerator vendors discovered from ready, schedulable
         nodes and their allocatable extended resources. Node counts are
         not free capacity. If node discovery is unavailable, only CPU is returned.
-        rpc_workers is the non-secret administrator-maintained GGUF directory;
+        rpc_workers is the non-secret administrator-maintained GGUF directory
+        enriched with managed/enabled/in_use/available flags for deploy selection;
         entries are not probed and must not be treated as live inventory.
       operationId: listComputeResources
       responses:
@@ -1467,12 +1468,14 @@ paths:
         AMD, Intel, and CPU HuggingFace serving are rejected as unvalidated.
         GGUF bundles deploy through llama.cpp RPC: the main predictor is CPU-only,
         gpu_count remains 1, tensor_parallel_size is rejected, and manual mode
-        requires at least one rpc_servers endpoint. rpc_selection=auto selects one
-        currently unleased NF-managed Worker from the enabled administrator
-        directory (rpc_servers must be empty) so deployers can either choose
-        specific configured nodes/Workers or let NF choose; rpc_worker_nodes can
-        restrict auto selection to Workers on the listed hosts; if none is free the
-        request fails with 409 before task enqueue. Predictor placement is always
+        requires at least one rpc_servers endpoint. rpc_selection=selected requires
+        rpc_servers to list one or more currently unleased enabled NF-managed
+        Workers with node metadata and at most one Worker per node; every selected
+        Worker is leased and scaled. rpc_selection=auto selects one currently
+        unleased NF-managed Worker from the enabled administrator directory
+        (rpc_servers must be empty); rpc_worker_nodes can restrict auto selection
+        to Workers on the listed hosts; if none is free the request fails with 409
+        before task enqueue. Predictor placement is always
         the caller's choice: omit node/nodes/colocate_predictor for automatic
         scheduling, set node for one hard hostname pin, set nodes for a restricted
         candidate set, or explicitly set colocate_predictor=true for llama.cpp RPC
@@ -1522,8 +1525,9 @@ paths:
             NFS root without a serving PVC mapping, incompatible runtime or vendor,
             invalid domain/resource quantity, impossible tensor-parallel layout,
             invalid node/nodes/colocate_predictor/rpc_worker_nodes placement,
-            invalid rpc_selection, or automatic RPC selection with no matching
-            enabled NF-managed Worker binding
+            invalid rpc_selection, selected RPC mode with unmanaged/disabled/
+            node-less/duplicate-node Workers, or automatic RPC selection with no
+            matching enabled NF-managed Worker binding
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ModelUploadError' }
@@ -1539,10 +1543,10 @@ paths:
               schema: { $ref: '#/components/schemas/ModelUploadError' }
         '409':
           description: >-
-            A deployment/undeployment transition is already in progress, a selected
-            or auto-selected managed RPC Worker is leased by another task (or no
-            enabled managed Worker is free), or the previous predictor still exists
-            and must be undeployed before managed RPC rollout
+            A deployment/undeployment transition is already in progress, any
+            selected or auto-selected managed RPC Worker is leased by another task
+            (or no enabled managed Worker is free), or the previous predictor still
+            exists and must be undeployed before managed RPC rollout
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ModelUploadError' }
@@ -2301,7 +2305,9 @@ components:
         enough allocatable vendor devices, but free capacity and VRAM fit remain
         the scheduler/operator's responsibility. GGUF/llama.cpp RPC requires
         gpu=cpu, gpu_count=1, no tensor_parallel_size, and one to 16 rpc_servers;
-        its optional node/nodes constrain the CPU-only predictor to ready,
+        in selected mode every rpc_servers endpoint must be an enabled managed
+        Worker with node metadata and at most one selected Worker per node. Its
+        optional node/nodes constrain the CPU-only predictor to ready,
         schedulable nodes. colocate_predictor is an explicit opt-in llama.cpp RPC
         policy that derives node from the selected managed Worker(s) directory
         metadata and is mutually exclusive with node/nodes. vLLM and llama.cpp
@@ -2388,36 +2394,41 @@ components:
           type: array
           maxItems: 16
           description: >-
-            ggml-rpc Worker endpoints for GGUF/llama.cpp only. In manual mode
-            (default) at least one endpoint is required. Each item is literal
+            ggml-rpc Worker endpoints for GGUF/llama.cpp only. In manual and
+            selected modes at least one endpoint is required. Each item is literal
             DNS/IPv4 host:port or bracketed [IPv6]:port; URLs, paths, shell syntax,
             duplicates, and empty values are rejected. Must be empty when
-            rpc_selection is auto. An endpoint matching an administrator directory
-            entry with deployment_namespace/name is managed under an exclusive lease
-            and may only be acquired while its existing Deployment has zero desired
-            replicas. Other endpoints remain externally managed. NF never creates
-            Worker Pod templates. The upstream RPC protocol is unauthenticated and
-            unencrypted, so use a trusted private network.
+            rpc_selection is auto. In selected mode every endpoint must match an
+            enabled administrator directory entry with node metadata, and at most
+            one selected Worker may be placed on each node. Any endpoint matching a
+            managed directory entry is leased exclusively and may only be acquired
+            while its existing Deployment has zero desired replicas. Unbound
+            endpoints remain externally managed. NF never creates Worker Pod
+            templates. The upstream RPC protocol is unauthenticated and unencrypted,
+            so use a trusted private network.
           items: { type: string, example: worker-a.lan:50052 }
         rpc_selection:
           type: string
-          enum: [manual, auto]
+          enum: [manual, selected, auto]
           default: manual
           description: >-
-            GGUF/llama.cpp Worker selection mode. manual requires rpc_servers.
-            auto chooses one currently unleased NF-managed Worker from the enabled
-            administrator directory (deployment binding present and namespace in
-            serving.rpc_worker_namespaces), requires rpc_servers to be empty, and
-            returns 409 when no managed Worker is free. Ignored for non-GGUF
-            runtimes unless set to a non-manual value, which returns 400.
+            GGUF/llama.cpp Worker selection mode. manual requires rpc_servers and
+            accepts managed or external endpoints. selected requires rpc_servers
+            listing one or more currently unleased enabled NF-managed Workers with
+            node metadata, one per node. auto chooses one currently unleased
+            NF-managed Worker from the enabled administrator directory (deployment
+            binding present and namespace in serving.rpc_worker_namespaces),
+            requires rpc_servers to be empty, and returns 409 when no managed Worker
+            is free. Ignored for non-GGUF runtimes unless set to a non-manual value,
+            which returns 400.
         rpc_worker_nodes:
           type: array
           maxItems: 16
           description: >-
             Optional node filter for rpc_selection=auto: only enabled managed
             Workers whose directory node metadata is listed are eligible. Rejected
-            in manual mode and for non-GGUF runtimes. Empty considers every
-            enabled managed Worker.
+            in manual/selected modes and for non-GGUF runtimes. Empty considers
+            every enabled managed Worker.
           items: { type: string, example: amd-9060xt }
         domain:
           type: string
@@ -2730,7 +2741,30 @@ components:
                     gpu_model: { type: string, example: NVIDIA RTX 3060 }
         rpc_workers:
           type: array
-          items: { $ref: '#/components/schemas/RpcWorkerDirectoryEntry' }
+          items: { $ref: '#/components/schemas/ComputeRpcWorker' }
+
+    ComputeRpcWorker:
+      description: >-
+        Administrator RPC directory entry enriched with live deploy-selector
+        availability. managed/enabled/in_use/available are computed by the
+        compute-resources response and are never accepted by settings writes.
+      allOf:
+        - $ref: '#/components/schemas/RpcWorkerDirectoryEntry'
+        - type: object
+          required: [managed, enabled, in_use, available]
+          properties:
+            managed:
+              type: boolean
+              description: True when the entry has an existing Deployment binding NF may scale
+            enabled:
+              type: boolean
+              description: True when the managed Deployment namespace is allowed by serving.rpc_worker_namespaces
+            in_use:
+              type: boolean
+              description: True when an exclusive rpc_worker_leases row exists for this endpoint
+            available:
+              type: boolean
+              description: True when the Worker is managed, enabled, and not currently leased
 
     ModelNfsRootAdmin:
       type: object

@@ -729,6 +729,149 @@ def test_auto_selection_chooses_free_managed_worker_and_enqueues(
     assert lease.owner_task_id == response["task_id"]
 
 
+def test_selected_mode_leases_multiple_managed_workers_on_distinct_nodes(
+    db, monkeypatch,
+) -> None:
+    """Explicit managed selection reserves every selected Worker atomically."""
+    second_binding = {
+        "deployment_namespace": "llm-serving",
+        "deployment_name": "rpc-b",
+        "service": "rpc-b",
+    }
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    svc = _deploy_service_ok(db, [
+        {"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"},
+        {"endpoint": _OTHER_ENDPOINT, **second_binding, "node": "nuc"},
+    ])
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc",
+        gpu="cpu",
+        rpc_selection="selected",
+        rpc_servers=[_ENDPOINT, _OTHER_ENDPOINT],
+    )
+
+    response = asyncio.run(deploy_model_version(
+        "demo", "v1", request, SimpleNamespace(headers={}), svc,
+        tenant_scope="default",
+    ))
+
+    task = db.get(AsyncTask, response["task_id"])
+    assert task is not None
+    assert task.params["rpc_servers"] == [_ENDPOINT, _OTHER_ENDPOINT]
+    assert task.params["rpc_selection"] == "selected"
+    for endpoint in (_ENDPOINT, _OTHER_ENDPOINT):
+        lease = db.get(RpcWorkerLease, endpoint)
+        assert lease is not None
+        assert lease.owner_task_id == response["task_id"]
+
+
+def test_selected_mode_rejects_invalid_managed_selection_before_enqueue(
+    db, monkeypatch,
+) -> None:
+    """Selected mode validates directory membership, node metadata, and hosts."""
+    second_binding = {
+        "deployment_namespace": "llm-serving",
+        "deployment_name": "rpc-b",
+        "service": "rpc-b",
+    }
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    cases = (
+        (
+            [{"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"}],
+            DeployRequest(
+                runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_selection="selected", rpc_servers=["external.lan:50052"],
+            ),
+            "unmanaged",
+        ),
+        (
+            [{"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"}],
+            DeployRequest(
+                runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_selection="selected", rpc_servers=[_ENDPOINT],
+                rpc_worker_nodes=["amd-9060xt"],
+            ),
+            "only when rpc_selection is auto",
+        ),
+        (
+            [{"endpoint": _ENDPOINT, **_BINDING}],
+            DeployRequest(
+                runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_selection="selected", rpc_servers=[_ENDPOINT],
+            ),
+            "node metadata",
+        ),
+        (
+            [
+                {"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"},
+                {"endpoint": _OTHER_ENDPOINT, **second_binding, "node": "amd-9060xt"},
+            ],
+            DeployRequest(
+                runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_selection="selected",
+                rpc_servers=[_ENDPOINT, _OTHER_ENDPOINT],
+            ),
+            "at most one RPC Worker per node",
+        ),
+    )
+    for workers, request, message in cases:
+        svc = _deploy_service_ok(db, workers)
+        with pytest.raises(Exception) as excinfo:
+            asyncio.run(deploy_model_version(
+                "demo", "v1", request, SimpleNamespace(headers={}), svc,
+                tenant_scope="default",
+            ))
+        assert message in str(getattr(excinfo.value, "detail", excinfo.value))
+    assert db.scalar(select(AsyncTask).where(AsyncTask.type == "model_deploy")) is None
+
+
+def test_selected_mode_rejects_disabled_namespace_and_busy_worker(
+    db, monkeypatch,
+) -> None:
+    """Disabled namespaces return 400; leased Workers return 409 before enqueue."""
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", [],
+    )
+    _patch_presence(monkeypatch, False)
+    svc = _deploy_service_ok(db, [{
+        "endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt",
+    }])
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+        rpc_selection="selected", rpc_servers=[_ENDPOINT],
+    )
+    with pytest.raises(Exception) as excinfo:
+        asyncio.run(deploy_model_version(
+            "demo", "v1", request, SimpleNamespace(headers={}), svc,
+            tenant_scope="default",
+        ))
+    assert "serving.rpc_worker_namespaces" in str(
+        getattr(excinfo.value, "detail", excinfo.value)
+    )
+
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _reserve(db, "task-existing")
+    svc = _deploy_service_ok(db, [{
+        "endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt",
+    }])
+    with pytest.raises(Exception) as busy:
+        asyncio.run(deploy_model_version(
+            "demo", "v1", request, SimpleNamespace(headers={}), svc,
+            tenant_scope="default",
+        ))
+    assert getattr(busy.value, "status_code", None) == 409
+    assert "already in use" in str(busy.value.detail)
+    assert db.scalar(select(AsyncTask).where(AsyncTask.type == "model_deploy")) is None
+
+
 def test_auto_selection_leaves_predictor_scheduler_placed_by_default(
     db, monkeypatch,
 ) -> None:
