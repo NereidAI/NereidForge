@@ -40,6 +40,7 @@ import { formatBytes, formatDateTime } from '../utils/format';
 import {
   buildServingDeployOptions,
   defaultRpcSelectionForWorkers,
+  normalizeLlamaCppOptions,
   runtimeLabelForMode,
   servingModeForArtifact,
 } from '../utils/serving';
@@ -670,6 +671,11 @@ const Models: React.FC = () => {
 
   const handleDeploy = async (modelId: string, version: string) => {
     deployForm.resetFields();
+    const previousOptions = versions.find(item => item.version === version)
+      ?.metadata?.llama_cpp_options;
+    deployForm.setFieldValue(
+      'llama_cpp_options', normalizeLlamaCppOptions(previousOptions),
+    );
     setDeployTarget({ modelId, version });
     // Load cluster compute resources (select based on available hardware)
     try {

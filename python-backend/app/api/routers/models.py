@@ -56,10 +56,14 @@ from app.services.models import (
     _json_safe_int64,
 )
 from app.services.serving import (
+    LlamaCppCacheType,
+    LlamaCppFlashAttn,
+    LlamaCppSpecType,
     RUNTIME_LLAMA_CPP_RPC,
     RUNTIME_VLLM,
     is_llama_cpp_runtime,
     is_vllm_runtime,
+    normalize_llama_cpp_options,
     normalize_node_name,
     normalize_rpc_endpoints,
 )
@@ -356,6 +360,70 @@ _PUBLICATION_RESPONSES = {
 }
 
 
+class LlamaCppDeployOptions(BaseModel):
+    """Validated optional llama.cpp predictor performance settings.
+
+    These fields map only to fixed upstream flags. RPC endpoints, model path,
+    layer count, split mode, and other topology/security settings remain owned
+    by NF and cannot be overridden by request text.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    parallel: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=16,
+        description="Number of server slots; maps to llama.cpp --parallel.",
+    )
+    threads: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=64,
+        description="CPU generation threads; maps to llama.cpp --threads.",
+    )
+    ubatch_size: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=2048,
+        description=(
+            "Physical prompt/checkpoint batch size; maps to --ubatch-size. "
+            "Larger values can improve prompt throughput but use more memory."
+        ),
+    )
+    cache_type_k: Optional[LlamaCppCacheType] = Field(
+        default=None,
+        description="K-cache quantization; maps to --cache-type-k.",
+    )
+    cache_type_v: Optional[LlamaCppCacheType] = Field(
+        default=None,
+        description=(
+            "V-cache quantization; maps to --cache-type-v. Lower precision "
+            "can reduce KV memory but may degrade quality or backend support."
+        ),
+    )
+    flash_attn: Optional[LlamaCppFlashAttn] = Field(
+        default=None,
+        description="Flash Attention mode; maps to --flash-attn auto|on|off.",
+    )
+    spec_type: Optional[LlamaCppSpecType] = Field(
+        default=None,
+        description=(
+            "Speculative decoding strategy. draft-mtp requires a GGUF with "
+            "usable MTP/nextn tensors; ngram modes reuse prompt text."
+        ),
+    )
+    spec_draft_n_max: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=16,
+        description=(
+            "Maximum drafted tokens for draft-mtp; maps to "
+            "--spec-draft-n-max and requires spec_type=draft-mtp."
+        ),
+    )
+
+
 class DeployRequest(BaseModel):
     """Deploy model version request body."""
     target: Optional[str] = "cpu"
@@ -418,6 +486,13 @@ class DeployRequest(BaseModel):
         default=None,
         ge=1,
         description="Optional maximum context length: vLLM --max-model-len or llama.cpp --ctx-size.",
+    )
+    llama_cpp_options: Optional[LlamaCppDeployOptions] = Field(
+        default=None,
+        description=(
+            "Optional structured llama.cpp performance flags; accepted only "
+            "for GGUF/llama.cpp RPC and rejected for every other runtime."
+        ),
     )
     rpc_servers: list[str] = Field(
         default_factory=list,
@@ -1764,6 +1839,7 @@ async def deploy_model_version(
 
     warnings: list[str] = []
     rpc_servers: list[str] = []
+    llama_cpp_options: dict[str, Any] = {}
     node = ""
     nodes: list[str] = []
     requested_domain = (req.domain or "").strip()
@@ -1822,6 +1898,10 @@ async def deploy_model_version(
             requested_domain = validate_serving_domain(requested_domain)
         if req.tensor_parallel_size and req.tensor_parallel_size > req.gpu_count:
             raise ValueError("tensor_parallel_size cannot exceed gpu_count")
+        if artifact_fmt != FORMAT_GGUF and req.llama_cpp_options is not None:
+            raise ValueError(
+                "llama_cpp_options apply only to the llama.cpp RPC runtime"
+            )
         if artifact_fmt == FORMAT_HUGGINGFACE:
             from app.services.accelerators import normalize_vendor
 
@@ -1843,6 +1923,11 @@ async def deploy_model_version(
                 raise ValueError("the llama.cpp RPC main predictor does not request GPUs")
             if req.tensor_parallel_size is not None:
                 raise ValueError("tensor_parallel_size applies only to single-node vLLM")
+            raw_llama_options = (
+                req.llama_cpp_options.model_dump(exclude_none=True)
+                if req.llama_cpp_options is not None else None
+            )
+            llama_cpp_options = normalize_llama_cpp_options(raw_llama_options)
             rpc_selection = (req.rpc_selection or "manual").strip().lower()
             if rpc_selection not in {"manual", "selected", "auto"}:
                 raise ValueError(
@@ -2128,6 +2213,7 @@ async def deploy_model_version(
         "memory_request": (req.memory_request or "").strip(),
         "tensor_parallel_size": req.tensor_parallel_size,
         "max_model_len": req.max_model_len,
+        "llama_cpp_options": llama_cpp_options,
         "rpc_servers": rpc_servers,
         "rpc_selection": (
             (req.rpc_selection or "manual").strip().lower()
@@ -2177,7 +2263,10 @@ async def deploy_model_version(
     )
     svc.db.add(task)
     try:
-        svc.model.mark_deploying(tenant, m["id"], version, is_name, runtime_type, domain, task_id)
+        svc.model.mark_deploying(
+            tenant, m["id"], version, is_name, runtime_type, domain, task_id,
+            llama_cpp_options=llama_cpp_options,
+        )
         svc.db.commit()
     except IntegrityError as exc:
         svc.db.rollback()

@@ -15,11 +15,14 @@
  */
 
 import React, { useEffect } from 'react';
-import { Alert, AutoComplete, Col, Form, Input, InputNumber, Modal, Radio, Row, Select } from 'antd';
+import { Alert, AutoComplete, Col, Collapse, Form, Input, InputNumber, Modal, Radio, Row, Select } from 'antd';
 import { useTranslation } from 'react-i18next';
 import type { ComputeResource, RpcWorkerDirectoryEntry } from '@api/endpoints';
 import { formatBytes } from '../utils/format';
 import {
+  LLAMA_CPP_CACHE_TYPES,
+  LLAMA_CPP_FLASH_ATTN_MODES,
+  LLAMA_CPP_SPEC_TYPES,
   ServingMode,
   defaultRpcSelectionForWorkers,
   isEnabledManagedRpcWorker,
@@ -86,6 +89,9 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
   const hasManagedRpcWorker = selectableManagedRpcWorkers.length > 0;
   const defaultRpcSelection = defaultRpcSelectionForWorkers(rpcWorkers);
   const rpcSelection = Form.useWatch('rpc_selection', form) || defaultRpcSelection;
+  const llamaSpecType = Form.useWatch(
+    ['llama_cpp_options', 'spec_type'], form,
+  );
   const rpcServerValues = Form.useWatch('rpc_servers', form);
   const selectedRpcServers = Array.isArray(rpcServerValues)
     ? rpcServerValues.map(item => String(item ?? '').trim()).filter(Boolean)
@@ -157,6 +163,15 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
       : placementMode === 'colocate'
         ? t('pages.models.placementColocateHint')
         : t('pages.models.predictorPlacementHint');
+  const llamaIntegerRules = (minimum: number, maximum: number) => [{
+    type: 'integer' as const,
+    min: minimum,
+    max: maximum,
+    message: t('pages.models.llamaOptionIntegerError', { minimum, maximum }),
+  }];
+  const enumOptions = (values: readonly string[], labels: Record<string, string>) => (
+    values.map(value => ({ value, label: labels[value] || value }))
+  );
 
   useEffect(() => {
     if (!isLlm) {
@@ -169,6 +184,7 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
       form.setFieldValue('rpc_servers', undefined);
       form.setFieldValue('rpc_selection', undefined);
       form.setFieldValue('rpc_worker_nodes', undefined);
+      form.setFieldValue('llama_cpp_options', undefined);
       form.setFieldValue('colocate_predictor', false);
     }
     if (!supportsPlacement) {
@@ -389,6 +405,168 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
         >
           <InputNumber min={1} precision={0} style={{ width: '100%' }} />
         </Form.Item>
+      )}
+      {isLlamaRpc && (
+        <Collapse
+          ghost
+          style={{ marginBottom: 16 }}
+          items={[{
+            key: 'llama-performance',
+            label: t('pages.models.llamaAdvancedPerformance'),
+            children: (
+              <>
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 16 }}
+                  message={t('pages.models.llamaAdvancedHint')}
+                />
+                <Row gutter={16}>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['llama_cpp_options', 'parallel']}
+                      label={t('pages.models.llamaParallel')}
+                      extra={t('pages.models.llamaParallelHint')}
+                      rules={llamaIntegerRules(1, 16)}
+                    >
+                      <InputNumber
+                        min={1}
+                        max={16}
+                        precision={0}
+                        style={{ width: '100%' }}
+                        placeholder={t('pages.models.llamaRuntimeDefault')}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['llama_cpp_options', 'threads']}
+                      label={t('pages.models.llamaThreads')}
+                      extra={t('pages.models.llamaThreadsHint')}
+                      rules={llamaIntegerRules(1, 64)}
+                    >
+                      <InputNumber
+                        min={1}
+                        max={64}
+                        precision={0}
+                        style={{ width: '100%' }}
+                        placeholder={t('pages.models.llamaRuntimeDefault')}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['llama_cpp_options', 'ubatch_size']}
+                      label={t('pages.models.llamaUbatch')}
+                      extra={t('pages.models.llamaUbatchHint')}
+                      rules={llamaIntegerRules(1, 2048)}
+                    >
+                      <InputNumber
+                        min={1}
+                        max={2048}
+                        precision={0}
+                        style={{ width: '100%' }}
+                        placeholder="512"
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['llama_cpp_options', 'flash_attn']}
+                      label={t('pages.models.llamaFlashAttn')}
+                      extra={t('pages.models.llamaFlashAttnHint')}
+                    >
+                      <Select
+                        allowClear
+                        placeholder={t('pages.models.llamaRuntimeDefault')}
+                        options={enumOptions(LLAMA_CPP_FLASH_ATTN_MODES, {
+                          auto: t('pages.models.llamaFlashAuto'),
+                          on: t('pages.models.llamaFlashOn'),
+                          off: t('pages.models.llamaFlashOff'),
+                        })}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['llama_cpp_options', 'cache_type_k']}
+                      label={t('pages.models.llamaCacheK')}
+                      extra={t('pages.models.llamaCacheKHint')}
+                    >
+                      <Select
+                        allowClear
+                        placeholder="F16"
+                        options={LLAMA_CPP_CACHE_TYPES.map(value => ({
+                          value, label: value.toUpperCase(),
+                        }))}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['llama_cpp_options', 'cache_type_v']}
+                      label={t('pages.models.llamaCacheV')}
+                      extra={t('pages.models.llamaCacheVHint')}
+                    >
+                      <Select
+                        allowClear
+                        placeholder="F16"
+                        options={LLAMA_CPP_CACHE_TYPES.map(value => ({
+                          value, label: value.toUpperCase(),
+                        }))}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['llama_cpp_options', 'spec_type']}
+                      label={t('pages.models.llamaSpecType')}
+                      extra={t('pages.models.llamaSpecTypeHint')}
+                    >
+                      <Select
+                        allowClear
+                        placeholder={t('pages.models.llamaSpecDisabled')}
+                        onChange={(value) => {
+                          if (value !== 'draft-mtp') {
+                            form.setFieldValue(
+                              ['llama_cpp_options', 'spec_draft_n_max'], undefined,
+                            );
+                          }
+                        }}
+                        options={enumOptions(LLAMA_CPP_SPEC_TYPES, {
+                          none: t('pages.models.llamaSpecNone'),
+                          'draft-mtp': t('pages.models.llamaSpecMtp'),
+                          'ngram-simple': t('pages.models.llamaSpecNgramSimple'),
+                          'ngram-map-k': t('pages.models.llamaSpecNgramMapK'),
+                          'ngram-map-k4v': t('pages.models.llamaSpecNgramMapK4v'),
+                          'ngram-mod': t('pages.models.llamaSpecNgramMod'),
+                        })}
+                      />
+                    </Form.Item>
+                  </Col>
+                  {llamaSpecType === 'draft-mtp' && (
+                    <Col xs={24} sm={12}>
+                      <Form.Item
+                        name={['llama_cpp_options', 'spec_draft_n_max']}
+                        label={t('pages.models.llamaSpecDraftNMax')}
+                        extra={t('pages.models.llamaSpecDraftNMaxHint')}
+                        rules={llamaIntegerRules(1, 16)}
+                      >
+                        <InputNumber
+                          min={1}
+                          max={16}
+                          precision={0}
+                          style={{ width: '100%' }}
+                          placeholder="3"
+                        />
+                      </Form.Item>
+                    </Col>
+                  )}
+                </Row>
+              </>
+            ),
+          }]}
+        />
       )}
       {isLlamaRpc && (
         <Form.Item

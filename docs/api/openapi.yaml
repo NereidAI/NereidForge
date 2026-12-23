@@ -1524,6 +1524,7 @@ paths:
             Version has no deployable artifact, registration/download-only artifact,
             NFS root without a serving PVC mapping, incompatible runtime or vendor,
             invalid domain/resource quantity, impossible tensor-parallel layout,
+            invalid llama_cpp_options or MTP draft-length dependency,
             invalid node/nodes/colocate_predictor/rpc_worker_nodes placement,
             invalid rpc_selection, selected RPC mode with unmanaged/disabled/
             node-less/duplicate-node Workers, or automatic RPC selection with no
@@ -2292,6 +2293,57 @@ components:
         page_size: { type: integer, minimum: 1 }
         total_pages: { type: integer, minimum: 0 }
 
+    LlamaCppDeployOptions:
+      type: object
+      additionalProperties: false
+      description: >-
+        Optional validated llama.cpp predictor launch settings. Omitted fields
+        retain runtime/model defaults. These flags do not guarantee that a
+        particular GGUF, backend, KV layout, or VRAM/RAM configuration will
+        start. NF continues to own the model path, RPC endpoints, GPU-layer
+        count, and split mode. spec_draft_n_max requires spec_type=draft-mtp.
+      properties:
+        parallel:
+          type: integer
+          minimum: 1
+          maximum: 16
+          description: Number of server slots; maps to --parallel.
+        threads:
+          type: integer
+          minimum: 1
+          maximum: 64
+          description: CPU generation threads; maps to --threads.
+        ubatch_size:
+          type: integer
+          minimum: 1
+          maximum: 2048
+          description: Physical prompt/checkpoint batch size; maps to --ubatch-size.
+        cache_type_k:
+          type: string
+          enum: [f16, q8_0, q4_0]
+          description: K-cache quantization; maps to --cache-type-k.
+        cache_type_v:
+          type: string
+          enum: [f16, q8_0, q4_0]
+          description: V-cache quantization; maps to --cache-type-v.
+        flash_attn:
+          type: string
+          enum: [auto, "on", "off"]
+          description: Flash Attention mode; maps to --flash-attn.
+        spec_type:
+          type: string
+          enum: [none, draft-mtp, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod]
+          description: >-
+            Speculative decoding strategy. draft-mtp requires usable MTP/nextn
+            tensors in the exact GGUF; ngram modes use prompt-text matches.
+        spec_draft_n_max:
+          type: integer
+          minimum: 1
+          maximum: 16
+          description: >-
+            Maximum drafted tokens for draft-mtp; maps to
+            --spec-draft-n-max and is rejected for other spec_type values.
+
     DeployModelVersionRequest:
       type: object
       description: >-
@@ -2310,12 +2362,15 @@ components:
         optional node/nodes constrain the CPU-only predictor to ready,
         schedulable nodes. colocate_predictor is an explicit opt-in llama.cpp RPC
         policy that derives node from the selected managed Worker(s) directory
-        metadata and is mutually exclusive with node/nodes. vLLM and llama.cpp
-        use CPU default 8; memory defaults are 32Gi for vLLM and 16Gi for the
-        CPU-only llama.cpp RPC predictor so it can co-locate on a 32GiB Worker
-        host. Other runtimes retain gpu_count=1, reject node/nodes for CPU
-        placement, tensor_parallel_size/max_model_len/rpc_servers, and use
-        CPU/memory defaults 1 and 2Gi.
+        metadata and is mutually exclusive with node/nodes. Structured
+        llama_cpp_options may tune slots, CPU threads, physical batch size,
+        K/V cache types, Flash Attention, and speculative decoding for GGUF
+        only; free-form arguments are not accepted. vLLM and llama.cpp use CPU
+        default 8; memory defaults are 32Gi for vLLM and 16Gi for the CPU-only
+        llama.cpp RPC predictor so it can co-locate on a 32GiB Worker host.
+        Other runtimes retain gpu_count=1, reject node/nodes for CPU placement,
+        tensor_parallel_size/max_model_len/llama_cpp_options/rpc_servers, and
+        use CPU/memory defaults 1 and 2Gi.
       properties:
         target: { type: string, default: cpu, description: Deployment flavor; not the accelerator vendor }
         runtime: { type: string, description: Alias for runtime_type }
@@ -2390,6 +2445,8 @@ components:
             Optional context length in tokens: vLLM --max-model-len or llama.cpp
             --ctx-size; not a VRAM/RAM-fit guarantee and rejected for other runtimes.
           example: 32768
+        llama_cpp_options:
+          $ref: '#/components/schemas/LlamaCppDeployOptions'
         rpc_servers:
           type: array
           maxItems: 16

@@ -792,7 +792,7 @@ class _NfsRouteModel:
         """Return the configured NFS version for deployment."""
         return self.version
 
-    def mark_deploying(self, *args) -> None:
+    def mark_deploying(self, *args, **kwargs) -> None:
         """Capture the lifecycle call without a database."""
         self.deploying = args
 

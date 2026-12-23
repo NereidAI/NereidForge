@@ -22,6 +22,33 @@ export const VLLM_RUNTIME_LABEL = 'kserve-vllm';
 /** LLAMA_RPC_RUNTIME_LABEL is the API label for GGUF llama.cpp RPC serving. */
 export const LLAMA_RPC_RUNTIME_LABEL = 'kserve-llama-cpp-rpc';
 
+/** LlamaCppCacheType lists the K/V cache choices exposed by the deploy form. */
+export type LlamaCppCacheType = 'f16' | 'q8_0' | 'q4_0';
+
+/** LlamaCppFlashAttn is the upstream tri-state Flash Attention policy. */
+export type LlamaCppFlashAttn = 'auto' | 'on' | 'off';
+
+/** LlamaCppSpecType lists the supported MTP and ngram decode strategies. */
+export type LlamaCppSpecType =
+  | 'none'
+  | 'draft-mtp'
+  | 'ngram-simple'
+  | 'ngram-map-k'
+  | 'ngram-map-k4v'
+  | 'ngram-mod';
+
+/** LlamaCppDeployValues contains optional structured llama.cpp launch flags. */
+export interface LlamaCppDeployValues {
+  parallel?: number;
+  threads?: number;
+  ubatch_size?: number;
+  cache_type_k?: LlamaCppCacheType;
+  cache_type_v?: LlamaCppCacheType;
+  flash_attn?: LlamaCppFlashAttn;
+  spec_type?: LlamaCppSpecType;
+  spec_draft_n_max?: number;
+}
+
 /**
  * servingModeForArtifact classifies a version from its validated metadata.
  * Extension fallbacks support older registry rows that predate artifact
@@ -87,6 +114,7 @@ export interface ServingDeployValues {
   memory_request?: string;
   tensor_parallel_size?: number;
   max_model_len?: number;
+  llama_cpp_options?: LlamaCppDeployValues;
   rpc_servers?: unknown;
   rpc_selection?: unknown;
   rpc_worker_nodes?: unknown;
@@ -103,6 +131,7 @@ export interface ServingDeployOptions {
   memory_request?: string;
   tensor_parallel_size?: number;
   max_model_len?: number;
+  llama_cpp_options?: LlamaCppDeployValues;
   rpc_servers: string[];
   rpc_selection?: 'auto' | 'manual' | 'selected';
   rpc_worker_nodes?: string[];
@@ -233,6 +262,62 @@ export const buildEndpointLinks = (
   return serviceUrl?.trim() ? [{ kind: 'service', url: serviceUrl.trim() }] : [];
 };
 
+/** LLAMA_CPP_CACHE_TYPES is the K/V cache whitelist shared by form validation. */
+export const LLAMA_CPP_CACHE_TYPES: readonly LlamaCppCacheType[] = ['f16', 'q8_0', 'q4_0'];
+
+/** LLAMA_CPP_FLASH_ATTN_MODES is the Flash Attention whitelist. */
+export const LLAMA_CPP_FLASH_ATTN_MODES: readonly LlamaCppFlashAttn[] = ['auto', 'on', 'off'];
+
+/** LLAMA_CPP_SPEC_TYPES is the speculative-decoding whitelist. */
+export const LLAMA_CPP_SPEC_TYPES: readonly LlamaCppSpecType[] = [
+  'none', 'draft-mtp', 'ngram-simple', 'ngram-map-k', 'ngram-map-k4v', 'ngram-mod',
+];
+
+const LLAMA_CPP_INT_KEYS = [
+  'parallel', 'threads', 'ubatch_size', 'spec_draft_n_max',
+] as const;
+const LLAMA_CPP_ENUM_KEYS = [
+  'cache_type_k', 'cache_type_v', 'flash_attn', 'spec_type',
+] as const;
+
+/**
+ * normalizeLlamaCppOptions extracts only known structured values from form
+ * state or version metadata. Unknown keys cannot become launch arguments, and
+ * the MTP draft length is omitted unless MTP drafting is selected.
+ */
+export const normalizeLlamaCppOptions = (value: unknown): LlamaCppDeployValues => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const raw = value as Record<string, unknown>;
+  const normalized: LlamaCppDeployValues = {};
+  for (const key of LLAMA_CPP_INT_KEYS) {
+    const candidate = raw[key];
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+      normalized[key] = candidate;
+    }
+  }
+  for (const key of LLAMA_CPP_ENUM_KEYS) {
+    const candidate = raw[key];
+    if (typeof candidate !== 'string') continue;
+    if (key === 'cache_type_k'
+        && LLAMA_CPP_CACHE_TYPES.includes(candidate as LlamaCppCacheType)) {
+      normalized.cache_type_k = candidate as LlamaCppCacheType;
+    } else if (key === 'cache_type_v'
+        && LLAMA_CPP_CACHE_TYPES.includes(candidate as LlamaCppCacheType)) {
+      normalized.cache_type_v = candidate as LlamaCppCacheType;
+    } else if (key === 'flash_attn'
+        && LLAMA_CPP_FLASH_ATTN_MODES.includes(candidate as LlamaCppFlashAttn)) {
+      normalized.flash_attn = candidate as LlamaCppFlashAttn;
+    } else if (key === 'spec_type'
+        && LLAMA_CPP_SPEC_TYPES.includes(candidate as LlamaCppSpecType)) {
+      normalized.spec_type = candidate as LlamaCppSpecType;
+    }
+  }
+  if (normalized.spec_type !== 'draft-mtp') {
+    delete normalized.spec_draft_n_max;
+  }
+  return normalized;
+};
+
 /**
  * buildServingDeployOptions enforces artifact-family invariants at the single
  * UI-to-API boundary: vLLM is NVIDIA-only, llama.cpp's predictor is CPU-only
@@ -245,6 +330,9 @@ export const buildServingDeployOptions = (
   const cpuRequest = values.cpu_request?.trim();
   const memoryRequest = values.memory_request?.trim();
   const maxModelLen = mode !== 'vision' ? values.max_model_len : undefined;
+  const llamaCppOptions = mode === 'llama-rpc'
+    ? normalizeLlamaCppOptions(values.llama_cpp_options)
+    : {};
   const requestedRpcSelection = String(values.rpc_selection ?? 'manual');
   const rpcSelection: 'auto' | 'manual' | 'selected' = (
     requestedRpcSelection === 'auto'
@@ -278,6 +366,9 @@ export const buildServingDeployOptions = (
       ? { tensor_parallel_size: values.tensor_parallel_size }
       : {}),
     ...(maxModelLen !== undefined ? { max_model_len: maxModelLen } : {}),
+    ...(mode === 'llama-rpc' && Object.keys(llamaCppOptions).length
+      ? { llama_cpp_options: llamaCppOptions }
+      : {}),
     ...(mode === 'llama-rpc' ? { rpc_selection: rpcSelection } : {}),
     ...(rpcWorkerNodes.length ? { rpc_worker_nodes: rpcWorkerNodes } : {}),
     rpc_servers: mode === 'llama-rpc' && rpcSelection !== 'auto'
