@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from typing import Any, Literal, get_args
 
 from app.core.util import normalize_k8s_label
 
@@ -33,6 +34,85 @@ _HOST_PORT = re.compile(
     r"(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):(?P<port>[0-9]{1,5})"
 )
 _BRACKET_IPV6_PORT = re.compile(r"\[(?P<host>[0-9A-Fa-f:.]+)]:(?P<port>[0-9]{1,5})")
+
+# LlamaCppCacheType is the supported K/V-cache quantization whitelist.
+LlamaCppCacheType = Literal["f16", "q8_0", "q4_0"]
+# LlamaCppFlashAttn is the upstream tri-state Flash Attention policy.
+LlamaCppFlashAttn = Literal["auto", "on", "off"]
+# LlamaCppSpecType covers the validated MTP and built-in ngram candidates.
+LlamaCppSpecType = Literal[
+    "none",
+    "draft-mtp",
+    "ngram-simple",
+    "ngram-map-k",
+    "ngram-map-k4v",
+    "ngram-mod",
+]
+
+_LLAMA_CPP_CACHE_TYPES = frozenset(get_args(LlamaCppCacheType))
+_LLAMA_CPP_FLASH_ATTN = frozenset(get_args(LlamaCppFlashAttn))
+_LLAMA_CPP_SPEC_TYPES = frozenset(get_args(LlamaCppSpecType))
+_LLAMA_CPP_INT_OPTIONS: dict[str, tuple[int, int]] = {
+    "parallel": (1, 16),
+    "threads": (1, 64),
+    "ubatch_size": (1, 2048),
+    "spec_draft_n_max": (1, 16),
+}
+
+
+def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Validate and canonicalize customer-selected llama.cpp performance flags.
+
+    Only the structured whitelist accepted by the deploy API may reach the
+    predictor command. Numbers and enum tokens are returned unchanged in their
+    canonical form so manifest construction never interpolates free-form text.
+    An empty mapping means upstream/runtime defaults. ``spec_draft_n_max`` is
+    valid only with ``draft-mtp``; ngram selectors use their built-in sizing.
+    """
+    if not values:
+        return {}
+    allowed = set(_LLAMA_CPP_INT_OPTIONS) | {
+        "cache_type_k", "cache_type_v", "flash_attn", "spec_type",
+    }
+    unknown = sorted(set(values) - allowed)
+    if unknown:
+        raise ValueError("unsupported llama.cpp options: " + ", ".join(unknown))
+
+    normalized: dict[str, Any] = {}
+    for key, (minimum, maximum) in _LLAMA_CPP_INT_OPTIONS.items():
+        if key not in values or values[key] is None:
+            continue
+        raw = values[key]
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError(f"llama.cpp option {key} must be an integer")
+        if not minimum <= raw <= maximum:
+            raise ValueError(
+                f"llama.cpp option {key} must be between {minimum} and {maximum}"
+            )
+        normalized[key] = raw
+
+    enum_options = {
+        "cache_type_k": _LLAMA_CPP_CACHE_TYPES,
+        "cache_type_v": _LLAMA_CPP_CACHE_TYPES,
+        "flash_attn": _LLAMA_CPP_FLASH_ATTN,
+        "spec_type": _LLAMA_CPP_SPEC_TYPES,
+    }
+    for key, choices in enum_options.items():
+        if key not in values or values[key] is None:
+            continue
+        value = str(values[key]).strip().lower()
+        if value not in choices:
+            raise ValueError(
+                f"llama.cpp option {key} must be one of: "
+                + ", ".join(sorted(choices))
+            )
+        normalized[key] = value
+
+    if "spec_draft_n_max" in normalized and normalized.get("spec_type") != "draft-mtp":
+        raise ValueError(
+            "spec_draft_n_max applies only when spec_type=draft-mtp"
+        )
+    return normalized
 
 
 def is_vllm_runtime(runtime: str) -> bool:

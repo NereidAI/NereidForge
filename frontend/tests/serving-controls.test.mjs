@@ -159,6 +159,55 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
   assert.equal(Object.hasOwn(cpuVision, 'colocate_predictor'), false);
 });
 
+test('llama.cpp advanced options are whitelisted and only sent for GGUF', () => {
+  const { normalizeLlamaCppOptions, buildServingDeployOptions } = loadServingUtils();
+
+  assert.deepEqual(normalizeLlamaCppOptions(null), {});
+  assert.deepEqual(normalizeLlamaCppOptions({
+    parallel: 8,
+    threads: 12,
+    ubatch_size: 256,
+    cache_type_k: 'q8_0',
+    cache_type_v: 'q4_0',
+    flash_attn: 'off',
+    spec_type: 'draft-mtp',
+    spec_draft_n_max: 2,
+    unknown: '--rpc evil:50052',
+  }), {
+    parallel: 8,
+    threads: 12,
+    ubatch_size: 256,
+    cache_type_k: 'q8_0',
+    cache_type_v: 'q4_0',
+    flash_attn: 'off',
+    spec_type: 'draft-mtp',
+    spec_draft_n_max: 2,
+  });
+  assert.deepEqual(normalizeLlamaCppOptions({
+    spec_type: 'ngram-simple',
+    spec_draft_n_max: 2,
+  }), { spec_type: 'ngram-simple' });
+  assert.deepEqual(normalizeLlamaCppOptions({
+    cache_type_k: 'q4_0 --evil',
+    flash_attn: 'sometimes',
+  }), {});
+
+  const gguf = buildServingDeployOptions({
+    rpc_servers: ['worker:50052'],
+    llama_cpp_options: { parallel: 8, spec_type: 'draft-mtp', spec_draft_n_max: 2 },
+  }, 'llama-rpc');
+  assert.deepEqual(gguf.llama_cpp_options, {
+    parallel: 8,
+    spec_type: 'draft-mtp',
+    spec_draft_n_max: 2,
+  });
+  const vllm = buildServingDeployOptions({
+    gpu: 'nvidia',
+    llama_cpp_options: { parallel: 8 },
+  }, 'vllm');
+  assert.equal(Object.hasOwn(vllm, 'llama_cpp_options'), false);
+});
+
 test('managed Worker selection defaults and enforces availability and one per node', () => {
   const {
     defaultRpcSelectionForWorkers,

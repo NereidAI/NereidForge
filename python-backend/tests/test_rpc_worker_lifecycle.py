@@ -594,7 +594,7 @@ def _deploy_service(db: Session, marked: list[str]) -> SimpleNamespace:
             }
 
         @staticmethod
-        def mark_deploying(*_args) -> None:
+        def mark_deploying(*_args, **_kwargs) -> None:
             """Record an illegal transition after admission refusal."""
             marked.append("called")
             raise AssertionError("RPC admission failure reached deployment transition")
@@ -692,7 +692,7 @@ def _deploy_service_ok(
         "model_rpc_workers": workers or [{"endpoint": _ENDPOINT, **_BINDING}],
     })
 
-    def _mark_and_commit(*_args) -> None:
+    def _mark_and_commit(*_args, **_kwargs) -> None:
         """Mirror ModelService.mark_deploying's transactional commit."""
         db.commit()
 
@@ -1213,7 +1213,7 @@ def test_deployment_unique_constraint_race_rolls_back_task_enqueue(
     marked: list[str] = []
     svc = _deploy_service(db, marked)
 
-    def _mark_and_commit(*_args) -> None:
+    def _mark_and_commit(*_args, **_kwargs) -> None:
         """Mirror ModelService.mark_deploying's transactional commit."""
         marked.append("called")
         db.commit()

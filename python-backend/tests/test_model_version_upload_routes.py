@@ -93,7 +93,7 @@ class _RouteModel:
         self.hub.append(args)
         return True
 
-    def mark_deploying(self, *_args) -> None:
+    def mark_deploying(self, *_args, **_kwargs) -> None:
         """Record the lifecycle transition without requiring a database row."""
         return None
 
@@ -592,6 +592,14 @@ def test_huggingface_deploy_rejects_invalid_capacity_before_enqueue(monkeypatch)
     assert excessive_tp.status_code == 400
     assert "tensor_parallel_size" in excessive_tp.json()["detail"]
 
+    llama_only = client.post(
+        "/api/v1/models/demo/versions/llm-bad/deploy",
+        json={"gpu": "nvidia", "llama_cpp_options": {"threads": 4}},
+    )
+    assert llama_only.status_code == 400
+    assert "llama_cpp_options" in llama_only.json()["detail"]
+    assert client.app.state.route_db.tasks == []
+
     unsupported_vendor = client.post(
         "/api/v1/models/demo/versions/llm-bad/deploy",
         json={"gpu": "amd"},
@@ -710,6 +718,16 @@ def test_gguf_deploy_enqueues_external_rpc_topology() -> None:
             "cpu_request": "12",
             "memory_request": "48Gi",
             "max_model_len": 16384,
+            "llama_cpp_options": {
+                "parallel": 8,
+                "threads": 12,
+                "ubatch_size": 256,
+                "cache_type_k": "q8_0",
+                "cache_type_v": "q8_0",
+                "flash_attn": "off",
+                "spec_type": "draft-mtp",
+                "spec_draft_n_max": 2,
+            },
             "rpc_servers": ["worker-a.lan:50052", "10.0.0.9:50052"],
         },
     )
@@ -724,8 +742,54 @@ def test_gguf_deploy_enqueues_external_rpc_topology() -> None:
     assert params["primary_file"] == "q4/model-q4.gguf"
     assert params["rpc_servers"] == ["worker-a.lan:50052", "10.0.0.9:50052"]
     assert params["max_model_len"] == 16384
+    assert params["llama_cpp_options"] == {
+        "parallel": 8,
+        "threads": 12,
+        "ubatch_size": 256,
+        "cache_type_k": "q8_0",
+        "cache_type_v": "q8_0",
+        "flash_attn": "off",
+        "spec_type": "draft-mtp",
+        "spec_draft_n_max": 2,
+    }
     assert params["cpu_request"] == "12"
     assert params["memory_request"] == "48Gi"
+
+
+def test_gguf_deploy_rejects_irrelevant_mtp_draft_length() -> None:
+    """A draft length cannot be silently ignored for ngram speculative decoding."""
+    model, _bundle = _gguf_version()
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy",
+        json={
+            "gpu": "cpu",
+            "rpc_servers": ["worker-a.lan:50052"],
+            "llama_cpp_options": {
+                "spec_type": "ngram-simple",
+                "spec_draft_n_max": 2,
+            },
+        },
+    )
+    assert response.status_code == 400
+    assert "spec_draft_n_max" in response.json()["detail"]
+
+    for invalid_options in (
+        {"parallel": 0},
+        {"threads": 65},
+        {"cache_type_k": "q4_0 --evil"},
+        {"unknown_flag": "value"},
+    ):
+        invalid = client.post(
+            "/api/v1/models/demo/versions/gguf-v1/deploy",
+            json={
+                "gpu": "cpu",
+                "rpc_servers": ["worker-a.lan:50052"],
+                "llama_cpp_options": invalid_options,
+            },
+        )
+        assert invalid.status_code == 422, invalid.text
+    assert client.app.state.route_db.tasks == []
 
 
 def test_gguf_deploy_carries_candidate_nodes(monkeypatch) -> None:

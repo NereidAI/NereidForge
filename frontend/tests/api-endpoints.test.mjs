@@ -275,6 +275,16 @@ test('GGUF deploy payload carries RPC endpoints and omits tensor parallelism', a
     cpu_request: '8',
     memory_request: '32Gi',
     max_model_len: 8192,
+    llama_cpp_options: {
+      parallel: 8,
+      threads: 12,
+      ubatch_size: 256,
+      cache_type_k: 'q8_0',
+      cache_type_v: 'q4_0',
+      flash_attn: 'off',
+      spec_type: 'draft-mtp',
+      spec_draft_n_max: 2,
+    },
     rpc_selection: 'manual',
     rpc_servers: ['worker.local:50052', '[2001:db8::10]:50052'],
   });
@@ -286,6 +296,16 @@ test('GGUF deploy payload carries RPC endpoints and omits tensor parallelism', a
   assert.equal(body.cpu_request, '8');
   assert.equal(body.memory_request, '32Gi');
   assert.equal(body.max_model_len, 8192);
+  assert.deepEqual(body.llama_cpp_options, {
+    parallel: 8,
+    threads: 12,
+    ubatch_size: 256,
+    cache_type_k: 'q8_0',
+    cache_type_v: 'q4_0',
+    flash_attn: 'off',
+    spec_type: 'draft-mtp',
+    spec_draft_n_max: 2,
+  });
   assert.equal(body.rpc_selection, 'manual');
   assert.deepEqual(body.rpc_servers, [
     'worker.local:50052',

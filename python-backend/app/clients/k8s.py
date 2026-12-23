@@ -36,6 +36,7 @@ from app.services.serving import (
     is_llama_cpp_runtime,
     is_llm_runtime,
     is_vllm_runtime,
+    normalize_llama_cpp_options,
     normalize_node_name,
     normalize_rpc_endpoints,
     runtime_object_name,
@@ -517,6 +518,9 @@ class InferenceServiceSpec:
     gpu_count: int = 1
     tensor_parallel_size: Optional[int] = None
     max_model_len: Optional[int] = None
+    # Structured llama.cpp performance flags, already validated at the API and
+    # normalized again here for legacy queued tasks and direct manifest callers.
+    llama_cpp_options: dict[str, Any] = field(default_factory=dict)
     cpu_request: str = "1"
     memory_request: str = "2Gi"
     replicas: int = 1
@@ -632,6 +636,12 @@ class K8sService:
             raise ValueError("max_model_len must be at least 1")
         if spec.max_model_len is not None and not is_llm:
             raise ValueError("max_model_len applies only to LLM runtimes")
+        llama_cpp_options = (
+            normalize_llama_cpp_options(spec.llama_cpp_options)
+            if is_llama else {}
+        )
+        if spec.llama_cpp_options and not is_llama:
+            raise ValueError("llama_cpp_options apply only to llama.cpp RPC")
         model_size_bytes = int(spec.model_size_bytes or 0)
         if model_size_bytes < 0:
             raise ValueError("model_size_bytes cannot be negative")
@@ -832,6 +842,25 @@ class K8sService:
                     "NF_RPC_SERVERS": ",".join(rpc_servers),
                     "NF_MAX_MODEL_LEN": str(int(spec.max_model_len or 0)),
                 })
+                # Values come from the strict whitelist above, so direct shell
+                # interpolation cannot introduce additional arguments. Keep
+                # topology controls such as --rpc, -ngl and split-mode owned by
+                # NF rather than exposing a free-form args override.
+                option_flags = (
+                    ("parallel", "--parallel"),
+                    ("threads", "--threads"),
+                    ("ubatch_size", "--ubatch-size"),
+                    ("cache_type_k", "--cache-type-k"),
+                    ("cache_type_v", "--cache-type-v"),
+                    ("flash_attn", "--flash-attn"),
+                    ("spec_type", "--spec-type"),
+                    ("spec_draft_n_max", "--spec-draft-n-max"),
+                )
+                llama_option_args = "".join(
+                    f" {flag} {llama_cpp_options[key]}"
+                    for key, flag in option_flags
+                    if key in llama_cpp_options
+                )
                 # RPC endpoints and the relative filename are passed through
                 # the environment after strict validation, never interpolated
                 # into shell syntax. llama.cpp distributes layers across the
@@ -842,7 +871,9 @@ class K8sService:
                     ' --model "/mnt/models/$NF_MODEL_RELATIVE_PATH"'
                     " --alias model"
                     f" --host 0.0.0.0 --port {serving_port}"
-                    ' --rpc "$NF_RPC_SERVERS" --n-gpu-layers 99\n'
+                    ' --rpc "$NF_RPC_SERVERS" --n-gpu-layers 99'
+                    + llama_option_args
+                    + "\n"
                     'if [ "$NF_MAX_MODEL_LEN" -gt 0 ]; then'
                     ' set -- "$@" --ctx-size "$NF_MAX_MODEL_LEN"; fi\n'
                     'exec "$@"'

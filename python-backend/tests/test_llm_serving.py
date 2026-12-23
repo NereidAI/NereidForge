@@ -424,6 +424,12 @@ def test_gguf_worker_default_memory_fits_a_worker_host(monkeypatch) -> None:
         "node": "amd-9060xt",
         "primary_file": "model.gguf",
         "rpc_servers": ["rpc-a.llm-serving.svc.cluster.local:50052"],
+        "llama_cpp_options": {
+            "parallel": 4,
+            "threads": 12,
+            "spec_type": "draft-mtp",
+            "spec_draft_n_max": 2,
+        },
     }
 
     Worker._deploy_model(worker, types.SimpleNamespace(id="task-gguf-4"), params)
@@ -432,6 +438,7 @@ def test_gguf_worker_default_memory_fits_a_worker_host(monkeypatch) -> None:
     assert spec.node == "amd-9060xt"
     assert spec.cpu_request == "8"
     assert spec.memory_request == "16Gi"
+    assert spec.llama_cpp_options == params["llama_cpp_options"]
 
 
 def test_rpc_endpoint_normalization_accepts_only_literal_host_ports() -> None:
@@ -451,6 +458,37 @@ def test_rpc_endpoint_normalization_accepts_only_literal_host_ports() -> None:
     ):
         with pytest.raises(ValueError):
             normalize_rpc_endpoints([bad])
+
+
+def test_llama_cpp_option_whitelist_rejects_unsafe_or_ignored_values() -> None:
+    """Structured options cannot smuggle CLI text or unrelated draft lengths."""
+    from app.services.serving import normalize_llama_cpp_options
+
+    assert normalize_llama_cpp_options(None) == {}
+    assert normalize_llama_cpp_options({
+        "parallel": 8,
+        "cache_type_k": "Q8_0",
+        "spec_type": "draft-mtp",
+        "spec_draft_n_max": 2,
+    }) == {
+        "parallel": 8,
+        "cache_type_k": "q8_0",
+        "spec_type": "draft-mtp",
+        "spec_draft_n_max": 2,
+    }
+    invalid_cases = [
+        {"parallel": 0},
+        {"threads": 65},
+        {"ubatch_size": True},
+        {"cache_type_k": "q4_0 --evil"},
+        {"flash_attn": "sometimes"},
+        {"unknown": "value"},
+        {"spec_draft_n_max": 2},
+        {"spec_type": "ngram-simple", "spec_draft_n_max": 2},
+    ]
+    for options in invalid_cases:
+        with pytest.raises(ValueError):
+            normalize_llama_cpp_options(options)
 
 
 def test_gguf_rpc_manifest_uses_selected_object_and_external_workers(monkeypatch) -> None:
@@ -474,6 +512,16 @@ def test_gguf_rpc_manifest_uses_selected_object_and_external_workers(monkeypatch
         artifact_format="gguf",
         rpc_servers=["worker-a.lan:50052", "10.0.0.8:50052"],
         max_model_len=8192,
+        llama_cpp_options={
+            "parallel": 8,
+            "threads": 12,
+            "ubatch_size": 256,
+            "cache_type_k": "q8_0",
+            "cache_type_v": "q4_0",
+            "flash_attn": "off",
+            "spec_type": "draft-mtp",
+            "spec_draft_n_max": 2,
+        },
         cpu_request="8",
         memory_request="32Gi",
         model_files=["nested/model-q4.gguf"],
@@ -516,6 +564,17 @@ def test_gguf_rpc_manifest_uses_selected_object_and_external_workers(monkeypatch
     assert '--rpc "$NF_RPC_SERVERS"' in script
     assert "--n-gpu-layers 99" in script
     assert '--ctx-size "$NF_MAX_MODEL_LEN"' in script
+    for expected in (
+        "--parallel 8",
+        "--threads 12",
+        "--ubatch-size 256",
+        "--cache-type-k q8_0",
+        "--cache-type-v q4_0",
+        "--flash-attn off",
+        "--spec-type draft-mtp",
+        "--spec-draft-n-max 2",
+    ):
+        assert expected in script
     assert "--tensor-parallel-size" not in script
     assert predictor["annotations"]["serving.knative.dev/progress-deadline"] == "120m"
 

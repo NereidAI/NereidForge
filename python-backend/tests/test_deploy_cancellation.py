@@ -585,6 +585,7 @@ def test_late_worker_result_cannot_restore_a_confirmed_undeploy(db) -> None:
 
     models.mark_deploying(
         "default", "model-1", "v1", "svc", "runtime", "domain", "task-2",
+        llama_cpp_options={"threads": 8},
     )
     assert not models.mark_undeploy_failed(
         "default", "model-1", "v1", "stale undeploy", task_id="task-1",
@@ -592,6 +593,7 @@ def test_late_worker_result_cannot_restore_a_confirmed_undeploy(db) -> None:
     db.refresh(version)
     assert version.status == "deploying"
     assert version.metadata_["deploy_task_id"] == "task-2"
+    assert version.metadata_["llama_cpp_options"] == {"threads": 8}
 
 
 def test_late_worker_result_cannot_overwrite_undeploy_failure(db) -> None:

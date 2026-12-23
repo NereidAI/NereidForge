@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import apiClient from './client';
+import type { LlamaCppDeployValues } from '../utils/serving';
 import type {
   User,
   Tenant,
@@ -435,6 +436,7 @@ export const modelApi = {
     memory_request?: string;
     tensor_parallel_size?: number;
     max_model_len?: number;
+    llama_cpp_options?: LlamaCppDeployValues;
     rpc_servers?: string[];
     rpc_selection?: 'auto' | 'manual' | 'selected';
     rpc_worker_nodes?: string[];
@@ -464,6 +466,9 @@ export const modelApi = {
         ? { tensor_parallel_size: opts.tensor_parallel_size }
         : {}),
       ...(opts?.max_model_len !== undefined ? { max_model_len: opts.max_model_len } : {}),
+      ...(opts?.llama_cpp_options !== undefined
+        ? { llama_cpp_options: opts.llama_cpp_options }
+        : {}),
       ...(opts?.domain ? { domain: opts.domain } : {}),
       ...(opts?.model_uri ? { model_uri: opts.model_uri } : {}),
     };

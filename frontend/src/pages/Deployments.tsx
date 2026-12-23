@@ -18,6 +18,7 @@ import { formatDateTime } from '../utils/format';
 import {
   buildServingDeployOptions,
   defaultRpcSelectionForWorkers,
+  normalizeLlamaCppOptions,
   runtimeLabelForMode,
   servingModeForArtifact,
 } from '../utils/serving';
@@ -114,6 +115,7 @@ const Deployments: React.FC = () => {
       memory_request: undefined,
       tensor_parallel_size: undefined,
       max_model_len: undefined,
+      llama_cpp_options: normalizeLlamaCppOptions(row?.metadata?.llama_cpp_options),
       rpc_servers: [],
       rpc_selection: defaultRpcSelectionForWorkers(rpcWorkers),
       rpc_worker_nodes: [],
@@ -369,6 +371,7 @@ const Deployments: React.FC = () => {
                 memory_request: undefined,
                 tensor_parallel_size: undefined,
                 max_model_len: undefined,
+                llama_cpp_options: undefined,
                 rpc_servers: [],
                 rpc_selection: defaultRpcSelectionForWorkers(rpcWorkers),
                 rpc_worker_nodes: [],
