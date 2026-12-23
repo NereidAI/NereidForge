@@ -428,6 +428,8 @@ export const modelApi = {
     runtime_image?: string;
     gpu?: string;
     node?: string;
+    nodes?: string[];
+    colocate_predictor?: boolean;
     gpu_count?: number;
     cpu_request?: string;
     memory_request?: string;
@@ -435,6 +437,7 @@ export const modelApi = {
     max_model_len?: number;
     rpc_servers?: string[];
     rpc_selection?: 'auto' | 'manual';
+    rpc_worker_nodes?: string[];
     domain?: string;
     model_uri?: string;
   }) => {
@@ -448,8 +451,13 @@ export const modelApi = {
       gpu: opts?.gpu,
       gpu_count: opts?.gpu_count ?? 1,
       ...(opts?.node ? { node: opts.node } : {}),
+      ...(opts?.nodes?.length ? { nodes: opts.nodes } : {}),
+      ...(opts?.colocate_predictor ? { colocate_predictor: true } : {}),
       rpc_servers: opts?.rpc_servers ?? [],
       ...(opts?.rpc_selection ? { rpc_selection: opts.rpc_selection } : {}),
+      ...(opts?.rpc_worker_nodes?.length
+        ? { rpc_worker_nodes: opts.rpc_worker_nodes }
+        : {}),
       ...(opts?.cpu_request ? { cpu_request: opts.cpu_request } : {}),
       ...(opts?.memory_request ? { memory_request: opts.memory_request } : {}),
       ...(opts?.tensor_parallel_size !== undefined

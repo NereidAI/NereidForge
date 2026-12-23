@@ -60,11 +60,11 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
     max_model_len: 8192,
     rpc_servers: ['worker:50052'],
   }, 'llama-rpc');
-  // The GGUF main predictor is CPU-only: stale node pins must not be submitted.
-  assert.equal(Object.hasOwn(gguf, 'node'), false);
+  // The GGUF main predictor is CPU-only but accepts explicit node placement.
   assert.deepEqual(gguf, {
     gpu: 'cpu',
     gpu_count: 1,
+    node: 'amd-9060xt',
     cpu_request: '8',
     memory_request: '32Gi',
     max_model_len: 8192,
@@ -76,9 +76,37 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
   const ggufAuto = buildServingDeployOptions({
     rpc_selection: 'auto',
     rpc_servers: ['stale:50052'],
+    rpc_worker_nodes: [' nuc ', 'amd-9060xt', 'nuc', ''],
   }, 'llama-rpc');
   assert.deepEqual(ggufAuto.rpc_servers, []);
   assert.equal(ggufAuto.rpc_selection, 'auto');
+  assert.deepEqual(ggufAuto.rpc_worker_nodes, ['amd-9060xt', 'nuc']);
+
+  const ggufCandidates = buildServingDeployOptions({
+    nodes: [' nuc ', 'amd-9060xt', 'nuc'],
+    rpc_selection: 'manual',
+    rpc_servers: ['worker:50052'],
+  }, 'llama-rpc');
+  assert.equal(Object.hasOwn(ggufCandidates, 'node'), false);
+  assert.deepEqual(ggufCandidates.nodes, ['amd-9060xt', 'nuc']);
+
+  const ggufColocate = buildServingDeployOptions({
+    node: 'ignored-node',
+    nodes: ['ignored-node'],
+    colocate_predictor: true,
+    rpc_selection: 'auto',
+    rpc_worker_nodes: ['ignored-node'],
+  }, 'llama-rpc');
+  assert.equal(ggufColocate.colocate_predictor, true);
+  assert.equal(Object.hasOwn(ggufColocate, 'node'), false);
+  assert.equal(Object.hasOwn(ggufColocate, 'nodes'), false);
+  assert.deepEqual(ggufColocate.rpc_worker_nodes, ['ignored-node']);
+
+  const ggufNodeWins = buildServingDeployOptions({
+    node: 'nuc', nodes: ['amd-9060xt'], colocate_predictor: false,
+  }, 'llama-rpc');
+  assert.equal(ggufNodeWins.node, 'nuc');
+  assert.equal(Object.hasOwn(ggufNodeWins, 'nodes'), false);
 
   const vllm = buildServingDeployOptions({
     gpu: 'cpu', node: 'gpu-a', gpu_count: 2, tensor_parallel_size: 2,
@@ -89,6 +117,14 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
   assert.equal(vllm.tensor_parallel_size, 2);
   assert.deepEqual(vllm.rpc_servers, []);
   assert.equal(Object.hasOwn(vllm, 'rpc_selection'), false);
+  assert.equal(Object.hasOwn(vllm, 'colocate_predictor'), false);
+  assert.equal(Object.hasOwn(vllm, 'rpc_worker_nodes'), false);
+
+  const vllmCandidates = buildServingDeployOptions({
+    nodes: ['gpu-b', ' gpu-a ', 'gpu-b'],
+  }, 'vllm');
+  assert.deepEqual(vllmCandidates.nodes, ['gpu-a', 'gpu-b']);
+  assert.equal(Object.hasOwn(vllmCandidates, 'node'), false);
 
   const vision = buildServingDeployOptions({
     gpu: 'intel', gpu_count: 4, max_model_len: 1024,
@@ -99,6 +135,19 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
   assert.deepEqual(vision.rpc_servers, []);
   assert.equal(Object.hasOwn(vision, 'max_model_len'), false);
   assert.equal(Object.hasOwn(vision, 'tensor_parallel_size'), false);
+
+  const visionCandidates = buildServingDeployOptions({
+    gpu: 'intel', nodes: ['ultra9', ' intel-3060 '], colocate_predictor: true,
+  }, 'vision');
+  assert.deepEqual(visionCandidates.nodes, ['intel-3060', 'ultra9']);
+  assert.equal(Object.hasOwn(visionCandidates, 'colocate_predictor'), false);
+
+  const cpuVision = buildServingDeployOptions({
+    gpu: 'cpu', node: 'nuc', nodes: ['nuc'], colocate_predictor: true,
+  }, 'vision');
+  assert.equal(Object.hasOwn(cpuVision, 'node'), false);
+  assert.equal(Object.hasOwn(cpuVision, 'nodes'), false);
+  assert.equal(Object.hasOwn(cpuVision, 'colocate_predictor'), false);
 });
 
 test('RPC validation enforces presence, the 16-endpoint cap, and URL-free host:port', () => {

@@ -1470,8 +1470,14 @@ paths:
         requires at least one rpc_servers endpoint. rpc_selection=auto selects one
         currently unleased NF-managed Worker from the enabled administrator
         directory (rpc_servers must be empty) so deployers can either choose
-        specific configured nodes/Workers or let NF choose; if none is free the
-        request fails with 409 before task enqueue. Directory entries bound to an
+        specific configured nodes/Workers or let NF choose; rpc_worker_nodes can
+        restrict auto selection to Workers on the listed hosts; if none is free the
+        request fails with 409 before task enqueue. Predictor placement is always
+        the caller's choice: omit node/nodes/colocate_predictor for automatic
+        scheduling, set node for one hard hostname pin, set nodes for a restricted
+        candidate set, or explicitly set colocate_predictor=true for llama.cpp RPC
+        to place the CPU-only predictor on the selected managed Worker's directory
+        node (requires all selected Workers on one host). Directory entries bound to an
         existing Deployment are exclusively leased before task commit, scaled from
         zero to one, and readiness-gated through their pre-existing Service. Unbound
         endpoints remain externally managed. NF never creates Worker Pod templates
@@ -1515,8 +1521,9 @@ paths:
             Version has no deployable artifact, registration/download-only artifact,
             NFS root without a serving PVC mapping, incompatible runtime or vendor,
             invalid domain/resource quantity, impossible tensor-parallel layout,
-            invalid rpc_selection, or automatic RPC selection with no enabled
-            NF-managed Worker binding
+            invalid node/nodes/colocate_predictor/rpc_worker_nodes placement,
+            invalid rpc_selection, or automatic RPC selection with no matching
+            enabled NF-managed Worker binding
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ModelUploadError' }
@@ -2287,15 +2294,22 @@ components:
         One predictor pod's requested resources. For HuggingFace/vLLM, gpu must
         select NVIDIA, gpu_count controls accelerator count, and
         tensor_parallel_size defaults to gpu_count and cannot exceed it. The
-        optional node is a hard kubernetes.io/hostname predictor constraint for
-        GPU runtimes only; it must identify a ready, schedulable node with enough
-        allocatable vendor devices, but free capacity and VRAM fit remain the
-        scheduler/operator's responsibility. GGUF/llama.cpp RPC requires gpu=cpu,
-        gpu_count=1, no node or tensor_parallel_size, and one to 16
-        rpc_servers. vLLM and llama.cpp use CPU/memory defaults 8 and 32Gi; other
-        runtimes retain gpu_count=1, reject node for CPU placement,
-        tensor_parallel_size/max_model_len/rpc_servers, and use CPU/memory defaults
-        1 and 2Gi.
+        optional node is a hard kubernetes.io/hostname predictor constraint and
+        nodes is a restricted candidate hostname list rendered as a required
+        nodeAffinity In term; node and nodes are mutually exclusive. For GPU
+        runtimes each selected node must identify a ready, schedulable node with
+        enough allocatable vendor devices, but free capacity and VRAM fit remain
+        the scheduler/operator's responsibility. GGUF/llama.cpp RPC requires
+        gpu=cpu, gpu_count=1, no tensor_parallel_size, and one to 16 rpc_servers;
+        its optional node/nodes constrain the CPU-only predictor to ready,
+        schedulable nodes. colocate_predictor is an explicit opt-in llama.cpp RPC
+        policy that derives node from the selected managed Worker(s) directory
+        metadata and is mutually exclusive with node/nodes. vLLM and llama.cpp
+        use CPU default 8; memory defaults are 32Gi for vLLM and 16Gi for the
+        CPU-only llama.cpp RPC predictor so it can co-locate on a 32GiB Worker
+        host. Other runtimes retain gpu_count=1, reject node/nodes for CPU
+        placement, tensor_parallel_size/max_model_len/rpc_servers, and use
+        CPU/memory defaults 1 and 2Gi.
       properties:
         target: { type: string, default: cpu, description: Deployment flavor; not the accelerator vendor }
         runtime: { type: string, description: Alias for runtime_type }
@@ -2316,11 +2330,33 @@ components:
           type: string
           maxLength: 253
           description: >-
-            Optional lowercase Kubernetes node DNS subdomain for a hard
+            Optional single lowercase Kubernetes node DNS subdomain for a hard
             kubernetes.io/hostname predictor selector. Empty or omitted means
-            automatic scheduling. Requires a non-CPU vendor; the API checks
-            current allocatable vendor capacity but not free devices or VRAM fit.
+            automatic scheduling unless nodes or colocate_predictor is supplied.
+            GPU runtimes require a non-CPU vendor and the API checks current
+            allocatable vendor capacity; GGUF/llama.cpp RPC accepts a CPU-only
+            predictor node and checks that the node is ready/schedulable. The
+            API never verifies free devices or VRAM fit.
           example: gpu-node-a
+        nodes:
+          type: array
+          maxItems: 16
+          description: >-
+            Optional candidate node hostnames for restricted predictor placement;
+            rendered as required nodeAffinity kubernetes.io/hostname In. Mutually
+            exclusive with node and colocate_predictor. Every listed node is
+            validated for readiness and required allocatable vendor devices, but
+            Kubernetes chooses the final node. Empty means no restriction.
+          items: { type: string, example: gpu-node-a }
+        colocate_predictor:
+          type: boolean
+          default: false
+          description: >-
+            Explicit GGUF/llama.cpp RPC placement policy. When true, place the
+            CPU-only main predictor on the selected managed Worker's node from the
+            administrator directory metadata; every selected Worker must be managed
+            and share one node. Mutually exclusive with node and nodes. Rejected
+            for other runtimes.
         gpu_count:
           type: integer
           minimum: 1
@@ -2332,7 +2368,10 @@ components:
           example: "8"
         memory_request:
           type: string
-          description: Positive Kubernetes memory quantity, such as 32Gi
+          description: >-
+            Positive Kubernetes memory quantity; defaults to 32Gi for vLLM,
+            16Gi for the CPU-only llama.cpp RPC predictor, and 2Gi for other
+            runtimes
           example: 32Gi
         tensor_parallel_size:
           type: integer
@@ -2371,6 +2410,15 @@ components:
             serving.rpc_worker_namespaces), requires rpc_servers to be empty, and
             returns 409 when no managed Worker is free. Ignored for non-GGUF
             runtimes unless set to a non-manual value, which returns 400.
+        rpc_worker_nodes:
+          type: array
+          maxItems: 16
+          description: >-
+            Optional node filter for rpc_selection=auto: only enabled managed
+            Workers whose directory node metadata is listed are eligible. Rejected
+            in manual mode and for non-GGUF runtimes. Empty considers every
+            enabled managed Worker.
+          items: { type: string, example: amd-9060xt }
         domain:
           type: string
           description: >-

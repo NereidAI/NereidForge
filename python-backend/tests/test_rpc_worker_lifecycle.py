@@ -729,6 +729,226 @@ def test_auto_selection_chooses_free_managed_worker_and_enqueues(
     assert lease.owner_task_id == response["task_id"]
 
 
+def test_auto_selection_leaves_predictor_scheduler_placed_by_default(
+    db, monkeypatch,
+) -> None:
+    """Auto Worker selection never implicitly pins the predictor to its host."""
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    checked_nodes: list[str] = []
+    monkeypatch.setattr(
+        "app.clients.gpu_capacity.validate_cpu_node_placement",
+        lambda node: checked_nodes.append(node),
+    )
+    svc = _deploy_service_ok(db, [{
+        "endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt",
+    }])
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc",
+        gpu="cpu",
+        rpc_selection="auto",
+    )
+
+    response = asyncio.run(deploy_model_version(
+        "demo", "v1", request, SimpleNamespace(headers={}), svc,
+        tenant_scope="default",
+    ))
+
+    task = db.get(AsyncTask, response["task_id"])
+    assert task is not None
+    assert task.params["rpc_servers"] == [_ENDPOINT]
+    assert task.params["node"] == ""
+    assert task.params["nodes"] == []
+    assert checked_nodes == []
+
+
+def test_auto_selection_colocates_predictor_only_when_requested(
+    db, monkeypatch,
+) -> None:
+    """Explicit colocate_predictor uses the selected managed Worker's node."""
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    checked_nodes: list[str] = []
+    monkeypatch.setattr(
+        "app.clients.gpu_capacity.validate_cpu_node_placement",
+        lambda node: checked_nodes.append(node),
+    )
+    svc = _deploy_service_ok(db, [{
+        "endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt",
+    }])
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc",
+        gpu="cpu",
+        rpc_selection="auto",
+        colocate_predictor=True,
+    )
+
+    response = asyncio.run(deploy_model_version(
+        "demo", "v1", request, SimpleNamespace(headers={}), svc,
+        tenant_scope="default",
+    ))
+
+    task = db.get(AsyncTask, response["task_id"])
+    assert task is not None
+    assert task.params["rpc_servers"] == [_ENDPOINT]
+    assert task.params["node"] == "amd-9060xt"
+    assert task.params["colocate_predictor"] is True
+    assert checked_nodes == ["amd-9060xt"]
+
+
+def test_colocate_predictor_requires_worker_node_and_one_host(db, monkeypatch) -> None:
+    """Colocation fails before enqueue when Worker node metadata is unusable."""
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    second_binding = {
+        "deployment_namespace": "llm-serving",
+        "deployment_name": "rpc-b",
+        "service": "rpc-b",
+    }
+    for workers, request, message in (
+        (
+            [{"endpoint": _ENDPOINT, **_BINDING}],
+            DeployRequest(
+                runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_selection="auto", colocate_predictor=True,
+            ),
+            "node metadata",
+        ),
+        (
+            [
+                {"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"},
+                {"endpoint": _OTHER_ENDPOINT, **second_binding, "node": "nuc"},
+            ],
+            DeployRequest(
+                runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_servers=[_ENDPOINT, _OTHER_ENDPOINT],
+                colocate_predictor=True,
+            ),
+            "one node",
+        ),
+        (
+            [{"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"}],
+            DeployRequest(
+                runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_selection="auto", node="nuc", colocate_predictor=True,
+            ),
+            "cannot be combined",
+        ),
+    ):
+        svc = _deploy_service_ok(db, workers)
+        with pytest.raises(Exception) as excinfo:
+            asyncio.run(deploy_model_version(
+                "demo", "v1", request, SimpleNamespace(headers={}), svc,
+                tenant_scope="default",
+            ))
+        assert message in str(getattr(excinfo.value, "detail", excinfo.value))
+    assert db.scalar(select(AsyncTask).where(AsyncTask.type == "model_deploy")) is None
+
+
+def test_gguf_candidate_nodes_are_sorted_deduplicated_and_validated(
+    db, monkeypatch,
+) -> None:
+    """nodes restricts placement to a validated candidate set without pinning one."""
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    checked_nodes: list[str] = []
+    monkeypatch.setattr(
+        "app.clients.gpu_capacity.validate_cpu_node_placement",
+        lambda node: checked_nodes.append(node),
+    )
+    svc = _deploy_service_ok(db)
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc",
+        gpu="cpu",
+        rpc_servers=[_ENDPOINT],
+        nodes=["nuc", "amd-9060xt", "nuc"],
+    )
+
+    response = asyncio.run(deploy_model_version(
+        "demo", "v1", request, SimpleNamespace(headers={}), svc,
+        tenant_scope="default",
+    ))
+
+    task = db.get(AsyncTask, response["task_id"])
+    assert task is not None
+    assert task.params["node"] == ""
+    assert task.params["nodes"] == ["amd-9060xt", "nuc"]
+    assert checked_nodes == ["amd-9060xt", "nuc"]
+
+
+def test_auto_selection_respects_rpc_worker_nodes_filter(db, monkeypatch) -> None:
+    """rpc_worker_nodes restricts automatic Worker choice to matching hosts."""
+    second_binding = {
+        "deployment_namespace": "llm-serving",
+        "deployment_name": "rpc-b",
+        "service": "rpc-b",
+    }
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    svc = _deploy_service_ok(db, [
+        {"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"},
+        {"endpoint": _OTHER_ENDPOINT, **second_binding, "node": "nuc"},
+    ])
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc",
+        gpu="cpu",
+        rpc_selection="auto",
+        rpc_worker_nodes=["nuc"],
+    )
+
+    response = asyncio.run(deploy_model_version(
+        "demo", "v1", request, SimpleNamespace(headers={}), svc,
+        tenant_scope="default",
+    ))
+
+    task = db.get(AsyncTask, response["task_id"])
+    assert task is not None
+    assert task.params["rpc_servers"] == [_OTHER_ENDPOINT]
+    assert task.params["rpc_worker_nodes"] == ["nuc"]
+
+
+def test_explicit_gguf_predictor_node_overrides_worker_metadata(db, monkeypatch) -> None:
+    """A caller-supplied node wins and still receives CPU-node validation."""
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    checked_nodes: list[str] = []
+    monkeypatch.setattr(
+        "app.clients.gpu_capacity.validate_cpu_node_placement",
+        lambda node: checked_nodes.append(node),
+    )
+    svc = _deploy_service_ok(db, [{
+        "endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt",
+    }])
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc",
+        gpu="cpu",
+        rpc_servers=[_ENDPOINT],
+        node="nuc",
+    )
+
+    response = asyncio.run(deploy_model_version(
+        "demo", "v1", request, SimpleNamespace(headers={}), svc,
+        tenant_scope="default",
+    ))
+
+    task = db.get(AsyncTask, response["task_id"])
+    assert task is not None
+    assert task.params["node"] == "nuc"
+    assert checked_nodes == ["nuc"]
+
+
 def test_auto_selection_skips_leased_worker_and_picks_next_free(db, monkeypatch) -> None:
     """Auto selection considers every enabled managed Worker deterministically."""
     second_binding = {

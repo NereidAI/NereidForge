@@ -99,6 +99,69 @@ def validate_node_placement(node: str, vendor: str, gpu_count: int) -> None:
         )
 
 
+def _schedulable_nodes() -> list[Any]:
+    """List ready, schedulable Nodes or return an empty list when unavailable.
+
+    Import and API failures degrade to an empty list because capacity discovery
+    is advisory; callers that require explicit placement turn the empty result
+    into a validation error instead of scheduling onto an unverified node.
+    """
+    try:
+        from kubernetes import client as kclient
+        from kubernetes import config as kconfig
+    except ImportError:
+        return []
+
+    try:
+        kconfig.load_incluster_config()
+    except Exception:
+        try:
+            kconfig.load_kube_config()
+        except Exception as e:
+            logger.info("gpu capacity unavailable: %s", e)
+            return []
+
+    try:
+        core = kclient.CoreV1Api()
+        nodes = core.list_node().items
+    except Exception as e:
+        logger.info("gpu capacity node list denied: %s", e)
+        return []
+
+    # Skip cordoned and explicitly NotReady nodes: they should not appear as
+    # placement choices or inflate training/deployment capacity totals.
+    return [
+        node for node in nodes
+        if not getattr(getattr(node, "spec", None), "unschedulable", False)
+        and _node_ready(node)
+    ]
+
+
+def validate_cpu_node_placement(node: str) -> None:
+    """Reject an explicit node for a CPU-only predictor when it is unavailable.
+
+    Unlike ``validate_node_placement``, a CPU-only predictor requests no
+    extended accelerator resource, so placement only requires the named Node to
+    exist and be ready/schedulable. llama.cpp RPC uses this to keep the main
+    predictor beside its selected managed Worker on the same host.
+    """
+    normalized = normalize_node_name(node)
+    if not normalized:
+        return
+    match = next(
+        (
+            item for item in _schedulable_nodes()
+            if getattr(getattr(item, "metadata", None), "name", "") == normalized
+        ),
+        None,
+    )
+    if match is None:
+        raise ValueError(
+            f"node {normalized} is not ready/schedulable; "
+            "leave node empty for automatic scheduling or choose a listed node"
+        )
+
+
 def gpu_capacity() -> dict[str, Any]:
     """Return per-vendor shared-device capacity across schedulable nodes.
 
@@ -118,35 +181,9 @@ def gpu_capacity() -> dict[str, Any]:
     Vendors without any advertised devices are omitted. Returns an empty
     ``vendors`` map when the Kubernetes API cannot be reached.
     """
-    try:
-        from kubernetes import client as kclient
-        from kubernetes import config as kconfig
-    except ImportError:
-        return {"vendors": {}}
-
-    try:
-        kconfig.load_incluster_config()
-    except Exception:
-        try:
-            kconfig.load_kube_config()
-        except Exception as e:
-            logger.info("gpu capacity unavailable: %s", e)
-            return {"vendors": {}}
-
-    try:
-        core = kclient.CoreV1Api()
-        nodes = core.list_node().items
-    except Exception as e:
-        logger.info("gpu capacity node list denied: %s", e)
-        return {"vendors": {}}
-
     # Vendor id -> collected node entries.
     collected: dict[str, list[dict[str, Any]]] = {}
-    for node in nodes:
-        # Skip cordoned and explicitly NotReady nodes: they should not appear
-        # as placement choices or inflate training/deployment capacity totals.
-        if getattr(node.spec, "unschedulable", False) or not _node_ready(node):
-            continue
+    for node in _schedulable_nodes():
         allocatable = getattr(node.status, "allocatable", None) or {}
         for vendor, profile in ACCELERATOR_PROFILES.items():
             resource = profile.get("resource")

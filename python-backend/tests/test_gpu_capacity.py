@@ -120,6 +120,24 @@ def test_validate_node_placement_checks_vendor_and_allocatable_count(monkeypatch
         gpu_capacity.validate_node_placement("gpu-a", "cpu", 1)
 
 
+def test_validate_cpu_node_placement_requires_ready_schedulable_node(monkeypatch):
+    """CPU-only predictors may pin a ready node without an accelerator vendor."""
+    nodes = [
+        _node("cpu-a", {}, ready=True),
+        _node("drained", {}, unschedulable=True),
+        _node("not-ready", {}, ready=False),
+    ]
+    _patch_k8s(monkeypatch, nodes)
+
+    gpu_capacity.validate_cpu_node_placement("cpu-a")
+    with pytest.raises(ValueError, match="not ready/schedulable"):
+        gpu_capacity.validate_cpu_node_placement("drained")
+    with pytest.raises(ValueError, match="not ready/schedulable"):
+        gpu_capacity.validate_cpu_node_placement("not-ready")
+    with pytest.raises(ValueError, match="not ready/schedulable"):
+        gpu_capacity.validate_cpu_node_placement("missing")
+
+
 def test_compute_resources_exposes_node_details_and_rpc_directory(monkeypatch):
     """The deploy UI receives safe node and RPC directory fields only."""
     from app.api.routers.system import list_compute_resources

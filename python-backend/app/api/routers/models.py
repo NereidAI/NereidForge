@@ -367,8 +367,29 @@ class DeployRequest(BaseModel):
         default=None,
         max_length=253,
         description=(
-            "Optional Kubernetes node hostname for the predictor; empty lets the "
-            "scheduler choose. Requires a non-CPU accelerator selection."
+            "Optional single Kubernetes node hostname that hard-pins the "
+            "predictor; empty leaves placement to Kubernetes unless nodes or "
+            "colocate_predictor is supplied. GPU runtimes require a non-CPU "
+            "accelerator selection; the CPU-only llama.cpp RPC predictor accepts "
+            "any ready/schedulable node."
+        ),
+    )
+    nodes: list[str] = Field(
+        default_factory=list,
+        max_length=16,
+        description=(
+            "Optional candidate Kubernetes node hostnames restricting predictor "
+            "placement to this set (Kubernetes still chooses one). Mutually "
+            "exclusive with node. Empty means no restriction."
+        ),
+    )
+    colocate_predictor: bool = Field(
+        default=False,
+        description=(
+            "Explicit llama.cpp RPC placement policy: when true, place the CPU-only "
+            "main predictor on the same node as the selected managed RPC Worker(s) "
+            "using their directory node metadata. Requires all selected managed "
+            "Workers to share one node; mutually exclusive with node and nodes."
         ),
     )
     gpu_count: int = Field(
@@ -385,8 +406,8 @@ class DeployRequest(BaseModel):
     memory_request: Optional[str] = Field(
         default=None,
         description=(
-            "Positive Kubernetes memory quantity; defaults to 32Gi for vLLM "
-            "and llama.cpp RPC, and 2Gi for other runtimes."
+            "Positive Kubernetes memory quantity; defaults to 32Gi for vLLM, "
+            "16Gi for the CPU-only llama.cpp RPC predictor, and 2Gi for other runtimes."
         ),
     )
     tensor_parallel_size: Optional[int] = Field(
@@ -415,6 +436,15 @@ class DeployRequest(BaseModel):
             "rpc_servers list, while 'auto' selects one currently unleased "
             "NF-managed Worker from the enabled administrator directory and "
             "requires rpc_servers to be empty."
+        ),
+    )
+    rpc_worker_nodes: list[str] = Field(
+        default_factory=list,
+        max_length=16,
+        description=(
+            "Optional node filter for rpc_selection=auto: only enabled managed "
+            "RPC Workers whose directory node is listed are eligible. Requires "
+            "auto mode; empty considers every enabled managed Worker."
         ),
     )
     domain: Optional[str] = Field(
@@ -1732,11 +1762,39 @@ async def deploy_model_version(
     warnings: list[str] = []
     rpc_servers: list[str] = []
     node = ""
+    nodes: list[str] = []
     requested_domain = (req.domain or "").strip()
     nfs_uri = ""
     syscfg = svc.admin.get_system_config()
     try:
         node = normalize_node_name(req.node)
+        seen_nodes: set[str] = set()
+        for raw_node in req.nodes or []:
+            candidate = normalize_node_name(raw_node, field_name="nodes")
+            if not candidate:
+                raise ValueError("nodes entries must be non-empty Kubernetes node names")
+            if candidate not in seen_nodes:
+                seen_nodes.add(candidate)
+                nodes.append(candidate)
+        nodes.sort()
+        if node and nodes:
+            raise ValueError("node and nodes are mutually exclusive")
+        if req.colocate_predictor and (node or nodes):
+            raise ValueError(
+                "colocate_predictor cannot be combined with node or nodes"
+            )
+        rpc_worker_nodes: list[str] = []
+        seen_worker_nodes: set[str] = set()
+        for raw_node in req.rpc_worker_nodes or []:
+            candidate = normalize_node_name(raw_node, field_name="rpc_worker_nodes")
+            if not candidate:
+                raise ValueError(
+                    "rpc_worker_nodes entries must be non-empty Kubernetes node names"
+                )
+            if candidate not in seen_worker_nodes:
+                seen_worker_nodes.add(candidate)
+                rpc_worker_nodes.append(candidate)
+        rpc_worker_nodes.sort()
         if model_uri.startswith("nfs://"):
             from app.services.model_import import configured_nfs_roots, parse_nfs_uri
 
@@ -1785,6 +1843,13 @@ async def deploy_model_version(
             rpc_selection = (req.rpc_selection or "manual").strip().lower()
             if rpc_selection not in {"manual", "auto"}:
                 raise ValueError("rpc_selection must be 'manual' or 'auto'")
+            if rpc_worker_nodes and rpc_selection != "auto":
+                raise ValueError(
+                    "rpc_worker_nodes applies only when rpc_selection is auto"
+                )
+            from app.services.rpc_workers import managed_bindings
+
+            bindings = managed_bindings(syscfg)
             if rpc_selection == "auto":
                 if req.rpc_servers:
                     raise ValueError(
@@ -1793,16 +1858,24 @@ async def deploy_model_version(
                 from app.services.rpc_workers import (
                     RpcWorkerBusy,
                     RpcWorkerLeaseService,
-                    managed_bindings,
                 )
 
                 enabled = {
                     endpoint: binding
-                    for endpoint, binding in managed_bindings(syscfg).items()
+                    for endpoint, binding in bindings.items()
                     if binding["deployment_namespace"]
                     in set(config.serving.rpc_worker_namespaces)
+                    and (
+                        not rpc_worker_nodes
+                        or binding.get("node") in set(rpc_worker_nodes)
+                    )
                 }
                 if not enabled:
+                    if rpc_worker_nodes:
+                        raise ValueError(
+                            "automatic RPC selection found no enabled NF-managed "
+                            "RPC Worker on the requested rpc_worker_nodes"
+                        )
                     raise ValueError(
                         "automatic RPC selection requires at least one enabled "
                         "NF-managed RPC Worker with an existing Deployment binding"
@@ -1819,7 +1892,41 @@ async def deploy_model_version(
                 rpc_servers = [chosen]
             else:
                 rpc_servers = normalize_rpc_endpoints(req.rpc_servers, required=True)
+            if req.colocate_predictor:
+                # Explicit opt-in policy: place the CPU-only main predictor on the
+                # selected managed Worker's node so per-layer RPC stays local.
+                # Without this flag, placement remains automatic unless the
+                # caller supplied node/nodes.
+                selected_nodes: set[str] = set()
+                missing_node: list[str] = []
+                for endpoint in rpc_servers:
+                    binding = bindings.get(endpoint)
+                    endpoint_node = (binding or {}).get("node", "")
+                    if not endpoint_node:
+                        missing_node.append(endpoint)
+                    else:
+                        selected_nodes.add(endpoint_node)
+                if missing_node:
+                    raise ValueError(
+                        "colocate_predictor requires managed RPC Worker directory "
+                        "node metadata for every selected endpoint; missing: "
+                        + ", ".join(sorted(missing_node))
+                    )
+                if len(selected_nodes) != 1:
+                    raise ValueError(
+                        "colocate_predictor requires all selected RPC Workers on "
+                        "one node; found: " + ", ".join(sorted(selected_nodes))
+                    )
+                node = next(iter(selected_nodes))
         else:
+            if req.colocate_predictor:
+                raise ValueError(
+                    "colocate_predictor applies only to the llama.cpp RPC runtime"
+                )
+            if req.rpc_worker_nodes:
+                raise ValueError(
+                    "rpc_worker_nodes applies only to the llama.cpp RPC runtime"
+                )
             if req.rpc_servers:
                 raise ValueError("rpc_servers apply only to the llama.cpp RPC runtime")
             if (req.rpc_selection or "manual").strip().lower() != "manual":
@@ -1831,14 +1938,21 @@ async def deploy_model_version(
                 )
             if req.gpu_count > 1:
                 raise ValueError("gpu_count greater than one is supported only for vLLM")
-        if node:
+        placement_nodes = [node] if node else list(nodes)
+        if artifact_fmt == FORMAT_GGUF:
+            from app.clients.gpu_capacity import validate_cpu_node_placement
+
+            for placement_node in placement_nodes:
+                await asyncio.to_thread(validate_cpu_node_placement, placement_node)
+        elif placement_nodes:
             from app.clients.gpu_capacity import validate_node_placement
             from app.services.accelerators import normalize_vendor
 
             vendor = normalize_vendor(req.gpu or "cpu") or "cpu"
-            await asyncio.to_thread(
-                validate_node_placement, node, vendor, req.gpu_count,
-            )
+            for placement_node in placement_nodes:
+                await asyncio.to_thread(
+                    validate_node_placement, placement_node, vendor, req.gpu_count,
+                )
     except ValueError as exc:
         raise error(400, str(exc)) from exc
     except Exception as exc:
@@ -1955,6 +2069,9 @@ async def deploy_model_version(
         # and must NOT be used as the device (it made every deploy land on CPU).
         "gpu": (req.gpu if req.gpu and req.gpu != "0" else "cpu"),
         "node": node,
+        "nodes": nodes,
+        "colocate_predictor": bool(req.colocate_predictor),
+        "rpc_worker_nodes": rpc_worker_nodes,
         "gpu_count": req.gpu_count,
         "cpu_request": (req.cpu_request or "").strip(),
         "memory_request": (req.memory_request or "").strip(),
