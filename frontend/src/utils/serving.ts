@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Pure artifact-to-serving selection and external RPC endpoint rules.
+ * Pure artifact-to-serving selection, placement, and RPC endpoint rules.
  *
  * The API runtime labels in this module are not Kubernetes ServingRuntime
- * object names. llama.cpp RPC Workers are external, user-managed processes:
- * NF validates their host:port coordinates but never creates the Workers.
+ * object names. llama.cpp RPC Workers may be administrator-bound existing
+ * Deployments (NF leases and scales them) or externally managed endpoints;
+ * NF validates host:port coordinates and never creates Worker Pod templates.
  */
 
 /** ServingMode selects the resource controls required by each artifact family. */
@@ -61,10 +62,26 @@ export const normalizeRpcServers = (value: unknown): string[] => (
   Array.from(new Set(rpcServerEntries(value)))
 );
 
+/**
+ * normalizeNodeNames trims, deduplicates, and sorts Kubernetes node names.
+ * The backend remains authoritative for node existence and schedulability;
+ * keeping the wire shape canonical prevents accidental duplicate candidates.
+ */
+export const normalizeNodeNames = (value: unknown): string[] => {
+  const raw = Array.isArray(value)
+    ? value
+    : String(value ?? '').split(/[\n,]/);
+  return Array.from(new Set(
+    raw.map(item => String(item ?? '').trim()).filter(Boolean),
+  )).sort();
+};
+
 /** ServingDeployValues contains the resource fields read from either deploy form. */
 export interface ServingDeployValues {
   gpu?: string;
   node?: string;
+  nodes?: unknown;
+  colocate_predictor?: boolean;
   gpu_count?: number;
   cpu_request?: string;
   memory_request?: string;
@@ -72,6 +89,7 @@ export interface ServingDeployValues {
   max_model_len?: number;
   rpc_servers?: unknown;
   rpc_selection?: unknown;
+  rpc_worker_nodes?: unknown;
 }
 
 /** ServingDeployOptions is the mode-correct subset of the deploy API request. */
@@ -79,12 +97,15 @@ export interface ServingDeployOptions {
   gpu: string;
   gpu_count: number;
   node?: string;
+  nodes?: string[];
+  colocate_predictor?: boolean;
   cpu_request?: string;
   memory_request?: string;
   tensor_parallel_size?: number;
   max_model_len?: number;
   rpc_servers: string[];
   rpc_selection?: 'auto' | 'manual';
+  rpc_worker_nodes?: string[];
 }
 
 /** EndpointLinkKind identifies which localized label an endpoint row receives. */
@@ -136,13 +157,24 @@ export const buildServingDeployOptions = (
   const gpu = mode === 'vllm'
     ? 'nvidia'
     : mode === 'llama-rpc' ? 'cpu' : (values.gpu || '0');
-  // A node pin is meaningful only for a GPU predictor. Never carry a stale
-  // node value into CPU/GGUF topology, where the API rejects it.
-  const node = mode !== 'llama-rpc' && gpu !== 'cpu' ? values.node?.trim() : '';
+  // GPU predictors and the CPU-only llama.cpp RPC predictor accept node
+  // placement; a plain CPU vision predictor does not. Colocation is an
+  // explicit llama.cpp RPC policy and always supersedes node/nodes.
+  const placementAllowed = mode === 'llama-rpc' || gpu !== 'cpu';
+  const colocate = mode === 'llama-rpc' && Boolean(values.colocate_predictor);
+  const node = !colocate && placementAllowed ? (values.node || '').trim() : '';
+  const nodes = !colocate && placementAllowed && !node
+    ? normalizeNodeNames(values.nodes)
+    : [];
+  const rpcWorkerNodes = mode === 'llama-rpc' && rpcSelection === 'auto'
+    ? normalizeNodeNames(values.rpc_worker_nodes)
+    : [];
   return {
     gpu,
     gpu_count: mode === 'vllm' ? (values.gpu_count || 1) : 1,
     ...(node ? { node } : {}),
+    ...(nodes.length ? { nodes } : {}),
+    ...(colocate ? { colocate_predictor: true } : {}),
     ...(cpuRequest ? { cpu_request: cpuRequest } : {}),
     ...(memoryRequest ? { memory_request: memoryRequest } : {}),
     ...(mode === 'vllm' && values.tensor_parallel_size !== undefined
@@ -150,6 +182,7 @@ export const buildServingDeployOptions = (
       : {}),
     ...(maxModelLen !== undefined ? { max_model_len: maxModelLen } : {}),
     ...(mode === 'llama-rpc' ? { rpc_selection: rpcSelection } : {}),
+    ...(rpcWorkerNodes.length ? { rpc_worker_nodes: rpcWorkerNodes } : {}),
     rpc_servers: mode === 'llama-rpc' && rpcSelection === 'manual'
       ? normalizeRpcServers(values.rpc_servers)
       : [],

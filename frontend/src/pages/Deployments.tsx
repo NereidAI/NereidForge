@@ -104,7 +104,10 @@ const Deployments: React.FC = () => {
     form.setFieldsValue({
       runtime_type: runtimeLabelForMode(mode) || (isIr ? 'kserve-openvino' : undefined),
       gpu: mode === 'vllm' ? 'nvidia' : 'cpu',
-      node: '',
+      placement_mode: 'auto',
+      node: undefined,
+      nodes: [],
+      colocate_predictor: false,
       gpu_count: mode === 'vllm' ? 1 : undefined,
       cpu_request: undefined,
       memory_request: undefined,
@@ -112,6 +115,7 @@ const Deployments: React.FC = () => {
       max_model_len: undefined,
       rpc_servers: [],
       rpc_selection: rpcWorkers.some(worker => !!worker.deployment_name) ? 'auto' : 'manual',
+      rpc_worker_nodes: [],
     });
   };
 
@@ -353,7 +357,10 @@ const Deployments: React.FC = () => {
                 version: undefined,
                 runtime_type: undefined,
                 gpu: 'cpu',
-                node: '',
+                placement_mode: 'auto',
+                node: undefined,
+                nodes: [],
+                colocate_predictor: false,
                 gpu_count: undefined,
                 cpu_request: undefined,
                 memory_request: undefined,
@@ -361,6 +368,7 @@ const Deployments: React.FC = () => {
                 max_model_len: undefined,
                 rpc_servers: [],
                 rpc_selection: rpcWorkers.some(worker => !!worker.deployment_name) ? 'auto' : 'manual',
+                rpc_worker_nodes: [],
               })}
             />
           </Form.Item>
@@ -398,7 +406,12 @@ const Deployments: React.FC = () => {
             <Form.Item name="gpu" label={t('pages.models.gpu')} initialValue="cpu">
               <Select
                 disabled={deployMode === 'vllm'}
-                onChange={() => form.setFieldValue('node', '')}
+                onChange={() => {
+                  form.setFieldValue('placement_mode', 'auto');
+                  form.setFieldValue('node', undefined);
+                  form.setFieldValue('nodes', []);
+                  form.setFieldValue('colocate_predictor', false);
+                }}
                 options={deployMode === 'vllm' ? [
                   { value: 'nvidia', label: 'NVIDIA CUDA' },
                 ] : [

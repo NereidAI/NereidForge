@@ -376,6 +376,64 @@ def test_worker_expands_s3_bundle_and_records_its_size(monkeypatch) -> None:
     assert readiness == {"timeout": 120 * 60, "interval": 5}
 
 
+def test_gguf_worker_default_memory_fits_a_worker_host(monkeypatch) -> None:
+    """The CPU-only RPC predictor defaults to 16Gi, not vLLM's 32Gi."""
+    captured = {}
+
+    class _Dataset:
+        """Capture task progress without a database or task queue."""
+
+        def set_async_task_progress(self, *_args) -> None:
+            """Accept a progress update."""
+
+        def complete_async_task(self, _task_id) -> None:
+            """Accept terminal task completion."""
+
+    def fake_create(_self, spec) -> str:
+        """Capture the fully resolved deployment spec."""
+        captured["spec"] = spec
+        return "deployed via kfp run run-gguf-4"
+
+    monkeypatch.setattr(K8sService, "create_inference_service", fake_create)
+    monkeypatch.setattr(
+        "app.clients.k8s.K8sServingReader.available",
+        property(lambda _self: True),
+    )
+    monkeypatch.setattr(
+        "app.clients.k8s.K8sServingReader.wait_until_ready",
+        lambda _self, _name, _namespace, **_kwargs: None,
+    )
+    objects = [{"name": "model.gguf", "size": 123}]
+    worker = types.SimpleNamespace(
+        s3=types.SimpleNamespace(list_files_in_dir=lambda _uri: objects),
+        dataset=_Dataset(),
+        models=types.SimpleNamespace(mark_deployed=lambda *_args, **_kwargs: None),
+        _check_deploy_cancellation=lambda _task_id, _run_id="": None,
+    )
+    params = {
+        "tenant": "default",
+        "model_id": "model-id",
+        "version": "gguf-v1",
+        "ns": "nereidforge",
+        "is_name": "model-gguf-v1",
+        "runtime_type": "kserve-llama-cpp-rpc",
+        "runtime_image": "ghcr.io/nereidai/inference-model-server-llama-cpp:0.0.0-dev",
+        "model_uri": "s3://nereidforge/models/demo/gguf-v1/",
+        "artifact_format": "gguf",
+        "gpu": "cpu",
+        "node": "amd-9060xt",
+        "primary_file": "model.gguf",
+        "rpc_servers": ["rpc-a.llm-serving.svc.cluster.local:50052"],
+    }
+
+    Worker._deploy_model(worker, types.SimpleNamespace(id="task-gguf-4"), params)
+
+    spec = captured["spec"]
+    assert spec.node == "amd-9060xt"
+    assert spec.cpu_request == "8"
+    assert spec.memory_request == "16Gi"
+
+
 def test_rpc_endpoint_normalization_accepts_only_literal_host_ports() -> None:
     """RPC arguments cannot carry URLs, paths, shell tokens, or duplicates."""
     from app.services.serving import normalize_rpc_endpoints
@@ -462,6 +520,75 @@ def test_gguf_rpc_manifest_uses_selected_object_and_external_workers(monkeypatch
     assert predictor["annotations"]["serving.knative.dev/progress-deadline"] == "120m"
 
 
+def test_gguf_rpc_predictor_pins_to_worker_node_without_gpu_request() -> None:
+    """CPU-only llama.cpp predictors accept a hard hostname selector."""
+    spec = InferenceServiceSpec(
+        name="model-gguf-pinned",
+        namespace="nereidforge",
+        model_uri="s3://bucket/models/demo/v1/",
+        runtime_type="kserve-llama-cpp-rpc",
+        artifact_format="gguf",
+        rpc_servers=["rpc-a.llm-serving.svc.cluster.local:50052"],
+        node="amd-9060xt",
+        model_files=["model.gguf"],
+    )
+
+    manifest = K8sService("nereidforge")._isvc_manifest(spec)
+    predictor = manifest["spec"]["predictor"]
+    assert predictor["nodeSelector"] == {"kubernetes.io/hostname": "amd-9060xt"}
+    container = predictor["containers"][0]
+    assert "amd.com/gpu" not in container["resources"]["requests"]
+    assert "amd.com/gpu" not in container["resources"]["limits"]
+
+
+def test_gguf_rpc_predictor_candidate_nodes_use_required_affinity() -> None:
+    """Multiple candidate nodes render a required hostname In-list affinity."""
+    spec = InferenceServiceSpec(
+        name="model-gguf-candidates",
+        namespace="nereidforge",
+        model_uri="s3://bucket/models/demo/v1/",
+        runtime_type="kserve-llama-cpp-rpc",
+        artifact_format="gguf",
+        rpc_servers=["rpc-a.llm-serving.svc.cluster.local:50052"],
+        nodes=["nuc", "amd-9060xt", "nuc"],
+        model_files=["model.gguf"],
+    )
+
+    manifest = K8sService("nereidforge")._isvc_manifest(spec)
+    predictor = manifest["spec"]["predictor"]
+    assert "nodeSelector" not in predictor
+    assert predictor["affinity"] == {
+        "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+                "nodeSelectorTerms": [{
+                    "matchExpressions": [{
+                        "key": "kubernetes.io/hostname",
+                        "operator": "In",
+                        "values": ["amd-9060xt", "nuc"],
+                    }],
+                }],
+            },
+        },
+    }
+
+
+def test_manifest_rejects_node_and_nodes_together() -> None:
+    """A hard single-node pin and a candidate list are mutually exclusive."""
+    spec = InferenceServiceSpec(
+        name="model-gguf-conflict",
+        namespace="nereidforge",
+        model_uri="s3://bucket/models/demo/v1/",
+        runtime_type="kserve-llama-cpp-rpc",
+        artifact_format="gguf",
+        rpc_servers=["rpc-a.llm-serving.svc.cluster.local:50052"],
+        node="nuc",
+        nodes=["amd-9060xt"],
+        model_files=["model.gguf"],
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        K8sService("nereidforge")._isvc_manifest(spec)
+
+
 def test_direct_gguf_uri_downloads_from_its_parent_prefix(monkeypatch) -> None:
     """Legacy direct-file versions still produce a safe object download root."""
     monkeypatch.setattr(
@@ -493,7 +620,6 @@ def test_direct_gguf_uri_downloads_from_its_parent_prefix(monkeypatch) -> None:
         {"rpc_servers": []},
         {"rpc_servers": ["bad endpoint"]},
         {"gpu": "nvidia"},
-        {"node": "gpu-a"},
         {"gpu_count": 2},
         {"tensor_parallel_size": 1},
         {"artifact_format": "huggingface"},

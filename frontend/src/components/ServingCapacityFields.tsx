@@ -5,15 +5,17 @@
  * Customer-selected compute controls shared by the model and deployment pages.
  *
  * Values are optional for legacy CV runtimes and explicit for LLM serving.
- * They describe one predictor pod. GPU node pins become hard Kubernetes
- * hostname constraints; vLLM GPU count and tensor parallelism must fit on a
- * single node. llama.cpp RPC keeps the main predictor on CPU while accelerators
- * belong to existing RPC Workers. Directory entries may opt into scale-only
- * lifecycle bindings; otherwise they remain user-managed external endpoints.
+ * They describe one predictor pod. Predictor placement is always explicit:
+ * automatic scheduling, one hard-pinned node, a candidate-node list, or (for
+ * llama.cpp RPC only) colocation with the selected managed Worker node. vLLM
+ * GPU count and tensor parallelism must fit on a single node. llama.cpp RPC
+ * keeps the main predictor on CPU while accelerators belong to existing RPC
+ * Workers. Directory entries may opt into scale-only lifecycle bindings;
+ * otherwise they remain user-managed external endpoints.
  */
 
 import React, { useEffect } from 'react';
-import { Alert, Col, Form, Input, InputNumber, Modal, Radio, Row, Select } from 'antd';
+import { Alert, AutoComplete, Col, Form, Input, InputNumber, Modal, Radio, Row, Select } from 'antd';
 import { useTranslation } from 'react-i18next';
 import type { ComputeResource, RpcWorkerDirectoryEntry } from '@api/endpoints';
 import { formatBytes } from '../utils/format';
@@ -78,9 +80,44 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
   const hasManagedRpcWorker = rpcWorkers.some(worker => !!worker.deployment_name);
   const defaultRpcSelection = hasManagedRpcWorker ? 'auto' : 'manual';
   const rpcSelection = Form.useWatch('rpc_selection', form) || defaultRpcSelection;
+  const placementMode = Form.useWatch('placement_mode', form) || 'auto';
   const isVllm = mode === 'vllm';
   const isLlamaRpc = mode === 'llama-rpc';
   const isLlm = isVllm || isLlamaRpc;
+  // Only GPU predictors and the CPU-only llama.cpp RPC predictor accept an
+  // explicit placement constraint; plain CPU vision deployments stay automatic.
+  const supportsPlacement = isLlamaRpc || (!isLlamaRpc && selectedGpu !== 'cpu');
+  const gpuNodeOptions = (computeResources.find(r => r.device === selectedGpu)?.nodes || [])
+    .map(n => ({
+      value: n.node,
+      label: `${n.node} · ${n.count} ${t('pages.models.allocatableDevices')}${n.gpu_model ? ` (${n.gpu_model})` : ''}`,
+    }));
+  const knownNodeNames = Array.from(new Set([
+    ...computeResources.flatMap(r => (r.nodes || []).map(n => n.node)),
+    ...rpcWorkers.map(worker => worker.node || ''),
+  ].filter(Boolean))).sort();
+  const knownNodeOptions = knownNodeNames.map(name => ({ value: name, label: name }));
+  const managedWorkerNodeOptions = Array.from(new Set(
+    rpcWorkers
+      .filter(worker => worker.deployment_name && worker.node)
+      .map(worker => worker.node as string),
+  )).sort().map(name => ({ value: name, label: name }));
+  const nodeOptions = isLlamaRpc ? knownNodeOptions : gpuNodeOptions;
+  const placementOptions = [
+    { value: 'auto', label: t('pages.models.placementAuto') },
+    { value: 'node', label: t('pages.models.placementNode') },
+    { value: 'nodes', label: t('pages.models.placementNodes') },
+    ...(isLlamaRpc
+      ? [{ value: 'colocate', label: t('pages.models.placementColocate') }]
+      : []),
+  ];
+  const placementHint = placementMode === 'node'
+    ? t('pages.models.placementNodeHint')
+    : placementMode === 'nodes'
+      ? t('pages.models.placementNodesHint')
+      : placementMode === 'colocate'
+        ? t('pages.models.placementColocateHint')
+        : t('pages.models.predictorPlacementHint');
 
   useEffect(() => {
     if (!isLlm) {
@@ -92,6 +129,19 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
     if (!isLlamaRpc) {
       form.setFieldValue('rpc_servers', undefined);
       form.setFieldValue('rpc_selection', undefined);
+      form.setFieldValue('rpc_worker_nodes', undefined);
+      form.setFieldValue('colocate_predictor', false);
+    }
+    if (!supportsPlacement) {
+      form.setFieldValue('placement_mode', undefined);
+      form.setFieldValue('node', undefined);
+      form.setFieldValue('nodes', undefined);
+      form.setFieldValue('colocate_predictor', false);
+    } else {
+      const currentPlacement = form.getFieldValue('placement_mode');
+      if (!currentPlacement || (currentPlacement === 'colocate' && !isLlamaRpc)) {
+        form.setFieldValue('placement_mode', 'auto');
+      }
     }
     if (!isLlm) return;
 
@@ -105,9 +155,21 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
     // These are visible defaults, not merely placeholders. Only fill an empty
     // field so an operator's explicit quantity survives unrelated rerenders.
     if (!form.getFieldValue('cpu_request')) form.setFieldValue('cpu_request', '8');
-    if (!form.getFieldValue('memory_request')) form.setFieldValue('memory_request', '32Gi');
+    if (!form.getFieldValue('memory_request')) {
+      form.setFieldValue('memory_request', isLlamaRpc ? '16Gi' : '32Gi');
+    }
     if (isVllm && !form.getFieldValue('gpu_count')) form.setFieldValue('gpu_count', 1);
-  }, [defaultRpcSelection, form, hasManagedRpcWorker, isLlamaRpc, isLlm, isVllm, selectedVersion]);
+  }, [
+    defaultRpcSelection,
+    form,
+    hasManagedRpcWorker,
+    isLlamaRpc,
+    isLlm,
+    isVllm,
+    selectedGpu,
+    selectedVersion,
+    supportsPlacement,
+  ]);
 
   return (
     <>
@@ -130,25 +192,98 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
           message={t('pages.models.llamaRpcHint')}
         />
       )}
-      {!isLlamaRpc && selectedGpu !== 'cpu' && (
-        <Form.Item
-          name="node"
-          label={t('pages.models.nodePlacement')}
-          extra={t('pages.models.nodePlacementHint')}
-          initialValue=""
-        >
-          <Select
-            showSearch
-            optionFilterProp="label"
-            options={[
-              { value: '', label: t('pages.models.nodeAutomatic') },
-              ...(computeResources.find(r => r.device === selectedGpu)?.nodes || []).map(n => ({
-                value: n.node,
-                label: `${n.node} · ${n.count} ${t('pages.models.allocatableDevices')}${n.gpu_model ? ` (${n.gpu_model})` : ''}`,
-              })),
-            ]}
-          />
-        </Form.Item>
+      {supportsPlacement && (
+        <>
+          <Form.Item name="colocate_predictor" hidden valuePropName="checked">
+            <input type="checkbox" />
+          </Form.Item>
+          <Form.Item
+            name="placement_mode"
+            label={t('pages.models.predictorPlacement')}
+            extra={placementHint}
+            initialValue="auto"
+          >
+            <Radio.Group
+              optionType="button"
+              buttonStyle="solid"
+              onChange={(event) => {
+                const next = String(event.target.value || 'auto');
+                if (next !== 'node') form.setFieldValue('node', undefined);
+                if (next !== 'nodes') form.setFieldValue('nodes', undefined);
+                form.setFieldValue('colocate_predictor', next === 'colocate');
+              }}
+            >
+              {placementOptions.map(option => (
+                <Radio.Button key={option.value} value={option.value}>
+                  {option.label}
+                </Radio.Button>
+              ))}
+            </Radio.Group>
+          </Form.Item>
+          {placementMode === 'node' && (
+            isLlamaRpc ? (
+              <Form.Item
+                name="node"
+                label={t('pages.models.nodePlacement')}
+                extra={t('pages.models.placementNodeHint')}
+                rules={[{ required: true, message: t('pages.models.singleNodeRequired') }]}
+              >
+                <AutoComplete
+                  options={nodeOptions}
+                  placeholder={t('pages.models.nodePlaceholder')}
+                  filterOption={(input, option) => (
+                    String(option?.value || '').toLowerCase().includes(input.toLowerCase())
+                  )}
+                />
+              </Form.Item>
+            ) : (
+              <Form.Item
+                name="node"
+                label={t('pages.models.nodePlacement')}
+                extra={t('pages.models.placementNodeHint')}
+                rules={[{ required: true, message: t('pages.models.singleNodeRequired') }]}
+              >
+                <Select
+                  showSearch
+                  optionFilterProp="label"
+                  options={nodeOptions}
+                  placeholder={t('pages.models.nodePlaceholder')}
+                />
+              </Form.Item>
+            )
+          )}
+          {placementMode === 'nodes' && (
+            <Form.Item
+              name="nodes"
+              label={t('pages.models.placementNodes')}
+              extra={t('pages.models.placementNodesHint')}
+              rules={[
+                {
+                  validator(_rule, value) {
+                    const entries = Array.isArray(value)
+                      ? value.map(item => String(item ?? '').trim()).filter(Boolean)
+                      : [];
+                    if (!entries.length) {
+                      return Promise.reject(new Error(t('pages.models.candidateNodesRequired')));
+                    }
+                    if (entries.length > 16) {
+                      return Promise.reject(new Error(t('pages.models.candidateNodesTooMany')));
+                    }
+                    return Promise.resolve();
+                  },
+                },
+              ]}
+            >
+              <Select
+                mode="tags"
+                options={nodeOptions}
+                tokenSeparators={[',', ' ']}
+                placeholder={t('pages.models.candidateNodesPlaceholder')}
+                style={{ width: '100%' }}
+              />
+            </Form.Item>
+          )}
+        </>
       )}
       <Row gutter={16}>
         {isVllm && (
@@ -198,7 +333,7 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
             label={t('pages.models.memoryRequest')}
             extra={t('pages.models.resourceQuantityHint')}
           >
-            <Input placeholder={isLlm ? '32Gi' : '2Gi'} />
+            <Input placeholder={isLlamaRpc ? '16Gi' : isLlm ? '32Gi' : '2Gi'} />
           </Form.Item>
         </Col>
       </Row>
@@ -224,12 +359,48 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
               ? t('pages.models.rpcSelectionAutoHint')
               : t('pages.models.rpcSelectionManualHint')}
         >
-          <Radio.Group optionType="button" buttonStyle="solid">
+          <Radio.Group
+            optionType="button"
+            buttonStyle="solid"
+            onChange={(event) => {
+              if (event.target.value !== 'auto') {
+                form.setFieldValue('rpc_worker_nodes', undefined);
+              }
+            }}
+          >
             <Radio.Button value="auto" disabled={!hasManagedRpcWorker}>
               {t('pages.models.rpcSelectionAuto')}
             </Radio.Button>
             <Radio.Button value="manual">{t('pages.models.rpcSelectionManual')}</Radio.Button>
           </Radio.Group>
+        </Form.Item>
+      )}
+      {isLlamaRpc && rpcSelection === 'auto' && (
+        <Form.Item
+          name="rpc_worker_nodes"
+          label={t('pages.models.rpcWorkerNodes')}
+          extra={t('pages.models.rpcWorkerNodesHint')}
+          rules={[
+            {
+              validator(_rule, value) {
+                const entries = Array.isArray(value)
+                  ? value.map(item => String(item ?? '').trim()).filter(Boolean)
+                  : [];
+                if (entries.length > 16) {
+                  return Promise.reject(new Error(t('pages.models.candidateNodesTooMany')));
+                }
+                return Promise.resolve();
+              },
+            },
+          ]}
+        >
+          <Select
+            mode="tags"
+            options={managedWorkerNodeOptions}
+            tokenSeparators={[',', ' ']}
+            placeholder={t('pages.models.rpcWorkerNodesPlaceholder')}
+            style={{ width: '100%' }}
+          />
         </Form.Item>
       )}
       {isLlamaRpc && rpcSelection === 'manual' && (

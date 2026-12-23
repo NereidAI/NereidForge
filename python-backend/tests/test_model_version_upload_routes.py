@@ -728,13 +728,40 @@ def test_gguf_deploy_enqueues_external_rpc_topology() -> None:
     assert params["memory_request"] == "48Gi"
 
 
+def test_gguf_deploy_carries_candidate_nodes(monkeypatch) -> None:
+    """Multiple candidate nodes reach the deploy task in canonical order."""
+    monkeypatch.setattr(
+        "app.clients.gpu_capacity.validate_cpu_node_placement",
+        lambda _node: None,
+    )
+    model, _bundle = _gguf_version()
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy",
+        json={
+            "gpu": "cpu",
+            "rpc_servers": ["worker-a.lan:50052"],
+            "nodes": ["nuc", "amd-9060xt"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    params = client.app.state.route_db.tasks[0].params
+    assert params["node"] == ""
+    assert params["nodes"] == ["amd-9060xt", "nuc"]
+
+
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
         ({"rpc_servers": []}, "at least one"),
         ({"rpc_servers": ["http://worker:50052"]}, "invalid RPC"),
         ({"gpu": "nvidia"}, "CPU-only"),
-        ({"node": "amd-9060xt"}, "non-CPU accelerator vendor"),
+        ({"node": "Bad Node"}, "node must be a valid Kubernetes node name"),
+        ({"node": "nuc", "nodes": ["amd-9060xt"]}, "mutually exclusive"),
+        ({"nodes": ["Bad Node"]}, "must be a valid Kubernetes name"),
+        ({"colocate_predictor": True, "node": "nuc"}, "cannot be combined"),
+        ({"rpc_worker_nodes": ["nuc"]}, "only when rpc_selection is auto"),
+        ({"colocate_predictor": True}, "node metadata"),
         ({"gpu_count": 2}, "does not request GPUs"),
         ({"tensor_parallel_size": 2}, "tensor_parallel_size"),
         ({"runtime_type": "kserve-vllm"}, "GGUF artifacts require"),

@@ -2191,6 +2191,7 @@ class Worker:
             rpc_servers=rpc_servers,
             gpu=str(params.get("gpu", "cpu")),
             node=str(params.get("node") or ""),
+            nodes=[str(item) for item in (params.get("nodes") or [])],
             gpu_count=int(params.get("gpu_count") or 1),
             tensor_parallel_size=params.get("tensor_parallel_size") or None,
             max_model_len=params.get("max_model_len") or None,
@@ -2198,7 +2199,8 @@ class Worker:
                 params.get("cpu_request") or ("8" if is_llm else "1")
             ),
             memory_request=str(
-                params.get("memory_request") or ("32Gi" if is_llm else "2Gi")
+                params.get("memory_request")
+                or ("16Gi" if artifact_format == FORMAT_GGUF else ("32Gi" if is_llm else "2Gi"))
             ),
             replicas=1,
             model_files=model_files,

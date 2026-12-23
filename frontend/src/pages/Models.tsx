@@ -1717,7 +1717,12 @@ const Models: React.FC = () => {
             >
               <Select
                 disabled={deployMode === 'vllm'}
-                onChange={() => deployForm.setFieldValue('node', '')}
+                onChange={() => {
+                  deployForm.setFieldValue('placement_mode', 'auto');
+                  deployForm.setFieldValue('node', undefined);
+                  deployForm.setFieldValue('nodes', []);
+                  deployForm.setFieldValue('colocate_predictor', false);
+                }}
                 options={deployMode === 'vllm' ? [
                   { value: 'nvidia', label: 'NVIDIA CUDA' },
                 ] : [

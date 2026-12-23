@@ -511,6 +511,9 @@ class InferenceServiceSpec:
     gpu: str = "0"
     # Optional Kubernetes hostname pin; empty preserves scheduler placement.
     node: str = ""
+    # Optional candidate hostnames for restricted scheduler placement; mutually
+    # exclusive with ``node`` and rendered as a required nodeAffinity In term.
+    nodes: list[str] = field(default_factory=list)
     gpu_count: int = 1
     tensor_parallel_size: Optional[int] = None
     max_model_len: Optional[int] = None
@@ -585,6 +588,18 @@ class K8sService:
         mem_req = validate_resource_quantity(spec.memory_request or "2Gi", "memory_request")
         gpu = spec.gpu or "0"
         node = normalize_node_name(spec.node)
+        if node and spec.nodes:
+            raise ValueError("node and nodes are mutually exclusive")
+        nodes: list[str] = []
+        seen_nodes: set[str] = set()
+        for raw_node in spec.nodes or []:
+            candidate = normalize_node_name(raw_node)
+            if not candidate:
+                raise ValueError("nodes entries must be non-empty Kubernetes node names")
+            if candidate not in seen_nodes:
+                seen_nodes.add(candidate)
+                nodes.append(candidate)
+        nodes.sort()
         runtime_type = spec.runtime_type or "openvino"
         rt_lower = runtime_type.lower()
         is_triton = "triton" in rt_lower
@@ -662,10 +677,10 @@ class K8sService:
             )
         accel = ACCELERATOR_PROFILES.get(vendor, ACCELERATOR_PROFILES["cpu"])
         gpu_resource = accel["resource"]
-        if node and not gpu_resource:
+        if (node or nodes) and not gpu_resource and not is_llama:
             raise ValueError(
-                "node selection requires an accelerator vendor; the llama.cpp "
-                "RPC main predictor and CPU runtimes use automatic placement"
+                "node selection requires an accelerator vendor; only the "
+                "llama.cpp RPC main predictor supports CPU-only node placement"
             )
         node_selector = dict(accel.get("node_selector") or {})
         if node:
@@ -673,6 +688,23 @@ class K8sService:
             # node currently advertises the requested resource, while Kubernetes
             # remains responsible for free-device and all other Pod scheduling.
             node_selector["kubernetes.io/hostname"] = node
+        predictor_affinity: dict[str, Any] = {}
+        if nodes:
+            # Multiple candidate nodes need nodeAffinity because nodeSelector
+            # cannot express an In-list; Kubernetes still chooses the final node.
+            predictor_affinity = {
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [{
+                            "matchExpressions": [{
+                                "key": "kubernetes.io/hostname",
+                                "operator": "In",
+                                "values": nodes,
+                            }],
+                        }],
+                    },
+                },
+            }
         is_intel_gpu = vendor == "intel" and is_openvino and gpu_resource
         image = spec.runtime_image or ""
         if not image:
@@ -989,6 +1021,7 @@ class K8sService:
             **({"annotations": predictor_annotations} if predictor_annotations else {}),
             "serviceAccountName": "kserve",
             **({"nodeSelector": node_selector} if node_selector else {}),
+            **({"affinity": predictor_affinity} if predictor_affinity else {}),
             **({"volumes": volumes} if volumes else {}),
         }
         if is_llama:
