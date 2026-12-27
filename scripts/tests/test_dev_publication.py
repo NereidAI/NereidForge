@@ -760,7 +760,12 @@ class DevelopmentPublicationTest(unittest.TestCase):
         compat = 'export LD_LIBRARY_PATH="/usr/local/cuda/compat${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}";'
         self.assertGreaterEqual(text.count(compat), 3)
         self.assertNotIn("ENV LD_LIBRARY_PATH=/usr/local/cuda/compat", text)
-        self.assertIn("pip uninstall -y torch torchvision torchaudio torchelastic triton", text)
+        # The CUDA 13 / Python 3.12 base is PEP 668 externally managed, so
+        # the torch uninstall also passes --break-system-packages.
+        self.assertIn(
+            "pip uninstall --break-system-packages -y torch torchvision torchaudio torchelastic triton",
+            text,
+        )
         self.assertEqual(text.count("pip check"), 2)
         self.assertIn("rm -rf /opt/nf-trainer-sdk && pip check", text)
         self.assertIn('repo_dir="$(python -c', text)
