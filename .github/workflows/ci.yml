@@ -296,6 +296,17 @@ jobs:
           sbom: false
           cache-from: type=gha,scope=inference-model-server-llama-cpp
           cache-to: type=gha,mode=max,scope=inference-model-server-llama-cpp
+      - name: Warm CUDA RPC Worker (single-arch exception, treaty §19.2.1)
+        uses: docker/build-push-action@v6
+        with:
+          context: builders/inference-rpc-cuda
+          file: builders/inference-rpc-cuda/Dockerfile
+          platforms: linux/amd64
+          push: false
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=inference-rpc-cuda
+          cache-to: type=gha,mode=max,scope=inference-rpc-cuda
       - name: Warm Intel GPU OVMS (single-arch exception, treaty §19.2.1)
         uses: docker/build-push-action@v6
         with:
