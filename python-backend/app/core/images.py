@@ -21,7 +21,9 @@ different version than the backend.
 
 NOT covered (keep their own tags):
   * Upstream images: python:3.14-slim,
-    pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel (CUDA trainer base, ADR-023),
+    pytorch/pytorch:2.14.1-cuda13.0-cudnn9-devel (CUDA trainer base, ADR-023;
+    the legacy local-only kfp-pipelines/docker/Dockerfile.trainer-llm helper
+    still pins pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel),
     rocm/pytorch:rocm7.2_..., intel/intel-gpu-plugin:0.36.0, ...
   * prediction/jupyter-base keeps its Python-version tag (py3.12) by product
     decision (rebuild-in-place dual-use workbench image).
