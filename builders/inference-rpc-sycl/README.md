@@ -1,5 +1,4 @@
-# Copyright (C) 2026 NereidAI
-# SPDX-License-Identifier: Apache-2.0
+<!-- Copyright (C) 2026 NereidAI; SPDX-License-Identifier: Apache-2.0 -->
 
 # inference-rpc-sycl
 

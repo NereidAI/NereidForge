@@ -37,7 +37,7 @@ ARG LEVEL_ZERO_VERSION
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates cmake ninja-build wget libssl-dev pkg-config \
-        g++ make git curl \
+        g++ make git \
     && rm -rf /var/lib/apt/lists/*
 
 # oneAPI Deep Learning Essentials (icx/icpx, oneMKL, oneDNN, SYCL runtime)
@@ -60,9 +60,9 @@ RUN wget -q "https://github.com/oneapi-src/level-zero/releases/download/v${LEVEL
 
 # Build ggml-rpc-server (plus llama-cli/llama-server for smoke tests) from
 # the pinned commit. GGML_SYCL_F16=ON selects the FP16 code path.
-RUN curl -fSL --retry 3 \
+RUN wget -q --tries=3 \
         "https://github.com/ggml-org/llama.cpp/archive/${LLAMA_CPP_COMMIT}.tar.gz" \
-        -o /tmp/llama.tar.gz \
+        -O /tmp/llama.tar.gz \
     && mkdir -p /tmp/llama-src && tar -xzf /tmp/llama.tar.gz --strip-components=1 -C /tmp/llama-src \
     && bash -c 'source /opt/intel/oneapi/setvars.sh \
         && cmake -S /tmp/llama-src -B /tmp/llama-build -G Ninja \
@@ -83,7 +83,7 @@ RUN curl -fSL --retry 3 \
             ldd "$bin" 2>/dev/null | sed -n "s/.* => \([^ ]*\) (.*/\1/p" | while read -r lib; do \
                 case "$lib" in \
                     /usr/lib/*|/lib/*) ;; \
-                    *) cp -L --parents=false "$lib" /opt/rpc/lib/ 2>/dev/null || true ;; \
+                    *) cp -L "$lib" /opt/rpc/lib/ 2>/dev/null || true ;; \
                 esac; \
             done; \
         done' \
@@ -130,11 +130,21 @@ COPY --from=build /opt/rpc/ /opt/rpc/
 # oneAPI runtime libraries live next to the binaries; setvars.sh is not
 # sourced at runtime, so LD_LIBRARY_PATH carries the same lookup.
 ENV LD_LIBRARY_PATH=/opt/rpc:/opt/rpc/lib
-# Smoke test only: --help initializes the SYCL backend, which fails
-# without /dev/dri, so check that every library resolves instead.
-# Device enumeration is validated at runtime with /dev/dri mounted.
-RUN chmod +x /opt/rpc/ggml-rpc-server /opt/rpc/llama-cli /opt/rpc/llama-server /opt/rpc/sycl-ls \
-    && test "$(ldd /opt/rpc/ggml-rpc-server /opt/rpc/llama-cli /opt/rpc/llama-server /opt/rpc/sycl-ls 2>/dev/null | grep -c 'not found')" -eq 0
+# CI builders have no /dev/dri, and `ggml-rpc-server --help` initializes the
+# SYCL backend, so the build gate verifies linkage instead: chmod fails first
+# if a binary is missing, then ldd must report no unresolved libraries. Real
+# device enumeration and inference are validated at runtime with /dev/dri.
+RUN set -eu; \
+    chmod +x /opt/rpc/ggml-rpc-server /opt/rpc/llama-cli /opt/rpc/llama-server /opt/rpc/sycl-ls; \
+    ldd /opt/rpc/ggml-rpc-server /opt/rpc/llama-cli /opt/rpc/llama-server /opt/rpc/sycl-ls \
+        > /tmp/rpc-ldd.txt 2>&1 || true; \
+    if grep -q 'not found' /tmp/rpc-ldd.txt; then \
+        echo "Unresolved shared libraries under /opt/rpc:" >&2; \
+        grep 'not found' /tmp/rpc-ldd.txt >&2; \
+        rm -f /tmp/rpc-ldd.txt; \
+        exit 1; \
+    fi; \
+    rm -f /tmp/rpc-ldd.txt
 
 WORKDIR /opt/rpc
 CMD ["/opt/rpc/ggml-rpc-server", "-H", "0.0.0.0", "-p", "50052", "-c"]
