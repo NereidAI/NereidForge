@@ -262,7 +262,9 @@ class BuilderDockerfileContractTest(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("torch.__version__.startswith('2.14.1')", llm)
-        self.assertIn("driver >= 575", llm)
+        # torch+cu130 needs the R580 driver floor (CUDA 13.0); the 575 floor
+        # is only valid for the Paddle image's bundled CUDA 12.9 runtime.
+        self.assertIn("driver >= 580", llm)
         paddle = (BUILDERS / "trainer-paddle" / "Dockerfile.cu").read_text(
             encoding="utf-8"
         )

@@ -8,7 +8,8 @@
 # pattern. This layer adds SeaweedFS S3 glue, the pinned LLaMA-Factory
 # release and the NereidForge entrypoint. Do not merge vendors into one
 # image; each accelerator keeps its own builder/tag (ADR-012).
-# Host requirement: NVIDIA driver >= 575 (CUDA 13.0 minimum, R580).
+# Host requirement: NVIDIA driver >= 580 (R580 is the CUDA 13.0 minimum;
+# the >= 575 floor belongs to the Paddle image's bundled CUDA 12.9 wheels).
 ARG BASE_IMAGE=pytorch/pytorch:2.14.1-cuda13.0-cudnn9-devel
 FROM ${BASE_IMAGE}
 ARG VERSION=0.0.0-dev
