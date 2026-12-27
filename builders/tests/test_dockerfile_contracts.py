@@ -186,23 +186,23 @@ class BuilderDockerfileContractTest(unittest.TestCase):
         self.assertIn(f"ARG BASE_IMAGE={cu13_base}", cu)
         self.assertIn("torch.__version__.startswith('2.14.1')", cu)
         self.assertIn("torchvision.__version__.startswith('0.29.1')", cu)
-        # The paddle and LLM CUDA trainers deliberately keep the shared CUDA
-        # 12.8 / torch 2.8 base: PaddlePaddle GPU wheels track CUDA 12.x and
-        # the LLM stack is validated there. Moving them is a separate
-        # decision that must fail this test.
-        legacy_base = "pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel"
+        # The paddle and LLM CUDA trainers share the same CUDA 13.0 /
+        # torch 2.14.1 base: PaddlePaddle GPU wheels are selected as cp312
+        # builds from the cu129 index and LLaMA-Factory 0.9.5 accepts
+        # torch>=2.4. A downgrade of either must fail this offline gate.
         for relative_path in (
             "trainer-paddle/Dockerfile.cu",
             "trainer-llm-cu/Dockerfile",
         ):
             text = (BUILDERS / relative_path).read_text(encoding="utf-8")
-            self.assertIn(f"ARG BASE_IMAGE={legacy_base}", text)
-        # The shell resolver must carry both coordinates: the shared legacy
-        # base and the torch-trainer-only CUDA 13 base.
+            self.assertIn(f"ARG BASE_IMAGE={cu13_base}", text)
+            self.assertNotIn("2.8.0-cuda12.8", text)
+        # The shell resolver must carry both coordinates: the shared CUDA
+        # base and its vision-trainer alias.
         config = (ROOT / "scripts" / "lib" / "config.sh").read_text(
             encoding="utf-8"
         )
-        self.assertIn(f'IMG_PYTORCH_CUDA="{legacy_base}"', config)
+        self.assertIn(f'IMG_PYTORCH_CUDA="{cu13_base}"', config)
         self.assertIn(f'IMG_PYTORCH_CUDA_TORCH="{cu13_base}"', config)
 
     def test_cu13_base_pip_installs_opt_out_of_pep668_externally_managed(self):
@@ -233,6 +233,41 @@ class BuilderDockerfileContractTest(unittest.TestCase):
                 install,
                 f"PEP 668: every pip install needs --break-system-packages: {install[:80]}",
             )
+
+    def test_cuda13_llm_and_paddle_pip_installs_opt_out_of_pep668(self):
+        """The CUDA 13.0 / Python 3.12 bases ship EXTERNALLY-MANAGED, so
+        every pip install in the LLM and Paddle CUDA builders must pass
+        --break-system-packages, and both must fail fast off Python 3.12
+        (the Paddle cu129 wheel selection is cp312)."""
+        for relative_path in (
+            "trainer-llm-cu/Dockerfile",
+            "trainer-paddle/Dockerfile.cu",
+        ):
+            text = (BUILDERS / relative_path).read_text(encoding="utf-8")
+            logical_lines = text.replace("\\\n", " ").splitlines()
+            pip_installs = [
+                line
+                for line in logical_lines
+                if "pip install" in line and not line.lstrip().startswith("#")
+            ]
+            self.assertTrue(pip_installs, relative_path)
+            for install in pip_installs:
+                self.assertIn(
+                    "--break-system-packages",
+                    install,
+                    f"PEP 668: {relative_path}: {install[:80]}",
+                )
+            self.assertIn("(3, 12)", text, relative_path)
+        llm = (BUILDERS / "trainer-llm-cu" / "Dockerfile").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("torch.__version__.startswith('2.14.1')", llm)
+        self.assertIn("driver >= 575", llm)
+        paddle = (BUILDERS / "trainer-paddle" / "Dockerfile.cu").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("cp312", paddle)
+        self.assertNotIn("(3, 11)", paddle)
 
     def test_rocm_trainers_pin_an_rdna4_capable_stack_without_a_gpu(self):
         """ROCm 7.2 is the first release with gfx1200 userspace (pit 329).
@@ -314,7 +349,10 @@ class BuilderDockerfileContractTest(unittest.TestCase):
         compat = 'export LD_LIBRARY_PATH="/usr/local/cuda/compat${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}";'
         self.assertGreaterEqual(text.count(compat), 3)
         self.assertNotIn("ENV LD_LIBRARY_PATH=/usr/local/cuda/compat", text)
-        self.assertIn("pip uninstall -y torch torchvision torchaudio torchelastic triton", text)
+        self.assertIn(
+            "pip uninstall --break-system-packages -y torch torchvision torchaudio torchelastic triton",
+            text,
+        )
         self.assertEqual(text.count("pip check"), 2)
         self.assertIn("rm -rf /opt/nf-trainer-sdk && pip check", text)
         self.assertIn('repo_dir="$(python -c', text)

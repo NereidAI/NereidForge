@@ -57,8 +57,8 @@ BUILD_DATE="${BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 
 case "$VENDOR" in
     cu)
-        # The vision torch trainer converges on torch 2.14.1/CUDA 13.0; the
-        # paddle and LLM CUDA trainers keep the shared 2.8.0/CUDA 12.8 base.
+        # All CUDA trainers share the torch 2.14.1/CUDA 13.0 base
+        # (IMG_PYTORCH_CUDA_TORCH is the same coordinate as IMG_PYTORCH_CUDA).
         if [ "$KIND" = "torch" ]; then
             base="$IMG_PYTORCH_CUDA_TORCH"
         else

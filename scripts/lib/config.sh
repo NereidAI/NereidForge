@@ -70,16 +70,18 @@ IMG_LABEL_STUDIO_ML_BACKEND="heartexlabs/label-studio-ml-backend:$LABEL_STUDIO_V
 IMG_OPA="openpolicyagent/opa:1.12.2"
 IMG_PYTHON_BASE="python:3.11-slim"
 IMG_PYTHON_314_BASE="python:3.14-slim"
-# CUDA vendor-trainer base (ADR-023): the official PyTorch CUDA 12.8 devel
-# image carries sm_120 Blackwell cubins (RTX 50-series) plus sm_80/86/89/90.
-# It replaced hiyouga/llamafactory:0.9.4, whose torch 2.6+cu124 build stops at
-# sm_90. LLaMA-Factory itself is pip-pinned inside the trainer Dockerfiles.
-# The paddle/llm CUDA trainers stay on this 2.8.0 base: PaddlePaddle GPU wheels
-# track CUDA 12.x and the LLM stack is validated on it.
-IMG_PYTORCH_CUDA="pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel"
-# Vision torch trainer only: the uniform torch 2.14.1 line (CUDA 13.0 devel,
-# Ubuntu 24.04 / Python 3.12), converged with cpu/rocm/xpu; sm_120 coverage is
-# asserted at build time. Host driver gate: NVIDIA >= R580 (CUDA 13.0 minimum).
+# CUDA vendor-trainer base (ADR-023): the official PyTorch CUDA 13.0 devel
+# image carries torch 2.14.1 with sm_120 Blackwell cubins (RTX 50-series)
+# plus sm_80/86/89/90, on Ubuntu 24.04 / Python 3.12. It replaced
+# hiyouga/llamafactory:0.9.4, whose torch 2.6+cu124 build stops at sm_90.
+# LLaMA-Factory itself is pip-pinned inside the trainer Dockerfiles. All
+# CUDA trainers (vision, paddle, LLM) share this base; PaddlePaddle GPU
+# wheels are selected as cp312 builds from the injected cu129 index.
+# Host driver gate: NVIDIA >= R580 (CUDA 13.0 minimum).
+IMG_PYTORCH_CUDA="pytorch/pytorch:2.14.1-cuda13.0-cudnn9-devel"
+# Alias kept for the vision torch trainer: the same uniform torch 2.14.1
+# line, converged with cpu/rocm/xpu; sm_120 coverage is asserted at build
+# time.
 IMG_PYTORCH_CUDA_TORCH="pytorch/pytorch:2.14.1-cuda13.0-cudnn9-devel"
 # Upstream has no short "rocm7.2" tag; use the full py3.12/ubuntu24.04 tag.
 # ROCm 7.2 is the first production release with RDNA4/gfx1200 userspace (pit 329).
