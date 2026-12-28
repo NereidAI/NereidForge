@@ -10,15 +10,15 @@
 # - xpu publishes the 6 Intel-XPU images (vendor base, torch/LLM trainers,
 #   XPU evaluator, the OpenVINO model server and the SYCL RPC Worker);
 # - cu publishes the 4 NVIDIA CUDA images (three trainers plus the CUDA RPC Worker);
-# - rocm publishes the 2 AMD ROCm trainers;
-# - full publishes all 24 builder images, i.e. the union of the four hardware
+# - rocm publishes the 3 AMD ROCm images (two trainers plus the HIP RPC Worker);
+# - full publishes all 25 builder images, i.e. the union of the four hardware
 #   partitions.
 # Profile membership AND build specs are single-sourced in
 # builders/image-inventory.json ("profiles" and per-image "dev_build"). The
 # preflight job composes profile-filtered dynamic matrices through
 # scripts/lib/dev_image_publication.py (which delegates membership/tiering to
 # scripts/lib/dev_build_matrix.py), so a rocm dispatch schedules exactly its
-# two rocm runner jobs instead of expanding every builder entry and skipping
+# three rocm runner jobs instead of expanding every builder entry and skipping
 # all non-rocm jobs at the step level. Unchanged builder inputs reuse the
 # verified floating digest and promote it to the current publication tag.
 # The two application images (nereidforge-backend/nereidforge-frontend) keep
@@ -117,11 +117,11 @@ jobs:
           test "$GITHUB_REF_TYPE" = branch
           test "$GITHUB_REF_NAME" = main
           case "$IMAGE_PROFILE" in
-            full) expected_count=24 ;;
+            full) expected_count=25 ;;
             core) expected_count=12 ;;
             xpu) expected_count=6 ;;
             cu) expected_count=4 ;;
-            rocm) expected_count=2 ;;
+            rocm) expected_count=3 ;;
             backend-frontend) expected_count=2 ;;
             *) echo "::error::Unsupported image profile: $IMAGE_PROFILE"; exit 2 ;;
           esac

@@ -40,6 +40,7 @@ def _composed_profile_names(profile):
     return {entry["name"] for tier in matrices.values() for entry in tier}
 AMD_NVIDIA_IMAGES = {
     "inference-rpc-cuda",
+    "inference-rpc-hip",
     "trainer-llm-cu",
     "trainer-llm-rocm",
     "trainer-paddle-cu",
@@ -50,6 +51,7 @@ EXPECTED_IMAGES = {
     "inference-model-server-llama-cpp",
     "inference-model-server-openvino-xpu",
     "inference-rpc-cuda",
+    "inference-rpc-hip",
     "inference-rpc-sycl",
     "ml-backend",
     "ml-backend-custom",
@@ -75,7 +77,7 @@ EXPECTED_IMAGES = {
     "trainer-xpu-base",
 }
 # The two application images are exclusive to the backend-frontend profile;
-# hardware profiles select only the 24 builder images.
+# hardware profiles select only the 25 builder images.
 APPLICATION_IMAGES = {"nereidforge-backend", "nereidforge-frontend"}
 HARDWARE_IMAGES = EXPECTED_IMAGES - APPLICATION_IMAGES
 
@@ -139,10 +141,10 @@ class DevelopmentPublicationTest(unittest.TestCase):
             self.assertNotIn("path-scope", job_block(self.text, name))
 
     def test_complete_image_snapshot_is_published_before_the_three_charts(self):
-        self.assertEqual(len(EXPECTED_IMAGES), 26)
+        self.assertEqual(len(EXPECTED_IMAGES), 27)
         applications = matrix_names(self.text, "publish-applications")
         # Hardware jobs schedule preflight dynamic matrices; the full profile
-        # composes the complete 22-image builder snapshot.
+        # composes the complete 25-image builder snapshot.
         hardware = _composed_profile_names("full")
         # The application images never enter the hardware matrices, and the
         # hardware job blocks must not carry any static include entries.
@@ -170,11 +172,11 @@ class DevelopmentPublicationTest(unittest.TestCase):
         preflight = job_block(self.text, "preflight")
         self.assertIn('case "$IMAGE_PROFILE" in', preflight)
         for profile_name, size in (
-            ("full", 24),
+            ("full", 25),
             ("core", 12),
             ("xpu", 6),
             ("cu", 4),
-            ("rocm", 2),
+            ("rocm", 3),
         ):
             self.assertIn(f"{profile_name}) expected_count={size}", preflight)
         # Profile membership is single-sourced in the builder inventory; the
@@ -239,11 +241,11 @@ class DevelopmentPublicationTest(unittest.TestCase):
         base/dependent tiering, so no excluded image ever consumes a runner."""
         inventory = json.loads(INVENTORY_PATH.read_text(encoding="utf-8"))
         expected_sizes = {
-            "full": 24,
+            "full": 25,
             "core": 12,
             "xpu": 6,
             "cu": 4,
-            "rocm": 2,
+            "rocm": 3,
         }
         seen_sets = []
         for profile, size in expected_sizes.items():
@@ -281,7 +283,10 @@ class DevelopmentPublicationTest(unittest.TestCase):
             for right in partitions[index + 1:]:
                 self.assertTrue(left.isdisjoint(right))
         self.assertEqual(core | xpu | cu | rocm, full)
-        self.assertEqual(rocm, {"trainer-llm-rocm", "trainer-torch-rocm"})
+        self.assertEqual(
+            rocm,
+            {"inference-rpc-hip", "trainer-llm-rocm", "trainer-torch-rocm"},
+        )
         self.assertEqual(
             cu,
             {
@@ -310,7 +315,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
                 [],
             )
         self.assertEqual(
-            len(dev_build_matrix.compose_matrices(inventory, "full")["base"]), 19
+            len(dev_build_matrix.compose_matrices(inventory, "full")["base"]), 20
         )
         self.assertEqual(
             len(dev_build_matrix.compose_matrices(inventory, "full")["dependent"]), 5
@@ -329,7 +334,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
         entries = json.loads(result.stdout)
         self.assertEqual(
             {entry["name"] for entry in entries},
-            {"trainer-llm-rocm", "trainer-torch-rocm"},
+            {"inference-rpc-hip", "trainer-llm-rocm", "trainer-torch-rocm"},
         )
         rejected = subprocess.run(
             ["python3", "scripts/lib/dev_build_matrix.py", "rocm", "bogus-tier"],

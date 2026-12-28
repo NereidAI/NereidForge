@@ -13,6 +13,7 @@
 # into the image; libcuda.so.1 is intentionally left to the host driver,
 # matching the existing host-root Worker deployments.
 ARG CUDA_IMAGE=nvidia/cuda:12.8.1-devel-ubuntu24.04
+ARG UBUNTU_BASE_IMAGE=ubuntu:24.04
 ARG LLAMA_CPP_COMMIT=e2dd959dea2a65f86019e6e99ad0c593d58eded1
 ARG LLAMA_CPP_ARCH=86
 
@@ -49,7 +50,7 @@ RUN curl -fSL --retry 3 \
     && cp -a /usr/local/cuda/lib64/libcudart.so* /usr/local/cuda/lib64/libcublas.so* \
         /usr/local/cuda/lib64/libcublasLt.so* /opt/rpc/
 
-FROM ubuntu:24.04 AS runtime
+FROM ${UBUNTU_BASE_IMAGE} AS runtime
 
 ARG VERSION=0.0.0-dev
 ARG GIT_SHA=unknown

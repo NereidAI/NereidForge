@@ -103,6 +103,7 @@ expected = {
     "inference-model-server-llama-cpp",
     "inference-model-server-openvino-xpu",
     "inference-rpc-cuda",
+    "inference-rpc-hip",
     "inference-rpc-sycl",
     "ml-backend",
     "ml-backend-custom",
