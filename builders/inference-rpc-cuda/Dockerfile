@@ -35,7 +35,8 @@ RUN apt-get update && apt-get install -y --allow-change-held-packages \
 # SONAME in the stub directory so the executable link can resolve the
 # transitive reference from libggml-cuda without a host driver. The runtime
 # stage does not copy the stub, so the deployed image still uses the host
-# driver (libcuda.so.1) at run time.
+# driver (libcuda.so.1) at run time. NCCL is disabled: this Worker serves a
+# single GPU and the runtime image intentionally ships no NCCL library.
 RUN curl -fSL --retry 3 \
         "https://github.com/ggml-org/llama.cpp/archive/${LLAMA_CPP_COMMIT}.tar.gz" \
         -o /tmp/llama.tar.gz \
@@ -46,6 +47,7 @@ RUN curl -fSL --retry 3 \
         -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
         -DCUDAToolkit_ROOT=/usr/local/cuda-12.8 \
         -DGGML_CUDA=ON -DGGML_RPC=ON -DGGML_VULKAN=OFF -DGGML_NATIVE=OFF \
+        -DGGML_CUDA_NCCL=OFF \
         -DCMAKE_CUDA_ARCHITECTURES=${LLAMA_CPP_ARCH} \
         -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF \
         -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
