@@ -7,11 +7,11 @@
 # - core publishes the 12 vendor-neutral pipeline images (runtime base,
 #   converters, ml-backend, llama.cpp server, notebook workbench,
 #   optimizer/evaluator and the CPU trainers);
-# - xpu publishes the 5 Intel-XPU images (vendor base, torch/LLM trainers,
-#   XPU evaluator and the OpenVINO model server);
-# - cu publishes the 3 NVIDIA CUDA trainers;
+# - xpu publishes the 6 Intel-XPU images (vendor base, torch/LLM trainers,
+#   XPU evaluator, the OpenVINO model server and the SYCL RPC Worker);
+# - cu publishes the 4 NVIDIA CUDA images (three trainers plus the CUDA RPC Worker);
 # - rocm publishes the 2 AMD ROCm trainers;
-# - full publishes all 22 builder images, i.e. the union of the four hardware
+# - full publishes all 24 builder images, i.e. the union of the four hardware
 #   partitions.
 # Profile membership AND build specs are single-sourced in
 # builders/image-inventory.json ("profiles" and per-image "dev_build"). The
@@ -117,10 +117,10 @@ jobs:
           test "$GITHUB_REF_TYPE" = branch
           test "$GITHUB_REF_NAME" = main
           case "$IMAGE_PROFILE" in
-            full) expected_count=22 ;;
+            full) expected_count=24 ;;
             core) expected_count=12 ;;
-            xpu) expected_count=5 ;;
-            cu) expected_count=3 ;;
+            xpu) expected_count=6 ;;
+            cu) expected_count=4 ;;
             rocm) expected_count=2 ;;
             backend-frontend) expected_count=2 ;;
             *) echo "::error::Unsupported image profile: $IMAGE_PROFILE"; exit 2 ;;
