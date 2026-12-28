@@ -20,7 +20,8 @@
 # scripts/lib/dev_build_matrix.py), so a rocm dispatch schedules exactly its
 # three rocm runner jobs instead of expanding every builder entry and skipping
 # all non-rocm jobs at the step level. Unchanged builder inputs reuse the
-# verified floating digest and promote it to the current publication tag.
+# verified matching digest (floating alias or prior immutable dev tag) and
+# promote it to the current publication tag.
 # The two application images (nereidforge-backend/nereidforge-frontend) keep
 # exact-SHA reuse because the frontend compiles VITE_APP_VERSION into its
 # bundle; they are published exclusively by backend-frontend.
@@ -208,9 +209,11 @@ jobs:
         run: |
           set -euo pipefail
           # The planner hashes every context file, Dockerfile, platform and
-          # effective build arg, resolves mutable bases to digests, and only
-          # reuses a floating image carrying the matching fingerprint and a
-          # readable source immutable tag. Registry errors fail closed.
+          # effective build arg, resolves mutable bases to digests, and reuses
+          # an image only when its fingerprint matches: the floating alias
+          # first, then prior immutable dev tags (so a failed run's successful
+          # builds still save rebuilding). Reused digests are retagged to this
+          # run's immutable tag; registry errors fail closed.
           python3 scripts/lib/dev_image_publication.py plan "$IMAGE_PROFILE"
 
   publish-applications:

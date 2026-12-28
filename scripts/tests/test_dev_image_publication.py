@@ -75,6 +75,11 @@ class FakeOras(publication.Oras):
         self.promotions.append((repository, image_digest, tag))
         self.tags[f"{repository}:{tag}"] = image_digest
 
+    def list_tags(self, repository: str) -> list[str]:
+        """Return tags for *repository* in insertion order."""
+        prefix = f"{repository}:"
+        return [key[len(prefix):] for key in self.tags if key.startswith(prefix)]
+
     def add_image(
         self,
         name: str,
@@ -266,6 +271,115 @@ class PublicationPlannerTest(unittest.TestCase):
         self.assertEqual(digests["nf-runtime"], self.base_digest)
         self.assertEqual(digests["train-evaluator"], self.dependent_digest)
         self.assertEqual(json.loads(digest_file.read_text()), digests)
+
+    def test_prior_immutable_tags_are_retagged_when_floating_alias_never_moved(self) -> None:
+        """A failed run's immutable builds stay reusable at a new commit SHA."""
+        base_fingerprint = self.fingerprint(self.base)
+        dependent_fingerprint = self.fingerprint(self.dependent, {"nf-runtime": self.base_digest})
+        self.registry.add_image(
+            "nf-runtime",
+            self.base_digest,
+            fingerprint=base_fingerprint,
+            floating=False,
+        )
+        self.registry.add_image(
+            "train-evaluator",
+            self.dependent_digest,
+            fingerprint=dependent_fingerprint,
+            floating=False,
+        )
+        plan = self.plan()
+
+        self.assertEqual(plan["matrices"], {"base": [], "dependent": []})
+        for name, old_version, old_digest in (
+            ("nf-runtime", OLD_VERSION, self.base_digest),
+            ("train-evaluator", OLD_VERSION, self.dependent_digest),
+        ):
+            entry = plan["images"][name]
+            self.assertFalse(entry["build"])
+            self.assertEqual(entry["source_version"], old_version)
+            self.assertEqual(entry["digest"], old_digest)
+            repository = f"ghcr.io/nereidai/{name}"
+            self.assertEqual(
+                self.registry.tags[f"{repository}:{CURRENT_IMMUTABLE}"],
+                old_digest,
+            )
+        digests = publication.verify_plan(
+            plan,
+            self.registry,
+            self.root / "digests.json",
+            CURRENT_REVISION,
+            self.root,
+        )
+        self.assertEqual(
+            digests,
+            {"nf-runtime": self.base_digest, "train-evaluator": self.dependent_digest},
+        )
+
+    def test_stale_floating_alias_falls_back_to_matching_prior_immutable_tag(self) -> None:
+        """An old floating alias must not hide a newer matching immutable build."""
+        base_fingerprint = self.fingerprint(self.base)
+        dependent_fingerprint = self.fingerprint(self.dependent, {"nf-runtime": self.base_digest})
+        self.registry.add_image(
+            "nf-runtime",
+            self.base_digest,
+            fingerprint=base_fingerprint,
+            floating=False,
+        )
+        self.registry.add_image(
+            "train-evaluator",
+            self.dependent_digest,
+            fingerprint=dependent_fingerprint,
+            floating=False,
+        )
+        stale_digest = digest("stale-floating")
+        self.registry.add_image(
+            "nf-runtime",
+            stale_digest,
+            revision="c" * 40,
+            version="0.0.0-dev-ccccccc",
+            fingerprint="stale",
+            floating=True,
+        )
+        self.registry.add_image(
+            "train-evaluator",
+            stale_digest,
+            revision="c" * 40,
+            version="0.0.0-dev-ccccccc",
+            fingerprint="stale",
+            floating=True,
+        )
+        plan = self.plan()
+
+        self.assertEqual(plan["images"]["nf-runtime"]["digest"], self.base_digest)
+        self.assertEqual(plan["images"]["train-evaluator"]["digest"], self.dependent_digest)
+        self.assertEqual(plan["matrices"], {"base": [], "dependent": []})
+
+    def test_force_rebuild_does_not_reuse_prior_immutable_tag(self) -> None:
+        """A forced run must still rebuild matching prior immutable images."""
+        base_fingerprint = self.fingerprint(self.base)
+        self.registry.add_image(
+            "nf-runtime",
+            self.base_digest,
+            fingerprint=base_fingerprint,
+            floating=False,
+        )
+        plan = self.plan(force=True, publication_tag=f"{CURRENT_IMMUTABLE}-r12345")
+        self.assertTrue(plan["images"]["nf-runtime"]["build"])
+
+    def test_prior_immutable_tag_with_mismatched_version_fails_closed(self) -> None:
+        """A matching fingerprint cannot be reused from a mislabeled tag."""
+        base_fingerprint = self.fingerprint(self.base)
+        self.registry.add_image(
+            "nf-runtime",
+            self.base_digest,
+            fingerprint=base_fingerprint,
+            floating=False,
+        )
+        repository = "ghcr.io/nereidai/nf-runtime"
+        self.registry.tags[f"{repository}:0.0.0-dev-ccccccc"] = self.base_digest
+        with self.assertRaisesRegex(publication.RegistryError, "mismatched source version"):
+            self.plan()
 
     def test_context_change_invalidates_image_and_defers_dependent_fingerprint(self) -> None:
         """A dependent rebuild is mandatory when its NF base must rebuild."""

@@ -12,9 +12,11 @@ the registry-aware decisions needed to avoid rebuilding an unchanged builder:
 * resolve every ``FROM`` image through its ARG and pin that argument to the
   registry digest, including NF base images and mutable upstream bases;
 * store the resulting fingerprint as an OCI manifest/index annotation;
-* reuse the verified floating image only when its fingerprint and source
-  immutable tag match, then add the run's immutable tag to the same digest;
-* preserve the original OCI revision/version when an old digest is reused.
+* reuse a verified image when its fingerprint matches: prefer the floating
+  alias, then fall back to prior immutable dev tags so an earlier failed run
+  still saves rebuilding every image it already published;
+* add the run's immutable tag to the reused digest without rewriting its
+  original OCI revision/version provenance.
 
 ``GIT_SHA`` and ``BUILD_DATE`` are intentionally excluded from the fingerprint
 because they are provenance labels, not build inputs.  A repository test keeps
@@ -189,6 +191,14 @@ class Oras:
     def tag(self, repository: str, digest: str, tag: str) -> None:
         """Add *tag* to the exact *repository*@*digest* manifest."""
         self._run(["tag", f"{repository}@{digest}", tag])
+
+    def list_tags(self, repository: str) -> list[str]:
+        """Return the repository's tags, or an empty list when it is absent."""
+        try:
+            output = self._run(["repo", "tags", repository])
+        except RegistryNotFound:
+            return []
+        return [line.strip() for line in output.splitlines() if line.strip()]
 
 
 def _sha256_file(path: Path) -> str:
@@ -768,6 +778,49 @@ def _verified_floating_candidate(
     }
 
 
+def _verified_immutable_candidate(
+    oras: Oras,
+    name: str,
+    platforms: list[str],
+    fingerprint: str,
+) -> dict[str, Any] | None:
+    """Return a prior immutable dev image carrying the matching *fingerprint*.
+
+    The floating alias only moves after a complete successful run, so a failed
+    run leaves its successful immutable builds unreachable through that alias.
+    Scan prior immutable dev tags newest-listed first (ORAS returns GHCR tags
+    in creation order, oldest first) and require the candidate's annotated
+    version to equal its tag plus full provenance/platform/fingerprint
+    validation before reusing its digest. A matching fingerprint with
+    malformed provenance fails closed instead of falling back to a rebuild.
+    """
+    repository = _image_repository(name)
+    for tag in reversed(oras.list_tags(repository)):
+        if not _DEV_VERSION_RE.fullmatch(tag):
+            continue
+        try:
+            manifest = oras.fetch_manifest(f"{repository}:{tag}")
+        except RegistryNotFound:
+            continue
+        annotations = _manifest_annotations(manifest)
+        if annotations.get(FINGERPRINT_ANNOTATION) != fingerprint:
+            continue
+        revision, version, actual_fingerprint = _provenance(name, manifest, platforms)
+        if version != tag:
+            raise RegistryError(
+                f"{name}: immutable tag {tag} carries mismatched source version {version!r}"
+            )
+        digest = oras.require(f"{repository}:{tag}")
+        return {
+            "digest": digest,
+            "source_revision": revision,
+            "source_version": version,
+            "source_tag": version,
+            "fingerprint": actual_fingerprint,
+        }
+    return None
+
+
 def _prefer_newer_refresh(
     oras: Oras,
     name: str,
@@ -1089,6 +1142,8 @@ def plan_publication(
 
             if not force:
                 candidate = _verified_floating_candidate(oras, name, floating, platforms, fingerprint)
+                if candidate is None:
+                    candidate = _verified_immutable_candidate(oras, name, platforms, fingerprint)
                 if candidate is not None:
                     repository = _image_repository(name)
                     # Re-check immediately before promotion.  ORAS tag is not
