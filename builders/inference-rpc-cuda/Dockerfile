@@ -23,7 +23,7 @@ ARG LLAMA_CPP_COMMIT
 ARG LLAMA_CPP_ARCH
 
 RUN apt-get update && apt-get install -y --allow-change-held-packages \
-        git cmake ninja-build ca-certificates \
+        git cmake ninja-build ca-certificates curl \
         cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-12-8 libcublas-dev-12-8 \
         cuda-nvml-dev-12-8 \
     && rm -rf /var/lib/apt/lists/*
