@@ -22,6 +22,13 @@
 # bound, so the base torch satisfies it and is NOT reinstalled here (a
 # generic-index wheel would swap the HIP build for a CPU/CUDA one). All other
 # pip packages use the injected pip index (empty = default PyPI).
+# Deliberately NOT upgraded to torch 2.14.1: upstream publishes no
+# rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.14.1 base tag (the 2.14.1
+# +rocm7.2 wheel exists on the wheel index, but the base image does not),
+# and the vision trainer's wheel-only reinstall pattern is not applied here
+# because LLaMA-Factory 0.9.5 also pins torchaudio/torchdata/torchvision
+# ranges whose +rocm7.2 resolution is unverified. Revisit when an upstream
+# 2.14.1 ROCm base tag appears; until then 2.10.0 is the verified pin.
 # HSA_OVERRIDE_GFX_VERSION is only needed for cards without prebuilt gfx
 # kernels; gfx1200 is native in 7.2, so no override is required for RDNA4.
 # The full upstream tag is the only public default (no short rocm7.2 tag

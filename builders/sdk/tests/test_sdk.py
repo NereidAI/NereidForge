@@ -179,7 +179,13 @@ def test_llm_training_images_package_the_shared_sdk():
         with open(path, encoding="utf-8") as fh:
             source = fh.read()
         assert "COPY sdk /opt/nf-trainer-sdk" in source, vendor
-        assert "pip install --no-cache-dir" in source, vendor
+        # The CUDA 13 / Python 3.12 base is PEP 668 externally managed, so its
+        # pip invocations insert --break-system-packages before --no-cache-dir.
+        # Normalize that single allowed prefix before the exact-match gate.
+        normalized = source.replace(
+            "pip install --break-system-packages ", "pip install "
+        )
+        assert "pip install --no-cache-dir" in normalized, vendor
         assert "/opt/nf-trainer-sdk" in source, vendor
         assert "rm -rf /opt/nf-trainer-sdk" in source, vendor
 
