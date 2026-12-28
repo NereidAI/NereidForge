@@ -789,9 +789,11 @@ def _verified_immutable_candidate(
     The floating alias only moves after a complete successful run, so a failed
     run leaves its successful immutable builds unreachable through that alias.
     Scan prior immutable dev tags newest-listed first (ORAS returns GHCR tags
-    in creation order, oldest first) and require the candidate's annotated
-    version to equal its tag plus full provenance/platform/fingerprint
-    validation before reusing its digest. A matching fingerprint with
+    in creation order, oldest first). A reused digest keeps its original OCI
+    source version, so a newer immutable alias tag legitimately points at a
+    manifest whose annotated source version is older; validate that manifest
+    plus its provenance/platform/fingerprint and require the annotated source
+    tag to still resolve to the same digest. A matching fingerprint with
     malformed provenance fails closed instead of falling back to a rebuild.
     """
     repository = _image_repository(name)
@@ -806,11 +808,12 @@ def _verified_immutable_candidate(
         if annotations.get(FINGERPRINT_ANNOTATION) != fingerprint:
             continue
         revision, version, actual_fingerprint = _provenance(name, manifest, platforms)
-        if version != tag:
-            raise RegistryError(
-                f"{name}: immutable tag {tag} carries mismatched source version {version!r}"
-            )
         digest = oras.require(f"{repository}:{tag}")
+        source_digest = oras.require(f"{repository}:{version}")
+        if source_digest != digest:
+            raise RegistryError(
+                f"{name}: immutable tag {tag} source tag {version} does not match its digest"
+            )
         return {
             "digest": digest,
             "source_revision": revision,
