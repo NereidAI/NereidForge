@@ -27,6 +27,7 @@ EXPORT_IMAGES = ROOT / "scripts" / "05_export-images.sh"
 
 APPLICATION_IMAGES = {"nereidforge-backend", "nereidforge-frontend"}
 AMD_NVIDIA_IMAGES = {
+    "inference-rpc-cuda",
     "trainer-llm-cu",
     "trainer-llm-rocm",
     "trainer-paddle-cu",
@@ -36,6 +37,8 @@ AMD_NVIDIA_IMAGES = {
 BUILDER_IMAGES = {
     "inference-model-server-llama-cpp",
     "inference-model-server-openvino-xpu",
+    "inference-rpc-cuda",
+    "inference-rpc-sycl",
     "ml-backend",
     "ml-backend-custom",
     "nf-runtime",
@@ -58,7 +61,7 @@ BUILDER_IMAGES = {
     "trainer-xpu-base",
 }
 FULL_IMAGES = BUILDER_IMAGES | APPLICATION_IMAGES
-# Hardware dev profiles partition the 22 builder images. Each partition is
+# Hardware dev profiles partition the 24 builder images. Each partition is
 # self-contained (its NF base dependencies ship inside the same partition),
 # so any single profile can be published against an empty registry. The two
 # application images stay exclusive to the backend-frontend profile.
@@ -78,12 +81,18 @@ CORE_IMAGES = {
 }
 XPU_IMAGES = {
     "inference-model-server-openvino-xpu",
+    "inference-rpc-sycl",
     "train-evaluator-xpu",
     "trainer-llm-xpu",
     "trainer-torch-xpu",
     "trainer-xpu-base",
 }
-CU_IMAGES = {"trainer-llm-cu", "trainer-paddle-cu", "trainer-torch-cu"}
+CU_IMAGES = {
+    "inference-rpc-cuda",
+    "trainer-llm-cu",
+    "trainer-paddle-cu",
+    "trainer-torch-cu",
+}
 ROCM_IMAGES = {"trainer-llm-rocm", "trainer-torch-rocm"}
 HARDWARE_PARTITIONS = {
     "core": CORE_IMAGES,
@@ -91,7 +100,7 @@ HARDWARE_PARTITIONS = {
     "cu": CU_IMAGES,
     "rocm": ROCM_IMAGES,
 }
-PROFILE_SIZES = {"core": 12, "xpu": 5, "cu": 3, "rocm": 2, "full": 22}
+PROFILE_SIZES = {"core": 12, "xpu": 6, "cu": 4, "rocm": 2, "full": 24}
 NF_CHARTS = {
     "nereidforge": "charts/nereidforge",
     "nereidforge-ml-backend": "charts/ml-backend",
@@ -338,8 +347,8 @@ class ImageCompositionTests(unittest.TestCase):
         self.assertEqual(partition_union, BUILDER_IMAGES)
         self.assertEqual(CU_IMAGES | ROCM_IMAGES, AMD_NVIDIA_IMAGES)
         full = set(profiles["full"]) | self.application_entries.keys()
-        self.assertEqual(len(BUILDER_IMAGES), 22)
-        self.assertEqual(len(full), 24)
+        self.assertEqual(len(BUILDER_IMAGES), 24)
+        self.assertEqual(len(full), 26)
         self.assertEqual(full, FULL_IMAGES)
         self.assertNotIn("opt-tensorrt", full)
         self.assertNotIn("opt-tensorrt", partition_union)
@@ -404,8 +413,8 @@ class ImageCompositionTests(unittest.TestCase):
         self.assertIsNotNone(match)
         formal_images = set(re.findall(r'"([a-z0-9-]+)"', match.group(1)))
         self.assertEqual(formal_images, FULL_IMAGES)
-        self.assertEqual(len(formal_images), 24)
-        self.assertIn("assert len(expected) == 24", release)
+        self.assertEqual(len(formal_images), 26)
+        self.assertIn("assert len(expected) == 26", release)
         self.assertIn("assert references.keys() == expected", release)
         self.assertIn(
             'expected_tag = "py3.12" if repository == "prediction-jupyter-base" else sys.argv[2]',
@@ -474,7 +483,7 @@ class FormalReleaseTests(unittest.TestCase):
             self.assertNotIn(forbidden, release)
         self.assertIn('"${release_dir}/nereidforge-images-${VERSION}.txt"', release)
         self.assertIn('"${release_dir}/nereidforge-charts-${VERSION}.txt"', release)
-        self.assertIn("assert len(expected) == 24", release)
+        self.assertIn("assert len(expected) == 26", release)
         self.assertIn('test "${#assets[@]}" -eq 2', release)
 
 
@@ -528,7 +537,7 @@ class DevelopmentGateTests(unittest.TestCase):
             self.assertEqual(values["publication_tag"], "0.0.0-dev-0123456")
             self.assertEqual(values["floating"], "0.0.0-dev")
             self.assertEqual(values["image_profile"], "full")
-            self.assertEqual(values["expected_count"], "22")
+            self.assertEqual(values["expected_count"], "24")
 
             # Every hardware partition resolves to its pinned image count.
             for profile_name, size in PROFILE_SIZES.items():

@@ -24,6 +24,26 @@
       }
     },
     {
+      "name": "inference-rpc-cuda",
+      "dockerfile": "builders/inference-rpc-cuda/Dockerfile",
+      "context": "builders/inference-rpc-cuda",
+      "platforms": ["linux/amd64"],
+      "dependencies": [],
+      "dev_build": {
+        "args": []
+      }
+    },
+    {
+      "name": "inference-rpc-sycl",
+      "dockerfile": "builders/inference-rpc-sycl/Dockerfile",
+      "context": "builders/inference-rpc-sycl",
+      "platforms": ["linux/amd64"],
+      "dependencies": [],
+      "dev_build": {
+        "args": []
+      }
+    },
+    {
       "name": "ml-backend",
       "dockerfile": "builders/ml-backend/Dockerfile",
       "context": "builders/ml-backend",
@@ -283,6 +303,8 @@
     "full": [
       "inference-model-server-llama-cpp",
       "inference-model-server-openvino-xpu",
+      "inference-rpc-cuda",
+      "inference-rpc-sycl",
       "ml-backend",
       "ml-backend-custom",
       "nf-runtime",
@@ -320,12 +342,14 @@
     ],
     "xpu": [
       "inference-model-server-openvino-xpu",
+      "inference-rpc-sycl",
       "train-evaluator-xpu",
       "trainer-llm-xpu",
       "trainer-torch-xpu",
       "trainer-xpu-base"
     ],
     "cu": [
+      "inference-rpc-cuda",
       "trainer-llm-cu",
       "trainer-paddle-cu",
       "trainer-torch-cu"

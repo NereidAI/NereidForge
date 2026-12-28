@@ -39,6 +39,7 @@ def _composed_profile_names(profile):
     matrices = dev_build_matrix.compose_matrices(inventory, profile)
     return {entry["name"] for tier in matrices.values() for entry in tier}
 AMD_NVIDIA_IMAGES = {
+    "inference-rpc-cuda",
     "trainer-llm-cu",
     "trainer-llm-rocm",
     "trainer-paddle-cu",
@@ -48,6 +49,8 @@ AMD_NVIDIA_IMAGES = {
 EXPECTED_IMAGES = {
     "inference-model-server-llama-cpp",
     "inference-model-server-openvino-xpu",
+    "inference-rpc-cuda",
+    "inference-rpc-sycl",
     "ml-backend",
     "ml-backend-custom",
     "nereidforge-backend",
@@ -72,7 +75,7 @@ EXPECTED_IMAGES = {
     "trainer-xpu-base",
 }
 # The two application images are exclusive to the backend-frontend profile;
-# hardware profiles select only the 22 builder images.
+# hardware profiles select only the 24 builder images.
 APPLICATION_IMAGES = {"nereidforge-backend", "nereidforge-frontend"}
 HARDWARE_IMAGES = EXPECTED_IMAGES - APPLICATION_IMAGES
 
@@ -136,7 +139,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
             self.assertNotIn("path-scope", job_block(self.text, name))
 
     def test_complete_image_snapshot_is_published_before_the_three_charts(self):
-        self.assertEqual(len(EXPECTED_IMAGES), 24)
+        self.assertEqual(len(EXPECTED_IMAGES), 26)
         applications = matrix_names(self.text, "publish-applications")
         # Hardware jobs schedule preflight dynamic matrices; the full profile
         # composes the complete 22-image builder snapshot.
@@ -167,10 +170,10 @@ class DevelopmentPublicationTest(unittest.TestCase):
         preflight = job_block(self.text, "preflight")
         self.assertIn('case "$IMAGE_PROFILE" in', preflight)
         for profile_name, size in (
-            ("full", 22),
+            ("full", 24),
             ("core", 12),
-            ("xpu", 5),
-            ("cu", 3),
+            ("xpu", 6),
+            ("cu", 4),
             ("rocm", 2),
         ):
             self.assertIn(f"{profile_name}) expected_count={size}", preflight)
@@ -236,10 +239,10 @@ class DevelopmentPublicationTest(unittest.TestCase):
         base/dependent tiering, so no excluded image ever consumes a runner."""
         inventory = json.loads(INVENTORY_PATH.read_text(encoding="utf-8"))
         expected_sizes = {
-            "full": 22,
+            "full": 24,
             "core": 12,
-            "xpu": 5,
-            "cu": 3,
+            "xpu": 6,
+            "cu": 4,
             "rocm": 2,
         }
         seen_sets = []
@@ -280,12 +283,19 @@ class DevelopmentPublicationTest(unittest.TestCase):
         self.assertEqual(core | xpu | cu | rocm, full)
         self.assertEqual(rocm, {"trainer-llm-rocm", "trainer-torch-rocm"})
         self.assertEqual(
-            cu, {"trainer-llm-cu", "trainer-paddle-cu", "trainer-torch-cu"}
+            cu,
+            {
+                "inference-rpc-cuda",
+                "trainer-llm-cu",
+                "trainer-paddle-cu",
+                "trainer-torch-cu",
+            },
         )
         self.assertEqual(
             xpu,
             {
                 "inference-model-server-openvino-xpu",
+                "inference-rpc-sycl",
                 "train-evaluator-xpu",
                 "trainer-llm-xpu",
                 "trainer-torch-xpu",
@@ -300,7 +310,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
                 [],
             )
         self.assertEqual(
-            len(dev_build_matrix.compose_matrices(inventory, "full")["base"]), 17
+            len(dev_build_matrix.compose_matrices(inventory, "full")["base"]), 19
         )
         self.assertEqual(
             len(dev_build_matrix.compose_matrices(inventory, "full")["dependent"]), 5

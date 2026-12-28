@@ -81,11 +81,11 @@ make nf-verify
 ```
 
 The builders gate includes its SDK, Paddle, XPU, inventory, and Dockerfile
-contracts. The NF gate composes the builder-owned image inventory (22 builder
+contracts. The NF gate composes the builder-owned image inventory (24 builder
 images split into the self-contained `core`/`xpu`/`cu`/`rocm` hardware
-partitions of 12/5/3/2 images, plus the `full` union) with the two application
+partitions of 12/6/4/2 images, plus the `full` union) with the two application
 images: `backend-frontend` publishes only the two application images, and the
-formal release gate still requires all 24 images. The pre gate verifies only
+formal release gate still requires all 26 images. The pre gate verifies only
 infrastructure, its five charts, installer, and handoff. The legacy aggregate
 `make test` remains as compatibility coverage while assertions move to their
 owning Modules.
@@ -194,7 +194,7 @@ The legacy `infra/charts/kubeflow` Helm umbrella is not an active installation
 path and is not packaged. Kubeflow remains an ordered Kustomize/platform
 installer in the pre module, not an umbrella Helm chart.
 
-A formal NF Git tag `v<SemVer>` publishes the 24 NF-owned images and only the
+A formal NF Git tag `v<SemVer>` publishes the 26 NF-owned images and only the
 three charts under `charts/`. Its GitHub Release contains only
 `nereidforge-images-<version>.txt` and `nereidforge-charts-<version>.txt`. NF is
 installed through those OCI Helm charts against a compatible pre-NereidForge
