@@ -102,6 +102,8 @@ version = sys.argv[2]
 expected = {
     "inference-model-server-llama-cpp",
     "inference-model-server-openvino-xpu",
+    "inference-rpc-cuda",
+    "inference-rpc-sycl",
     "ml-backend",
     "ml-backend-custom",
     "nereidforge-backend",
