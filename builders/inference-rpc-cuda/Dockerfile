@@ -78,6 +78,11 @@ LABEL license='SPDX-License-Identifier: Apache-2.0' \
 
 COPY --from=build /opt/rpc/ /opt/rpc/
 
+# The bundled CUDA runtime libraries and ggml shared objects live in /opt/rpc,
+# outside the loader's default search path; carry that path for the binary
+# and the build-time ldd gate.
+ENV LD_LIBRARY_PATH=/opt/rpc
+
 # ggml-cpu uses OpenMP (libgomp.so.1), which the minimal Ubuntu runtime base
 # does not ship. The CUDA driver library is supplied by the host at run time,
 # so the build-time linkage gate tolerates only libcuda.so.1 as unresolved.
