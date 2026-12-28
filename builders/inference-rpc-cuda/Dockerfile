@@ -77,8 +77,22 @@ LABEL license='SPDX-License-Identifier: Apache-2.0' \
       org.opencontainers.image.upstream-revision="${LLAMA_CPP_COMMIT}"
 
 COPY --from=build /opt/rpc/ /opt/rpc/
-RUN chmod +x /opt/rpc/ggml-rpc-server /opt/rpc/llama-cli /opt/rpc/llama-server \
-    && LD_LIBRARY_PATH=/opt/rpc /opt/rpc/ggml-rpc-server --help >/dev/null
+
+# ggml-cpu uses OpenMP (libgomp.so.1), which the minimal Ubuntu runtime base
+# does not ship. The CUDA driver library is supplied by the host at run time,
+# so the build-time linkage gate tolerates only libcuda.so.1 as unresolved.
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    chmod +x /opt/rpc/ggml-rpc-server /opt/rpc/llama-cli /opt/rpc/llama-server; \
+    ldd /opt/rpc/ggml-rpc-server /opt/rpc/llama-cli /opt/rpc/llama-server > /tmp/rpc-ldd.txt 2>&1 || true; \
+    if grep 'not found' /tmp/rpc-ldd.txt | grep -v 'libcuda\.so\.1' > /tmp/rpc-missing.txt; then \
+        echo "Unresolved shared libraries under /opt/rpc:" >&2; \
+        cat /tmp/rpc-missing.txt >&2; \
+        exit 1; \
+    fi; \
+    rm -f /tmp/rpc-ldd.txt /tmp/rpc-missing.txt
 
 WORKDIR /opt/rpc
 CMD ["/opt/rpc/ggml-rpc-server", "-H", "0.0.0.0", "-p", "50052", "-c"]
