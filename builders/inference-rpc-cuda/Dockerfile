@@ -29,14 +29,21 @@ RUN apt-get update && apt-get install -y --allow-change-held-packages \
     && rm -rf /var/lib/apt/lists/*
 
 # Build ggml-rpc-server (plus llama-cli/llama-server for smoke tests) from the
-# pinned commit. GGML_CUDA_NO_VMM is left enabled so the CUDA driver library
-# (libcuda.so) is linked; the nvml header is required by ggml-cuda.cu.
+# pinned commit. GGML_CUDA_NO_VMM is left disabled (its default) so the CUDA driver
+# library (libcuda.so) is linked; the nvml header is required by ggml-cuda.cu.
+# CUDA::cuda_driver links the toolkit stub (SONAME libcuda.so.1); expose that
+# SONAME in the stub directory so the executable link can resolve the
+# transitive reference from libggml-cuda without a host driver. The runtime
+# stage does not copy the stub, so the deployed image still uses the host
+# driver (libcuda.so.1) at run time.
 RUN curl -fSL --retry 3 \
         "https://github.com/ggml-org/llama.cpp/archive/${LLAMA_CPP_COMMIT}.tar.gz" \
         -o /tmp/llama.tar.gz \
     && mkdir -p /tmp/llama-src && tar -xzf /tmp/llama.tar.gz --strip-components=1 -C /tmp/llama-src \
+    && ln -sf libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1 \
     && cmake -S /tmp/llama-src -B /tmp/llama-build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
         -DCUDAToolkit_ROOT=/usr/local/cuda-12.8 \
         -DGGML_CUDA=ON -DGGML_RPC=ON -DGGML_VULKAN=OFF -DGGML_NATIVE=OFF \
         -DCMAKE_CUDA_ARCHITECTURES=${LLAMA_CPP_ARCH} \
