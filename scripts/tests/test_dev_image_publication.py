@@ -367,8 +367,25 @@ class PublicationPlannerTest(unittest.TestCase):
         plan = self.plan(force=True, publication_tag=f"{CURRENT_IMMUTABLE}-r12345")
         self.assertTrue(plan["images"]["nf-runtime"]["build"])
 
-    def test_prior_immutable_tag_with_mismatched_version_fails_closed(self) -> None:
-        """A matching fingerprint cannot be reused from a mislabeled tag."""
+    def test_prior_immutable_tag_with_mismatched_source_digest_fails_closed(self) -> None:
+        """A retagged alias cannot be reused when its source tag drifted."""
+        base_fingerprint = self.fingerprint(self.base)
+        self.registry.add_image(
+            "nf-runtime",
+            self.base_digest,
+            fingerprint=base_fingerprint,
+            floating=False,
+        )
+        repository = "ghcr.io/nereidai/nf-runtime"
+        # A newer alias tag points at the matching manifest but the annotated
+        # source tag now resolves elsewhere, so provenance is inconsistent.
+        self.registry.tags[f"{repository}:0.0.0-dev-ccccccc"] = self.base_digest
+        self.registry.tags[f"{repository}:{OLD_VERSION}"] = digest("drifted")
+        with self.assertRaisesRegex(publication.RegistryError, "does not match its digest"):
+            self.plan()
+
+    def test_retagged_immutable_alias_reuses_its_annotated_source_version(self) -> None:
+        """A newer tag added by an earlier reuse keeps the old source version."""
         base_fingerprint = self.fingerprint(self.base)
         self.registry.add_image(
             "nf-runtime",
@@ -378,8 +395,11 @@ class PublicationPlannerTest(unittest.TestCase):
         )
         repository = "ghcr.io/nereidai/nf-runtime"
         self.registry.tags[f"{repository}:0.0.0-dev-ccccccc"] = self.base_digest
-        with self.assertRaisesRegex(publication.RegistryError, "mismatched source version"):
-            self.plan()
+        plan = self.plan()
+        entry = plan["images"]["nf-runtime"]
+        self.assertFalse(entry["build"])
+        self.assertEqual(entry["source_version"], OLD_VERSION)
+        self.assertEqual(entry["digest"], self.base_digest)
 
     def test_context_change_invalidates_image_and_defers_dependent_fingerprint(self) -> None:
         """A dependent rebuild is mandatory when its NF base must rebuild."""
