@@ -481,6 +481,24 @@ jobs:
             ghcr.io/nereidai/inference-model-server-llama-cpp:${{ steps.ver.outputs.version }}
       - name: Build and publish CUDA RPC Worker (single-arch exception, treaty §19.2.1)
         uses: docker/build-push-action@v6
+      - name: Build and publish HIP RPC Worker (single-arch exception, treaty §19.2.1)
+        uses: docker/build-push-action@v6
+          context: builders/inference-rpc-hip
+          file: builders/inference-rpc-hip/Dockerfile
+          platforms: linux/amd64
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+            GIT_SHA=${{ github.sha }}
+            BUILD_DATE=${{ steps.stamp.outputs.build_date }}
+          push: true
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=inference-rpc-hip
+          cache-to: type=gha,mode=max,scope=inference-rpc-hip
+          tags: |
+            ghcr.io/nereidai/inference-rpc-hip:${{ steps.ver.outputs.version }}-${{ steps.stamp.outputs.sha }}
+            ghcr.io/nereidai/inference-rpc-hip:${{ steps.ver.outputs.version }}-${{ steps.stamp.outputs.ts }}
+            ghcr.io/nereidai/inference-rpc-hip:${{ steps.ver.outputs.version }}
         with:
           context: builders/inference-rpc-cuda
           file: builders/inference-rpc-cuda/Dockerfile
