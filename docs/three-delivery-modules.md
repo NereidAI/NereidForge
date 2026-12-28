@@ -60,21 +60,22 @@ builder implementations:
 
 - `backend-frontend`: only the 2 application images, with no builder image
   publication; this development scope is not a complete Suite Release;
-- `full`: all 24 builder images, i.e. the union of the four hardware
+- `full`: all 25 builder images, i.e. the union of the four hardware
   partitions; hardware profiles never build the two application images, which
   are exclusive to `backend-frontend`;
 - `core`: 12 vendor-neutral pipeline images (runtime base, converters,
   ml-backend, CPU llama.cpp server, notebook workbench, optimizer/evaluator
   and the CPU trainers);
-- `xpu`: 6 Intel-XPU images, `cu`: 4 NVIDIA CUDA images and `rocm`: 2 AMD
-  ROCm trainers; the six `cu`/`rocm` images are the single-arch vendor
+- `xpu`: 6 Intel-XPU images, `cu`: 4 NVIDIA CUDA images and `rocm`: 3 AMD
+  ROCm images (two trainers plus the HIP RPC Worker); the seven `cu`/`rocm`
+  images are the single-arch vendor
   images that have no arm64 publication path;
 - every selected immutable image passes inventory, reuse/collision, anonymous
   digest, platform, and source-revision checks before floating aliases move;
 - all three NF charts wait for the selected image gate to pass and are
   published by every profile, including `backend-frontend`, because they
   reference only floating `0.0.0-dev` image tags;
-- formal publication continues to require all 26 images;
+- formal publication continues to require all 27 images;
 - Pre-NereidForge publication remains independent: five charts and its source
   installer, with no NF artifact gate.
 

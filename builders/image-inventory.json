@@ -34,6 +34,16 @@
       }
     },
     {
+      "name": "inference-rpc-hip",
+      "dockerfile": "builders/inference-rpc-hip/Dockerfile",
+      "context": "builders/inference-rpc-hip",
+      "platforms": ["linux/amd64"],
+      "dependencies": [],
+      "dev_build": {
+        "args": []
+      }
+    },
+    {
       "name": "inference-rpc-sycl",
       "dockerfile": "builders/inference-rpc-sycl/Dockerfile",
       "context": "builders/inference-rpc-sycl",
@@ -304,6 +314,7 @@
       "inference-model-server-llama-cpp",
       "inference-model-server-openvino-xpu",
       "inference-rpc-cuda",
+      "inference-rpc-hip",
       "inference-rpc-sycl",
       "ml-backend",
       "ml-backend-custom",
@@ -355,6 +366,7 @@
       "trainer-torch-cu"
     ],
     "rocm": [
+      "inference-rpc-hip",
       "trainer-llm-rocm",
       "trainer-torch-rocm"
     ]

@@ -14,10 +14,11 @@
 # libraries (hipBLAS, rocBLAS) are copied into the image; the amdgpu
 # driver is intentionally left to the host, matching the existing
 # host-root Worker deployments.
+ARG UBUNTU_BASE_IMAGE=ubuntu:24.04
 ARG LLAMA_CPP_COMMIT=e2dd959dea2a65f86019e6e99ad0c593d58eded1
 ARG HIP_ARCHITECTURES=gfx1200
 
-FROM ubuntu:24.04 AS build
+FROM ${UBUNTU_BASE_IMAGE} AS build
 
 ARG LLAMA_CPP_COMMIT
 ARG HIP_ARCHITECTURES
@@ -94,7 +95,7 @@ RUN mkdir -p /opt/rpc/licenses \
            cp -a /tmp/llama-src/licenses/. /opt/rpc/licenses/; \
        fi
 
-FROM ubuntu:24.04 AS runtime
+FROM ${UBUNTU_BASE_IMAGE} AS runtime
 
 ARG VERSION=0.0.0-dev
 ARG GIT_SHA=unknown

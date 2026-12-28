@@ -1156,7 +1156,7 @@ jobs:
           {
             echo '# Copyright (C) 2026 NereidAI'
             echo '# SPDX-License-Identifier: Apache-2.0'
-            echo '# Exactly 26 NF-owned image references; pre/upstream images are excluded.'
+            echo '# Exactly 27 NF-owned image references; pre/upstream images are excluded.'
             grep '^ghcr.io/nereidai/' "$full_manifest"
           } > "$images"
           python3 - "$images" "$VERSION" <<'PY'
@@ -1170,7 +1170,7 @@ jobs:
                   references[repository.removeprefix("ghcr.io/nereidai/")] = tag
           expected = {
               "inference-model-server-llama-cpp", "inference-model-server-openvino-xpu",
-              "inference-rpc-cuda", "inference-rpc-sycl",
+              "inference-rpc-cuda", "inference-rpc-hip", "inference-rpc-sycl",
               "ml-backend", "ml-backend-custom",
               "nereidforge-backend", "nereidforge-frontend", "nf-runtime",
               "prediction-jupyter-base", "train-evaluator", "train-evaluator-xpu",
@@ -1180,12 +1180,12 @@ jobs:
               "trainer-torch-cpu", "trainer-torch-cu", "trainer-torch-rocm",
               "trainer-torch-xpu", "trainer-xpu-base",
           }
-          assert len(expected) == 26
+          assert len(expected) == 27
           assert references.keys() == expected, (references.keys() - expected, expected - references.keys())
           for repository, tag in references.items():
               expected_tag = "py3.12" if repository == "prediction-jupyter-base" else sys.argv[2]
               assert tag == expected_tag, (repository, tag, expected_tag)
-          print("Verified exactly 26 NF-owned release image references")
+          print("Verified exactly 27 NF-owned release image references")
           PY
           test "$(grep -c '^oci://ghcr.io/nereidai/charts/nereidforge-' "$charts")" -eq 3
           ! grep -E 'charts/(postgresql|valkey|seaweedfs|labelstudio|cvat):' "$charts"
