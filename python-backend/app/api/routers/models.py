@@ -27,7 +27,7 @@ from app.api.routers.base_models import (
     BaseModelPoolErrorResponse,
 )
 from app.core.config import config
-from app.core.images import nf_image, serving_image
+from app.core.images import nf_image, serving_image, vllm_serving_image
 from app.core.util import new_id, paginate
 from app.services import Services
 from app.services.model_format import (
@@ -61,11 +61,16 @@ from app.services.serving import (
     LlamaCppSpecType,
     RUNTIME_LLAMA_CPP_RPC,
     RUNTIME_VLLM,
+    VllmDistributedBackend,
+    VllmDtype,
+    VllmKvCacheDtype,
+    VllmQuantization,
     is_llama_cpp_runtime,
     is_vllm_runtime,
     normalize_llama_cpp_options,
     normalize_node_name,
     normalize_rpc_endpoints,
+    normalize_vllm_options,
 )
 
 router = APIRouter()
@@ -365,7 +370,10 @@ class LlamaCppDeployOptions(BaseModel):
 
     These fields map only to fixed upstream flags. RPC endpoints, model path,
     layer count, split mode, and other topology/security settings remain owned
-    by NF and cannot be overridden by request text.
+    by NF and cannot be overridden by request text. Draft-model options follow
+    the speculative-decoding contract: external-draft-model spec types require
+    ``spec_draft_model_file`` and accept draft length, draft layers, draft
+    threads, and draft KV quantization; ngram modes use their own sizing knobs.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -409,8 +417,11 @@ class LlamaCppDeployOptions(BaseModel):
     spec_type: Optional[LlamaCppSpecType] = Field(
         default=None,
         description=(
-            "Speculative decoding strategy. draft-mtp requires a GGUF with "
-            "usable MTP/nextn tensors; ngram modes reuse prompt text."
+            "Speculative decoding strategy. draft-mtp reuses this GGUF's own "
+            "MTP/nextn heads; draft-simple, draft-eagle3, draft-dflash, "
+            "draft-dspark, draft-dflash2, and draft-lilicorr load a separate "
+            "drafter GGUF named by spec_draft_model_file; ngram modes draft "
+            "from matching prompt text."
         ),
     )
     spec_draft_n_max: Optional[int] = Field(
@@ -418,8 +429,205 @@ class LlamaCppDeployOptions(BaseModel):
         ge=1,
         le=16,
         description=(
-            "Maximum drafted tokens for draft-mtp; maps to "
-            "--spec-draft-n-max and requires spec_type=draft-mtp."
+            "Maximum drafted tokens; maps to --spec-draft-n-max and is valid "
+            "only with draft-mtp or an external-draft-model spec type."
+        ),
+    )
+    spec_draft_model_file: Optional[str] = Field(
+        default=None,
+        max_length=255,
+        description=(
+            "Drafter GGUF filename inside the model directory; required by "
+            "every external-draft-model spec type (draft-simple, "
+            "draft-eagle3, draft-dflash, draft-dspark, draft-dflash2, "
+            "draft-lilicorr) and rejected for draft-mtp/ngram modes. Maps to "
+            "--spec-draft-model. Filename only: no '/', '\\', '..', or "
+            "absolute paths."
+        ),
+    )
+    spec_draft_ngl: Optional[int] = Field(
+        default=None,
+        ge=-1,
+        le=999,
+        description=(
+            "Maximum draft-model layers kept in VRAM; -1 means every layer. "
+            "Maps to --spec-draft-ngl and is valid only with "
+            "external-draft-model spec types."
+        ),
+    )
+    spec_draft_threads: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=64,
+        description=(
+            "CPU threads for draft-model generation; maps to "
+            "--spec-draft-threads (runtime default: the main --threads value). "
+            "Valid only with external-draft-model spec types."
+        ),
+    )
+    spec_draft_threads_batch: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=64,
+        description=(
+            "CPU threads for draft-model batch/prompt processing; maps to "
+            "--spec-draft-threads-batch (runtime default: --spec-draft-threads). "
+            "Valid only with external-draft-model spec types."
+        ),
+    )
+    spec_draft_cache_type_k: Optional[LlamaCppCacheType] = Field(
+        default=None,
+        description=(
+            "K-cache quantization for the draft model; maps to "
+            "--spec-draft-type-k. Valid only with external-draft-model spec "
+            "types. NF exposes the same conservative whitelist as the main "
+            "KV cache; the runtime additionally accepts f32, bf16, f8_e4m3, "
+            "q4_1, iq4_nl, q5_0, and q5_1."
+        ),
+    )
+    spec_draft_cache_type_v: Optional[LlamaCppCacheType] = Field(
+        default=None,
+        description=(
+            "V-cache quantization for the draft model; maps to "
+            "--spec-draft-type-v. Valid only with external-draft-model spec "
+            "types; runtime value set as for the K variant."
+        ),
+    )
+    spec_ngram_mod_n_min: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=256,
+        description=(
+            "Minimum number of ngram tokens for ngram-mod; maps to "
+            "--spec-ngram-mod-n-min (runtime default 48). Rejected for every "
+            "other spec type."
+        ),
+    )
+    spec_ngram_mod_n_max: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=256,
+        description=(
+            "Maximum number of ngram tokens for ngram-mod; maps to "
+            "--spec-ngram-mod-n-max (runtime default 64). Rejected for every "
+            "other spec type."
+        ),
+    )
+    spec_ngram_mod_n_match: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=256,
+        description=(
+            "Lookup length for ngram-mod matching; maps to "
+            "--spec-ngram-mod-n-match (runtime default 24). Rejected for "
+            "every other spec type."
+        ),
+    )
+    spec_ngram_simple_size_n: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=256,
+        description=(
+            "Lookup n-gram length for ngram-simple; maps to "
+            "--spec-ngram-simple-size-n (runtime default 12). Rejected for "
+            "every other spec type."
+        ),
+    )
+
+
+class VllmDeployOptions(BaseModel):
+    """Validated optional vLLM engine settings for HuggingFace serving.
+
+    These fields map only to fixed ``vllm serve`` flags. Model path, served
+    name, host, port, and tensor-parallel width stay owned by NF. Booleans emit
+    the correct ``--flag``/``--no-flag`` pair; enums and numbers are whitelisted
+    so no free-form text reaches the predictor command.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    gpu_memory_utilization: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Fraction of GPU memory the engine may use; maps to "
+            "--gpu-memory-utilization (runtime default 0.9)."
+        ),
+    )
+    max_num_seqs: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=1024,
+        description=(
+            "Maximum concurrent sequences the engine will schedule; maps to "
+            "--max-num-seqs. Raise it for high-concurrency serving at the cost "
+            "of KV-cache memory."
+        ),
+    )
+    max_num_batched_tokens: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=1_048_576,
+        description=(
+            "Maximum tokens processed per scheduler step; maps to "
+            "--max-num-batched-tokens (runtime default 2048). Larger values "
+            "improve prompt throughput but raise activation memory."
+        ),
+    )
+    enable_prefix_caching: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Reuse KV blocks across requests with a shared prefix; maps to "
+            "--enable-prefix-caching / --no-enable-prefix-caching (runtime "
+            "default on)."
+        ),
+    )
+    enforce_eager: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Disable CUDA graphs and torch.compile for maximal compatibility; "
+            "maps to --enforce-eager / --no-enforce-eager (runtime default off). "
+            "Sacrifices throughput for stability."
+        ),
+    )
+    dtype: Optional[VllmDtype] = Field(
+        default=None,
+        description=(
+            "Model weight/activation dtype; maps to --dtype. 'auto' derives "
+            "BF16/FP16 from the checkpoint."
+        ),
+    )
+    swap_space: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=1024,
+        description=(
+            "CPU swap space per GPU in GiB; maps to --swap-space (runtime "
+            "default 4). 0 disables swapping."
+        ),
+    )
+    distributed_executor_backend: Optional[VllmDistributedBackend] = Field(
+        default=None,
+        description=(
+            "Executor backend; maps to --distributed-executor-backend. 'mp' is "
+            "the single-node default; 'ray' is the only multi-process backend "
+            "exposed (cross-node Ray is not in scope)."
+        ),
+    )
+    kv_cache_dtype: Optional[VllmKvCacheDtype] = Field(
+        default=None,
+        description=(
+            "KV-cache storage dtype; maps to --kv-cache-dtype. fp8 requires "
+            "CUDA 11.8+/ROCm/Intel Gaudi; bfloat16/float16 must match the "
+            "model dtype."
+        ),
+    )
+    quantization: Optional[VllmQuantization] = Field(
+        default=None,
+        description=(
+            "Override the checkpoint's quantization method; maps to "
+            "--quantization. Leave unset to let vLLM auto-detect it."
         ),
     )
 
@@ -492,6 +700,13 @@ class DeployRequest(BaseModel):
         description=(
             "Optional structured llama.cpp performance flags; accepted only "
             "for GGUF/llama.cpp RPC and rejected for every other runtime."
+        ),
+    )
+    vllm_options: Optional[VllmDeployOptions] = Field(
+        default=None,
+        description=(
+            "Optional structured vLLM engine settings; accepted only for "
+            "HuggingFace/vLLM and rejected for every other runtime."
         ),
     )
     rpc_servers: list[str] = Field(
@@ -1698,6 +1913,82 @@ async def try_model_version(
     return result
 
 
+# Bound on the GGUF header probe: header + metadata + tensor-name table fits
+# well within this prefix for realistic models; weights are never read. A model
+# whose tensor table exceeds the cap reports complete=false and the UI falls
+# back to the manual "model has an MTP head" checkbox.
+_GGUF_PROBE_MAX_BYTES = 8 * 1024 * 1024
+
+
+@router.get(
+    "/models/{model_name}/versions/{version}/gguf-spec-hint",
+    summary="Best-effort GGUF probe for the model's own MTP/nextn heads",
+    operation_id="ggufSpecHint",
+    responses={
+        404: {"model": ModelUploadErrorResponse, "description": "Model or version not found"},
+    },
+)
+async def gguf_spec_hint(
+    model_name: str, version: str, request: Request,
+    svc: Services = Depends(get_svc),
+    tenant_scope: str = Depends(tenant_id),
+) -> dict[str, Any]:
+    """Probe a GGUF artifact's tensor names for MTP/nextn multi-token heads.
+
+    The deploy dialog calls this when opening for a GGUF version so the
+    speculative-decoding presets can auto-select ``draft-mtp`` (which reuses the
+    target's own heads, no companion drafter) when they are present. Only the
+    GGUF header/metadata/tensor-info prefix is read over S3 (weights are not
+    downloaded), and any probe failure degrades to ``available=false`` rather
+    than failing the request, so the UI always has a manual fallback.
+    """
+    from fastapi.concurrency import run_in_threadpool
+
+    from app.services.gguf_meta import has_mtp_heads, probe_gguf
+
+    tenant = tenant_scope
+    m = svc.model.get_model(tenant, model_name)
+    if not m:
+        raise not_found()
+    v = svc.model.get_version(tenant, m["id"], version)
+    if not v:
+        raise not_found()
+    md = v.get("metadata") or {}
+    if str(md.get("artifact_format", "") or "").lower() != FORMAT_GGUF:
+        return {"available": False, "reason": "not a GGUF artifact"}
+    primary_file = str(md.get("primary_file", "") or "")
+    if not primary_file:
+        return {"available": False, "reason": "no primary GGUF recorded"}
+    model_uri = str(md.get("bundle_uri", "") or v.get("file_path", "") or "")
+    if not model_uri:
+        return {"available": False, "reason": "no artifact URI recorded"}
+    object_uri = model_uri.rstrip("/") + "/" + primary_file
+    try:
+        filer = svc.s3.s3_uri_to_filer_path(object_uri)
+        if not filer:
+            return {"available": False, "reason": "artifact URI is not an s3:// bundle"}
+        data = await run_in_threadpool(
+            svc.s3.read_range,
+            filer,
+            0,
+            _GGUF_PROBE_MAX_BYTES - 1,
+        )
+    except Exception:
+        # Storage unavailability is not a deploy error: report "no hint" and
+        # let the UI fall back to the manual MTP checkbox.
+        return {"available": False, "reason": "artifact probe unavailable"}
+    probe = probe_gguf(data)
+    return {
+        "available": True,
+        "has_mtp": has_mtp_heads(probe),
+        "tensor_count": probe.tensor_count,
+        "tensor_names_parsed": len(probe.tensor_names),
+        "mtp_tensor_names": probe.mtp_tensor_names[:32],
+        "complete": probe.complete,
+        "error": probe.error,
+    }
+
+
 @router.post(
     "/models/{model_name}/versions/{version}/deploy",
     response_model=DeployResponse,
@@ -1840,6 +2131,7 @@ async def deploy_model_version(
     warnings: list[str] = []
     rpc_servers: list[str] = []
     llama_cpp_options: dict[str, Any] = {}
+    vllm_options: dict[str, Any] = {}
     node = ""
     nodes: list[str] = []
     requested_domain = (req.domain or "").strip()
@@ -1902,13 +2194,30 @@ async def deploy_model_version(
             raise ValueError(
                 "llama_cpp_options apply only to the llama.cpp RPC runtime"
             )
+        if artifact_fmt != FORMAT_HUGGINGFACE and req.vllm_options is not None:
+            raise ValueError(
+                "vllm_options apply only to the HuggingFace/vLLM runtime"
+            )
         if artifact_fmt == FORMAT_HUGGINGFACE:
             from app.services.accelerators import normalize_vendor
 
-            if normalize_vendor(req.gpu or "cpu") != "nvidia":
+            vendor = normalize_vendor(req.gpu or "cpu")
+            # vLLM ships independent CUDA/ROCm/XPU images (see vllm_serving_image
+            # in app/core/images.py); CPU is not offered because no vLLM CPU image
+            # is pinned in this release.
+            if vendor not in ("nvidia", "amd", "intel"):
                 raise ValueError(
-                    "HuggingFace/vLLM serving currently requires an NVIDIA GPU; "
-                    "AMD, Intel, and CPU images are not validated for this endpoint"
+                    "HuggingFace/vLLM serving requires an NVIDIA, AMD, or Intel "
+                    "GPU; CPU is not offered for the vLLM runtime"
+                )
+            if vendor == "intel" and (req.gpu_count or 1) > 1:
+                raise ValueError(
+                    "stock torch/vLLM XPU has no usable multi-card collective "
+                    "communication; Intel XPU serving is single-card only"
+                )
+            if req.vllm_options is not None:
+                vllm_options = normalize_vllm_options(
+                    req.vllm_options.model_dump(exclude_none=True)
                 )
             warnings.append("vllm_vram_fit_not_verified")
         elif artifact_fmt == FORMAT_GGUF:
@@ -2102,9 +2411,13 @@ async def deploy_model_version(
     if not runtime_image:
         rt_lower = runtime_type.lower()
         if artifact_fmt == FORMAT_HUGGINGFACE:
-            # HuggingFace is served by vLLM, not the legacy TGI label retained
-            # in older configuration files.
-            img_url = config.serving.runtime_images.get("vllm", "")
+            # HuggingFace is served by vLLM. The official image is vendor-specific
+            # (CUDA/ROCm/XPU), so pick the image matching the selected accelerator.
+            from app.services.accelerators import normalize_vendor
+
+            img_url = vllm_serving_image(
+                normalize_vendor(req.gpu or "cpu") or "cpu",
+            )
         elif artifact_fmt == FORMAT_GGUF:
             img_url = config.serving.runtime_images.get("llama_cpp_rpc", "")
         else:
@@ -2214,6 +2527,7 @@ async def deploy_model_version(
         "tensor_parallel_size": req.tensor_parallel_size,
         "max_model_len": req.max_model_len,
         "llama_cpp_options": llama_cpp_options,
+        "vllm_options": vllm_options,
         "rpc_servers": rpc_servers,
         "rpc_selection": (
             (req.rpc_selection or "manual").strip().lower()
@@ -2266,6 +2580,7 @@ async def deploy_model_version(
         svc.model.mark_deploying(
             tenant, m["id"], version, is_name, runtime_type, domain, task_id,
             llama_cpp_options=llama_cpp_options,
+            vllm_options=vllm_options,
         )
         svc.db.commit()
     except IntegrityError as exc:

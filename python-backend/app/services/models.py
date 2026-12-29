@@ -1268,13 +1268,15 @@ class ModelService:
         self, tenant_id: str, model_id: str, version: str,
         service: str, runtime: str, domain: str, task_id: str,
         *, llama_cpp_options: Optional[dict] = None,
+        vllm_options: Optional[dict] = None,
     ) -> None:
         """Record that an async deploy task was enqueued for a version.
 
-        ``llama_cpp_options`` is persisted separately from the full task params
-        so the deploy dialog can prefill the last validated advanced settings.
-        ``None`` preserves older callers' metadata; an empty mapping explicitly
-        records a return to runtime defaults.
+        ``llama_cpp_options`` and ``vllm_options`` are persisted separately from
+        the full task params so the deploy dialog can prefill the last validated
+        advanced settings for the matching runtime. ``None`` preserves older
+        callers' metadata; an empty mapping explicitly records a return to
+        runtime defaults.
         """
         v = self._get_version_row(
             tenant_id, model_id, version, for_update=True,
@@ -1293,6 +1295,8 @@ class ModelService:
         })
         if llama_cpp_options is not None:
             md["llama_cpp_options"] = dict(llama_cpp_options)
+        if vllm_options is not None:
+            md["vllm_options"] = dict(vllm_options)
         md.pop("deployed_at", None)
         md.pop("deploy_live_state", None)
         md.pop("deploy_ready", None)

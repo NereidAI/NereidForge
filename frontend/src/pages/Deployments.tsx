@@ -16,9 +16,11 @@ import type { DeployedService, Model, ModelVersion, ServingRuntime } from '@nfty
 import { apiErrorMessage } from '../utils/apiErrors';
 import { formatDateTime } from '../utils/format';
 import {
+  VLLM_GPU_VENDORS,
   buildServingDeployOptions,
   defaultRpcSelectionForWorkers,
   normalizeLlamaCppOptions,
+  normalizeVllmOptions,
   runtimeLabelForMode,
   servingModeForArtifact,
 } from '../utils/serving';
@@ -116,6 +118,7 @@ const Deployments: React.FC = () => {
       tensor_parallel_size: undefined,
       max_model_len: undefined,
       llama_cpp_options: normalizeLlamaCppOptions(row?.metadata?.llama_cpp_options),
+      vllm_options: normalizeVllmOptions(row?.metadata?.vllm_options),
       rpc_servers: [],
       rpc_selection: defaultRpcSelectionForWorkers(rpcWorkers),
       rpc_worker_nodes: [],
@@ -411,16 +414,20 @@ const Deployments: React.FC = () => {
           {deployMode !== 'llama-rpc' && (
             <Form.Item name="gpu" label={t('pages.models.gpu')} initialValue="cpu">
               <Select
-                disabled={deployMode === 'vllm'}
                 onChange={() => {
                   form.setFieldValue('placement_mode', 'auto');
                   form.setFieldValue('node', undefined);
                   form.setFieldValue('nodes', []);
                   form.setFieldValue('colocate_predictor', false);
                 }}
-                options={deployMode === 'vllm' ? [
-                  { value: 'nvidia', label: 'NVIDIA CUDA' },
-                ] : [
+                // vLLM is vendor-selectable: each vendor resolves to its own
+                // official image (CUDA/ROCm/XPU) server-side. CPU is absent
+                // because no vLLM CPU image is pinned in this release.
+                options={deployMode === 'vllm' ? VLLM_GPU_VENDORS.map(value => ({
+                  value,
+                  label: value === 'nvidia' ? 'NVIDIA CUDA'
+                    : value === 'amd' ? 'AMD ROCm' : 'Intel XPU',
+                })) : [
                   { value: 'cpu', label: 'CPU' },
                   ...computeResources.filter(r => r.device !== 'cpu').map(r => ({
                     value: r.device,
@@ -435,6 +442,8 @@ const Deployments: React.FC = () => {
             modelSizeBytes={selectedDeployVersion?.size_bytes}
             computeResources={computeResources}
             rpcWorkers={rpcWorkers}
+            modelId={selectedModelId || ''}
+            version={selectedVersion || ''}
           />
           <Form.Item name="domain" label={`${t('pages.models.domain')} (${t('pages.training.recommended')})`} extra={t('pages.models.domainHint')}>
             <Input placeholder={t('pages.deployments.namePlaceholder')} />

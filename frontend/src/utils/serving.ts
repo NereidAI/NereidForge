@@ -28,14 +28,41 @@ export type LlamaCppCacheType = 'f16' | 'q8_0' | 'q4_0';
 /** LlamaCppFlashAttn is the upstream tri-state Flash Attention policy. */
 export type LlamaCppFlashAttn = 'auto' | 'on' | 'off';
 
-/** LlamaCppSpecType lists the supported MTP and ngram decode strategies. */
+/** LlamaCppSpecType lists every speculative-decoding strategy exposed by NF. */
 export type LlamaCppSpecType =
   | 'none'
+  | 'draft-simple'
+  | 'draft-eagle3'
   | 'draft-mtp'
+  | 'draft-dflash'
+  | 'draft-dspark'
+  | 'draft-dflash2'
+  | 'draft-lilicorr'
   | 'ngram-simple'
   | 'ngram-map-k'
   | 'ngram-map-k4v'
-  | 'ngram-mod';
+  | 'ngram-mod'
+  | 'ngram-cache';
+
+/**
+ * DRAFT_MODEL_SPEC_TYPES selects the strategies whose drafter is a separate
+ * GGUF named by spec_draft_model_file. draft-mtp reuses the target model's own
+ * MTP/nextn heads and the ngram modes draft from prompt text, so neither
+ * accepts a draft model, draft layers, draft KV quantization, or draft threads.
+ * The backend enforces the same applicability rules and rejects violations.
+ */
+export const DRAFT_MODEL_SPEC_TYPES: readonly LlamaCppSpecType[] = [
+  'draft-simple', 'draft-eagle3', 'draft-dflash', 'draft-dspark',
+  'draft-dflash2', 'draft-lilicorr',
+];
+
+/** DRAFT_N_MAX_SPEC_TYPES accepts spec_draft_n_max: MTP heads and all drafters. */
+export const DRAFT_N_MAX_SPEC_TYPES: readonly LlamaCppSpecType[] = [
+  'draft-mtp', ...DRAFT_MODEL_SPEC_TYPES,
+];
+
+/** LLAMA_CPP_DRAFT_FILE_MAX_LENGTH mirrors the backend filename cap. */
+export const LLAMA_CPP_DRAFT_FILE_MAX_LENGTH = 255;
 
 /** LlamaCppDeployValues contains optional structured llama.cpp launch flags. */
 export interface LlamaCppDeployValues {
@@ -46,8 +73,88 @@ export interface LlamaCppDeployValues {
   cache_type_v?: LlamaCppCacheType;
   flash_attn?: LlamaCppFlashAttn;
   spec_type?: LlamaCppSpecType;
+  spec_draft_model_file?: string;
   spec_draft_n_max?: number;
+  spec_draft_ngl?: number;
+  spec_draft_threads?: number;
+  spec_draft_threads_batch?: number;
+  spec_draft_cache_type_k?: LlamaCppCacheType;
+  spec_draft_cache_type_v?: LlamaCppCacheType;
+  spec_ngram_mod_n_min?: number;
+  spec_ngram_mod_n_max?: number;
+  spec_ngram_mod_n_match?: number;
+  spec_ngram_simple_size_n?: number;
 }
+
+/** VllmDtype mirrors the backend --dtype whitelist (docs.vllm.ai). */
+export type VllmDtype =
+  | 'auto' | 'bfloat16' | 'float' | 'float16' | 'float32' | 'half';
+
+/** VllmKvCacheDtype mirrors the backend --kv-cache-dtype whitelist. */
+export type VllmKvCacheDtype =
+  | 'auto' | 'bfloat16' | 'float16' | 'fp8' | 'fp8_e4m3' | 'fp8_e5m2';
+
+/** VllmQuantization mirrors the backend --quantization whitelist. */
+export type VllmQuantization =
+  | 'awq' | 'awq_marlin' | 'gptq' | 'gptq_marlin' | 'gptqmodel' | 'marlin'
+  | 'bnb' | 'fp8' | 'int8' | 'compressed-tensors';
+
+/**
+ * VllmDistributedBackend mirrors the backend --distributed-executor-backend
+ * whitelist. 'mp' is the single-node default; 'ray' is the only multi-process
+ * backend NF exposes this release (cross-node Ray is out of scope).
+ */
+export type VllmDistributedBackend = 'mp' | 'ray';
+
+/**
+ * VLLM_GPU_VENDORS lists the accelerator vendors the vLLM runtime can serve.
+ * Each maps to its own official image (CUDA/ROCm/XPU) via the backend; CPU is
+ * deliberately absent because no vLLM CPU image is pinned in this release. The
+ * deploy form builds its GPU selector from this list and buildServingDeployOptions
+ * falls back to NVIDIA when no supported vendor was chosen.
+ */
+export const VLLM_GPU_VENDORS: readonly string[] = ['nvidia', 'amd', 'intel'];
+
+/**
+ * VllmDeployValues contains the optional structured vLLM engine settings the
+ * deploy form exposes for HuggingFace serving. Every field maps to a fixed
+ * ``vllm serve`` flag; model path, served name, host, port, and tensor-parallel
+ * width stay owned by the backend. Booleans are real booleans so the manifest
+ * builder can emit --flag/--no-flag instead of trusting truthiness.
+ */
+export interface VllmDeployValues {
+  gpu_memory_utilization?: number;
+  max_num_seqs?: number;
+  max_num_batched_tokens?: number;
+  enable_prefix_caching?: boolean;
+  enforce_eager?: boolean;
+  dtype?: VllmDtype;
+  swap_space?: number;
+  distributed_executor_backend?: VllmDistributedBackend;
+  kv_cache_dtype?: VllmKvCacheDtype;
+  quantization?: VllmQuantization;
+}
+
+/**
+ * isValidDraftModelFile checks the drafter GGUF filename shape shared with the
+ * backend: a trimmed, non-empty, control-character-free plain filename within
+ * the length cap, without '/', '\', or '..', ending in .gguf (case-insensitive).
+ * Values are resolved inside the model directory, so any separator would be
+ * rejected by the server.
+ */
+export const isValidDraftModelFile = (value: unknown): boolean => {
+  if (typeof value !== 'string') return false;
+  const name = value.trim();
+  if (!name || name.length > LLAMA_CPP_DRAFT_FILE_MAX_LENGTH) return false;
+  if (name.includes('/') || name.includes('\\') || name.includes('..')) return false;
+  // Reject C0 controls and DEL explicitly instead of a control-character
+  // regex (ESLint no-control-regex); the backend enforces the same rule.
+  if (Array.from(name).some(char => {
+    const code = char.charCodeAt(0);
+    return code < 32 || code === 127;
+  })) return false;
+  return name.toLowerCase().endsWith('.gguf');
+};
 
 /**
  * servingModeForArtifact classifies a version from its validated metadata.
@@ -115,6 +222,7 @@ export interface ServingDeployValues {
   tensor_parallel_size?: number;
   max_model_len?: number;
   llama_cpp_options?: LlamaCppDeployValues;
+  vllm_options?: VllmDeployValues;
   rpc_servers?: unknown;
   rpc_selection?: unknown;
   rpc_worker_nodes?: unknown;
@@ -132,6 +240,7 @@ export interface ServingDeployOptions {
   tensor_parallel_size?: number;
   max_model_len?: number;
   llama_cpp_options?: LlamaCppDeployValues;
+  vllm_options?: VllmDeployValues;
   rpc_servers: string[];
   rpc_selection?: 'auto' | 'manual' | 'selected';
   rpc_worker_nodes?: string[];
@@ -270,29 +379,57 @@ export const LLAMA_CPP_FLASH_ATTN_MODES: readonly LlamaCppFlashAttn[] = ['auto',
 
 /** LLAMA_CPP_SPEC_TYPES is the speculative-decoding whitelist. */
 export const LLAMA_CPP_SPEC_TYPES: readonly LlamaCppSpecType[] = [
-  'none', 'draft-mtp', 'ngram-simple', 'ngram-map-k', 'ngram-map-k4v', 'ngram-mod',
+  'none',
+  'draft-simple', 'draft-eagle3', 'draft-mtp', 'draft-dflash', 'draft-dspark',
+  'draft-dflash2', 'draft-lilicorr',
+  'ngram-simple', 'ngram-map-k', 'ngram-map-k4v', 'ngram-mod', 'ngram-cache',
 ];
 
-const LLAMA_CPP_INT_KEYS = [
-  'parallel', 'threads', 'ubatch_size', 'spec_draft_n_max',
-] as const;
+/**
+ * LLAMA_CPP_INT_RANGES mirrors the backend's per-key integer windows so form
+ * state and metadata round-trips never carry values the API would reject.
+ * spec_draft_ngl's -1 selects every draft layer, matching the runtime's 'all'
+ * policy; the runtime also accepts 'auto'/'all' strings that NF deliberately
+ * does not expose.
+ */
+const LLAMA_CPP_INT_RANGES: Record<string, readonly [number, number]> = {
+  parallel: [1, 16],
+  threads: [1, 64],
+  ubatch_size: [1, 2048],
+  spec_draft_n_max: [1, 16],
+  spec_draft_ngl: [-1, 999],
+  spec_draft_threads: [1, 64],
+  spec_draft_threads_batch: [1, 64],
+  spec_ngram_mod_n_min: [1, 256],
+  spec_ngram_mod_n_max: [1, 256],
+  spec_ngram_mod_n_match: [1, 256],
+  spec_ngram_simple_size_n: [1, 256],
+};
+
+/** LLAMA_CPP_ENUM_KEYS lists the token-valued whitelist keys. */
 const LLAMA_CPP_ENUM_KEYS = [
   'cache_type_k', 'cache_type_v', 'flash_attn', 'spec_type',
+  'spec_draft_cache_type_k', 'spec_draft_cache_type_v',
 ] as const;
 
 /**
  * normalizeLlamaCppOptions extracts only known structured values from form
- * state or version metadata. Unknown keys cannot become launch arguments, and
- * the MTP draft length is omitted unless MTP drafting is selected.
+ * state or version metadata. Unknown keys, out-of-range numbers, malformed
+ * filenames, and draft options attached to an inapplicable spec_type are
+ * dropped silently (the backend rejects the same requests with HTTP 400), so
+ * metadata round-trips and submissions always stay within the API contract.
+ * spec_draft_model_file is only kept for external-draft-model types; the
+ * backend enforces requiredness for those types, which the UI form also does.
  */
 export const normalizeLlamaCppOptions = (value: unknown): LlamaCppDeployValues => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
   const raw = value as Record<string, unknown>;
   const normalized: LlamaCppDeployValues = {};
-  for (const key of LLAMA_CPP_INT_KEYS) {
+  for (const [key, [min, max]] of Object.entries(LLAMA_CPP_INT_RANGES)) {
     const candidate = raw[key];
-    if (typeof candidate === 'number' && Number.isFinite(candidate)) {
-      normalized[key] = candidate;
+    if (typeof candidate === 'number' && Number.isInteger(candidate)
+        && candidate >= min && candidate <= max) {
+      (normalized as Record<string, number>)[key] = candidate;
     }
   }
   for (const key of LLAMA_CPP_ENUM_KEYS) {
@@ -310,18 +447,156 @@ export const normalizeLlamaCppOptions = (value: unknown): LlamaCppDeployValues =
     } else if (key === 'spec_type'
         && LLAMA_CPP_SPEC_TYPES.includes(candidate as LlamaCppSpecType)) {
       normalized.spec_type = candidate as LlamaCppSpecType;
+    } else if (key === 'spec_draft_cache_type_k'
+        && LLAMA_CPP_CACHE_TYPES.includes(candidate as LlamaCppCacheType)) {
+      normalized.spec_draft_cache_type_k = candidate as LlamaCppCacheType;
+    } else if (key === 'spec_draft_cache_type_v'
+        && LLAMA_CPP_CACHE_TYPES.includes(candidate as LlamaCppCacheType)) {
+      normalized.spec_draft_cache_type_v = candidate as LlamaCppCacheType;
     }
   }
-  if (normalized.spec_type !== 'draft-mtp') {
-    delete normalized.spec_draft_n_max;
+  const file = raw.spec_draft_model_file;
+  if (isValidDraftModelFile(file)) {
+    normalized.spec_draft_model_file = String(file).trim();
+  }
+
+  // Applicability: draft options belong to the spec types that load a separate
+  // drafter, draft length additionally covers MTP, and each ngram knob belongs
+  // to its single mode. Without spec_type nothing is applicable.
+  const specType = normalized.spec_type;
+  const drop = (key: keyof LlamaCppDeployValues) => {
+    delete (normalized as Record<string, unknown>)[key];
+  };
+  const draftApplicable = specType !== undefined
+    && DRAFT_MODEL_SPEC_TYPES.includes(specType as LlamaCppSpecType);
+  if (!draftApplicable) {
+    for (const key of [
+      'spec_draft_model_file', 'spec_draft_ngl', 'spec_draft_threads',
+      'spec_draft_threads_batch', 'spec_draft_cache_type_k',
+      'spec_draft_cache_type_v',
+    ] as const) {
+      if (key in normalized) drop(key);
+    }
+  }
+  const nMaxApplicable = specType !== undefined
+    && DRAFT_N_MAX_SPEC_TYPES.includes(specType as LlamaCppSpecType);
+  if (!nMaxApplicable && 'spec_draft_n_max' in normalized) {
+    drop('spec_draft_n_max');
+  }
+  if (specType !== 'ngram-mod') {
+    for (const key of [
+      'spec_ngram_mod_n_min', 'spec_ngram_mod_n_max', 'spec_ngram_mod_n_match',
+    ] as const) {
+      if (key in normalized) drop(key);
+    }
+  } else if ('spec_ngram_mod_n_min' in normalized
+      && 'spec_ngram_mod_n_max' in normalized
+      && (normalized.spec_ngram_mod_n_min as number)
+        > (normalized.spec_ngram_mod_n_max as number)) {
+    drop('spec_ngram_mod_n_min');
+    drop('spec_ngram_mod_n_max');
+  }
+  if (specType !== 'ngram-simple' && 'spec_ngram_simple_size_n' in normalized) {
+    drop('spec_ngram_simple_size_n');
   }
   return normalized;
 };
 
 /**
+ * VLLM_INT_RANGES mirrors the backend's per-key integer windows so form state
+ * and metadata round-trips never carry values the API would reject.
+ * gpu_memory_utilization is handled separately because it is a float in (0, 1].
+ */
+const VLLM_INT_RANGES: Record<string, readonly [number, number]> = {
+  max_num_seqs: [1, 1024],
+  max_num_batched_tokens: [1, 1_048_576],
+  swap_space: [0, 1024],
+};
+
+/** VLLM_ENUM_KEYS lists the token-valued whitelist keys. */
+const VLLM_ENUM_KEYS = [
+  'dtype', 'kv_cache_dtype', 'quantization', 'distributed_executor_backend',
+] as const;
+
+/** VLLM_DTYPE_VALUES is the --dtype whitelist. */
+export const VLLM_DTYPE_VALUES: readonly VllmDtype[] = [
+  'auto', 'bfloat16', 'float', 'float16', 'float32', 'half',
+];
+
+/** VLLM_KV_CACHE_DTYPE_VALUES is the --kv-cache-dtype whitelist. */
+export const VLLM_KV_CACHE_DTYPE_VALUES: readonly VllmKvCacheDtype[] = [
+  'auto', 'bfloat16', 'float16', 'fp8', 'fp8_e4m3', 'fp8_e5m2',
+];
+
+/** VLLM_QUANTIZATION_VALUES is the --quantization whitelist. */
+export const VLLM_QUANTIZATION_VALUES: readonly VllmQuantization[] = [
+  'awq', 'awq_marlin', 'gptq', 'gptq_marlin', 'gptqmodel', 'marlin',
+  'bnb', 'fp8', 'int8', 'compressed-tensors',
+];
+
+/** VLLM_DISTRIBUTED_BACKEND_VALUES is the --distributed-executor-backend whitelist. */
+export const VLLM_DISTRIBUTED_BACKEND_VALUES: readonly VllmDistributedBackend[] = ['mp', 'ray'];
+
+/**
+ * normalizeVllmOptions extracts only known structured values from form state or
+ * version metadata. Unknown keys, out-of-range numbers, non-boolean flags, and
+ * tokens outside a fixed vocabulary are dropped silently (the backend rejects
+ * the same requests with HTTP 400), so metadata round-trips and submissions
+ * always stay within the API contract. gpu_memory_utilization is kept only when
+ * it is a real number in (0, 1]; the two booleans are kept only when they are
+ * real booleans, never coerced from truthy text.
+ */
+export const normalizeVllmOptions = (value: unknown): VllmDeployValues => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const raw = value as Record<string, unknown>;
+  const normalized: VllmDeployValues = {};
+
+  for (const [key, [min, max]] of Object.entries(VLLM_INT_RANGES)) {
+    const candidate = raw[key];
+    if (typeof candidate === 'number' && Number.isInteger(candidate)
+        && !Number.isNaN(candidate) && candidate >= min && candidate <= max) {
+      (normalized as Record<string, number>)[key] = candidate;
+    }
+  }
+
+  // gpu_memory_utilization is a float in (0, 1]. typeof excludes booleans (the
+  // backend rejects them), so a real number in range is all that is kept.
+  const util = raw.gpu_memory_utilization;
+  if (typeof util === 'number' && !Number.isNaN(util) && util > 0 && util <= 1) {
+    normalized.gpu_memory_utilization = util;
+  }
+
+  for (const key of VLLM_ENUM_KEYS) {
+    const candidate = raw[key];
+    if (typeof candidate !== 'string') continue;
+    const lowered = candidate.trim().toLowerCase();
+    if (key === 'dtype' && VLLM_DTYPE_VALUES.includes(lowered as VllmDtype)) {
+      normalized.dtype = lowered as VllmDtype;
+    } else if (key === 'kv_cache_dtype'
+        && VLLM_KV_CACHE_DTYPE_VALUES.includes(lowered as VllmKvCacheDtype)) {
+      normalized.kv_cache_dtype = lowered as VllmKvCacheDtype;
+    } else if (key === 'quantization'
+        && VLLM_QUANTIZATION_VALUES.includes(lowered as VllmQuantization)) {
+      normalized.quantization = lowered as VllmQuantization;
+    } else if (key === 'distributed_executor_backend'
+        && VLLM_DISTRIBUTED_BACKEND_VALUES.includes(lowered as VllmDistributedBackend)) {
+      normalized.distributed_executor_backend = lowered as VllmDistributedBackend;
+    }
+  }
+
+  for (const key of ['enable_prefix_caching', 'enforce_eager'] as const) {
+    const candidate = raw[key];
+    if (typeof candidate === 'boolean') normalized[key] = candidate;
+  }
+
+  return normalized;
+};
+
+/**
  * buildServingDeployOptions enforces artifact-family invariants at the single
- * UI-to-API boundary: vLLM is NVIDIA-only, llama.cpp's predictor is CPU-only
- * with one GPU slot and no TP, and legacy vision runtimes receive no LLM fields.
+ * UI-to-API boundary: vLLM accepts NVIDIA/AMD/Intel (each resolves to its own
+ * image and the backend rejects CPU), llama.cpp's predictor is CPU-only with one
+ * GPU slot and no TP, and legacy vision runtimes receive no LLM fields.
  */
 export const buildServingDeployOptions = (
   values: ServingDeployValues,
@@ -333,14 +608,21 @@ export const buildServingDeployOptions = (
   const llamaCppOptions = mode === 'llama-rpc'
     ? normalizeLlamaCppOptions(values.llama_cpp_options)
     : {};
+  const vllmOptions = mode === 'vllm'
+    ? normalizeVllmOptions(values.vllm_options)
+    : {};
   const requestedRpcSelection = String(values.rpc_selection ?? 'manual');
   const rpcSelection: 'auto' | 'manual' | 'selected' = (
     requestedRpcSelection === 'auto'
       ? 'auto'
       : requestedRpcSelection === 'selected' ? 'selected' : 'manual'
   );
+  // vLLM is vendor-selectable among NVIDIA/AMD/Intel; each maps to its own
+  // image and the backend rejects CPU, so a non-vendor value (e.g. 'cpu') falls
+  // back to NVIDIA rather than sending an invalid request.
+  const vllmGpu = String(values.gpu ?? '');
   const gpu = mode === 'vllm'
-    ? 'nvidia'
+    ? (VLLM_GPU_VENDORS.includes(vllmGpu) ? vllmGpu : 'nvidia')
     : mode === 'llama-rpc' ? 'cpu' : (values.gpu || '0');
   // GPU predictors and the CPU-only llama.cpp RPC predictor accept node
   // placement; a plain CPU vision predictor does not. Colocation is an
@@ -368,6 +650,9 @@ export const buildServingDeployOptions = (
     ...(maxModelLen !== undefined ? { max_model_len: maxModelLen } : {}),
     ...(mode === 'llama-rpc' && Object.keys(llamaCppOptions).length
       ? { llama_cpp_options: llamaCppOptions }
+      : {}),
+    ...(mode === 'vllm' && Object.keys(vllmOptions).length
+      ? { vllm_options: vllmOptions }
       : {}),
     ...(mode === 'llama-rpc' ? { rpc_selection: rpcSelection } : {}),
     ...(rpcWorkerNodes.length ? { rpc_worker_nodes: rpcWorkerNodes } : {}),

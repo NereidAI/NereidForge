@@ -39,25 +39,109 @@ _BRACKET_IPV6_PORT = re.compile(r"\[(?P<host>[0-9A-Fa-f:.]+)]:(?P<port>[0-9]{1,5
 LlamaCppCacheType = Literal["f16", "q8_0", "q4_0"]
 # LlamaCppFlashAttn is the upstream tri-state Flash Attention policy.
 LlamaCppFlashAttn = Literal["auto", "on", "off"]
-# LlamaCppSpecType covers the validated MTP and built-in ngram candidates.
+# LlamaCppSpecType covers every speculative-decoding strategy exposed by the
+# pinned llama.cpp build (see docs/components/nf-backend.md pit 457).
+# draft-mtp self-speculates from the target model's own MTP/nextn heads; the
+# draft-* types load a separate drafter GGUF selected via spec_draft_model_file;
+# the ngram-* modes draft from matching prompt text; ngram-cache extends the
+# cached ngram lookup.
 LlamaCppSpecType = Literal[
     "none",
+    "draft-simple",
+    "draft-eagle3",
     "draft-mtp",
+    "draft-dflash",
+    "draft-dspark",
+    "draft-dflash2",
+    "draft-lilicorr",
     "ngram-simple",
     "ngram-map-k",
     "ngram-map-k4v",
     "ngram-mod",
+    "ngram-cache",
 ]
 
 _LLAMA_CPP_CACHE_TYPES = frozenset(get_args(LlamaCppCacheType))
 _LLAMA_CPP_FLASH_ATTN = frozenset(get_args(LlamaCppFlashAttn))
 _LLAMA_CPP_SPEC_TYPES = frozenset(get_args(LlamaCppSpecType))
+
+# _DRAFT_MODEL_SPEC_TYPES selects the strategies whose drafter is a separate
+# GGUF passed to --spec-draft-model. draft-mtp reuses the target model's own
+# MTP/nextn heads (no companion file) and the ngram modes draft from prompt
+# text, so neither accepts a draft model, draft KV quantization, draft layers,
+# or draft threads. Assumption: the runtime help states no per-type
+# requiredness, but every mode listed here is defined by an external drafter,
+# so NF treats the file as required rather than letting the predictor fail late.
+_DRAFT_MODEL_SPEC_TYPES = frozenset({
+    "draft-simple",
+    "draft-eagle3",
+    "draft-dflash",
+    "draft-dspark",
+    "draft-dflash2",
+    "draft-lilicorr",
+})
+# Draft length maps to --spec-draft-n-max for every strategy that actually
+# drafts tokens: MTP heads and all external drafters. ngram modes size their
+# drafts with their own --spec-ngram-* knobs instead.
+_DRAFT_N_MAX_SPEC_TYPES = frozenset({"draft-mtp", *_DRAFT_MODEL_SPEC_TYPES})
+# Drafter GGUF filenames are resolved inside the model directory, so they may
+# never carry a separator, a parent reference, or an absolute path. Spaces are
+# allowed because the container command passes the value through an environment
+# variable, never through unquoted shell text (see app/clients/k8s.py).
+_DRAFT_MODEL_FILE_MAX_LENGTH = 255
+_DRAFT_MODEL_FILE_FORBIDDEN = ("/", "\\", "..")
+_DRAFT_MODEL_FILE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _LLAMA_CPP_INT_OPTIONS: dict[str, tuple[int, int]] = {
     "parallel": (1, 16),
     "threads": (1, 64),
     "ubatch_size": (1, 2048),
     "spec_draft_n_max": (1, 16),
+    # -1 selects every draft layer, mirroring the runtime's 'all' policy; the
+    # runtime also accepts the strings 'auto'/'all' but NF deliberately exposes
+    # integers only so command generation stays typed.
+    "spec_draft_ngl": (-1, 999),
+    # The runtime help states no explicit bounds for draft threads; NF mirrors
+    # the main --threads window because draft and target run on the same host.
+    "spec_draft_threads": (1, 64),
+    "spec_draft_threads_batch": (1, 64),
+    # ngram-mod sizing defaults are 48/64/24 in the runtime; the bounds leave
+    # room above the defaults without allowing runaway lookup tables.
+    "spec_ngram_mod_n_min": (1, 256),
+    "spec_ngram_mod_n_max": (1, 256),
+    "spec_ngram_mod_n_match": (1, 256),
+    # ngram-simple lookup length defaults to 12 in the runtime.
+    "spec_ngram_simple_size_n": (1, 256),
 }
+
+
+def normalize_spec_draft_model_file(value: Any) -> str:
+    """Validate a drafter GGUF filename for ``--spec-draft-model``.
+
+    Returns the trimmed filename. Raises ``ValueError`` for non-strings, empty
+    values, names longer than ``_DRAFT_MODEL_FILE_MAX_LENGTH``, anything
+    containing ``/``, ``\\``, or ``..``, control characters, or names not ending
+    in ``.gguf`` (case-insensitive). Callers must additionally enforce that the
+    option is only valid for ``_DRAFT_MODEL_SPEC_TYPES``; this function alone
+    cannot know the selected spec type.
+    """
+    if not isinstance(value, str):
+        raise ValueError("spec_draft_model_file must be a string")
+    name = value.strip()
+    if not name:
+        raise ValueError("spec_draft_model_file must not be empty")
+    if len(name) > _DRAFT_MODEL_FILE_MAX_LENGTH:
+        raise ValueError(
+            f"spec_draft_model_file must be at most {_DRAFT_MODEL_FILE_MAX_LENGTH} characters"
+        )
+    if any(token in name for token in _DRAFT_MODEL_FILE_FORBIDDEN):
+        raise ValueError(
+            "spec_draft_model_file must be a plain filename without '/', '\\', or '..'"
+        )
+    if _DRAFT_MODEL_FILE_CONTROL_RE.search(name):
+        raise ValueError("spec_draft_model_file must not contain control characters")
+    if not name.lower().endswith(".gguf"):
+        raise ValueError("spec_draft_model_file must end with .gguf")
+    return name
 
 
 def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -66,13 +150,18 @@ def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, A
     Only the structured whitelist accepted by the deploy API may reach the
     predictor command. Numbers and enum tokens are returned unchanged in their
     canonical form so manifest construction never interpolates free-form text.
-    An empty mapping means upstream/runtime defaults. ``spec_draft_n_max`` is
-    valid only with ``draft-mtp``; ngram selectors use their built-in sizing.
+    An empty mapping means upstream/runtime defaults. Draft-option applicability
+    follows the selected ``spec_type``: ``spec_draft_n_max`` covers draft-mtp and
+    every external-draft-model type, ``spec_draft_model_file`` is required by
+    exactly those external-draft-model types, the draft KV/layer/thread options
+    belong to those types alone, and the ngram sizing knobs belong to their
+    single matching ngram mode.
     """
     if not values:
         return {}
     allowed = set(_LLAMA_CPP_INT_OPTIONS) | {
         "cache_type_k", "cache_type_v", "flash_attn", "spec_type",
+        "spec_draft_model_file", "spec_draft_cache_type_k", "spec_draft_cache_type_v",
     }
     unknown = sorted(set(values) - allowed)
     if unknown:
@@ -94,6 +183,8 @@ def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, A
     enum_options = {
         "cache_type_k": _LLAMA_CPP_CACHE_TYPES,
         "cache_type_v": _LLAMA_CPP_CACHE_TYPES,
+        "spec_draft_cache_type_k": _LLAMA_CPP_CACHE_TYPES,
+        "spec_draft_cache_type_v": _LLAMA_CPP_CACHE_TYPES,
         "flash_attn": _LLAMA_CPP_FLASH_ATTN,
         "spec_type": _LLAMA_CPP_SPEC_TYPES,
     }
@@ -108,10 +199,168 @@ def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, A
             )
         normalized[key] = value
 
-    if "spec_draft_n_max" in normalized and normalized.get("spec_type") != "draft-mtp":
-        raise ValueError(
-            "spec_draft_n_max applies only when spec_type=draft-mtp"
+    if values.get("spec_draft_model_file") is not None:
+        normalized["spec_draft_model_file"] = normalize_spec_draft_model_file(
+            values["spec_draft_model_file"]
         )
+
+    spec_type = normalized.get("spec_type")
+    draft_types_label = ", ".join(sorted(_DRAFT_MODEL_SPEC_TYPES))
+    if "spec_draft_model_file" in normalized:
+        if spec_type not in _DRAFT_MODEL_SPEC_TYPES:
+            raise ValueError(
+                "spec_draft_model_file applies only when spec_type is one of: "
+                + draft_types_label
+            )
+    elif spec_type in _DRAFT_MODEL_SPEC_TYPES:
+        # Every external drafter needs its companion GGUF; failing here keeps
+        # the rollout from reaching a predictor that cannot start.
+        raise ValueError(
+            f"spec_draft_model_file is required when spec_type={spec_type}"
+        )
+
+    # Draft-model options apply only to the spec types that actually load a
+    # separate drafter model.
+    for key in (
+        "spec_draft_ngl", "spec_draft_threads", "spec_draft_threads_batch",
+        "spec_draft_cache_type_k", "spec_draft_cache_type_v",
+    ):
+        if key in normalized and spec_type not in _DRAFT_MODEL_SPEC_TYPES:
+            raise ValueError(
+                f"{key} applies only when spec_type is one of: "
+                + draft_types_label
+            )
+
+    if "spec_draft_n_max" in normalized and spec_type not in _DRAFT_N_MAX_SPEC_TYPES:
+        raise ValueError(
+            "spec_draft_n_max applies only when spec_type is draft-mtp or an "
+            "external-draft-model type"
+        )
+
+    if (
+        spec_type == "ngram-mod"
+        and "spec_ngram_mod_n_min" in normalized
+        and "spec_ngram_mod_n_max" in normalized
+        and normalized["spec_ngram_mod_n_min"] > normalized["spec_ngram_mod_n_max"]
+    ):
+        raise ValueError(
+            "spec_ngram_mod_n_min must not exceed spec_ngram_mod_n_max"
+        )
+    for key in (
+        "spec_ngram_mod_n_min", "spec_ngram_mod_n_max", "spec_ngram_mod_n_match",
+    ):
+        if key in normalized and spec_type != "ngram-mod":
+            raise ValueError(f"{key} applies only when spec_type=ngram-mod")
+    if "spec_ngram_simple_size_n" in normalized and spec_type != "ngram-simple":
+        raise ValueError(
+            "spec_ngram_simple_size_n applies only when spec_type=ngram-simple"
+        )
+    return normalized
+
+
+# vLLM --dtype choices (docs.vllm.ai). "auto" derives BF16/FP16 from the
+# checkpoint; the explicit tokens let an operator pin precision.
+VllmDtype = Literal[
+    "auto", "bfloat16", "float", "float16", "float32", "half",
+]
+# vLLM --kv-cache-dtype choices. fp8 requires CUDA 11.8+/ROCm/Intel Gaudi;
+# bfloat16/float16 are only valid when they match the model's dtype.
+VllmKvCacheDtype = Literal[
+    "auto", "bfloat16", "float16", "fp8", "fp8_e4m3", "fp8_e5m2",
+]
+# vLLM --quantization whitelist. The value is interpolated into the predictor
+# command, so only a fixed set of recognized formats is accepted; vLLM still
+# auto-detects quantization from the checkpoint when this is unset.
+VllmQuantization = Literal[
+    "awq", "awq_marlin", "gptq", "gptq_marlin", "gptqmodel", "marlin",
+    "bnb", "fp8", "int8", "compressed-tensors",
+]
+# vLLM --distributed-executor-backend choices. "mp" is the single-node default;
+# "ray" is the only multi-process backend NF exposes (cross-node Ray is out of
+# scope for this release).
+VllmDistributedBackend = Literal["mp", "ray"]
+
+_VLLM_DTYPE = frozenset(get_args(VllmDtype))
+_VLLM_KV_CACHE_DTYPE = frozenset(get_args(VllmKvCacheDtype))
+_VLLM_QUANTIZATION = frozenset(get_args(VllmQuantization))
+_VLLM_DISTRIBUTED_BACKEND = frozenset(get_args(VllmDistributedBackend))
+# Per-key integer windows for the numeric vLLM knobs. gpu_memory_utilization is
+# a float in (0, 1]; the rest are positive integers.
+_VLLM_INT_OPTIONS: dict[str, tuple[int, int]] = {
+    "max_num_seqs": (1, 1024),
+    "max_num_batched_tokens": (1, 1_048_576),
+    "swap_space": (0, 1024),
+}
+_VLLM_ENUM_OPTIONS: dict[str, frozenset[str]] = {
+    "dtype": _VLLM_DTYPE,
+    "kv_cache_dtype": _VLLM_KV_CACHE_DTYPE,
+    "quantization": _VLLM_QUANTIZATION,
+    "distributed_executor_backend": _VLLM_DISTRIBUTED_BACKEND,
+}
+
+
+def normalize_vllm_options(values: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Validate and canonicalize customer-selected vLLM engine settings.
+
+    Only the structured whitelist accepted by the deploy API may reach the
+    predictor command: integers are range-checked, the four enum tokens are
+    matched case-insensitively against fixed vocabularies, ``gpu_memory_utilization``
+    is a float in (0, 1], and the two booleans are normalized to ``bool``. An
+    empty mapping means upstream/runtime defaults. Booleans are returned as real
+    booleans so manifest construction can emit the correct ``--flag``/``--no-flag``
+    pair instead of trusting truthiness of arbitrary text.
+    """
+    if not values:
+        return {}
+    allowed = set(_VLLM_INT_OPTIONS) | set(_VLLM_ENUM_OPTIONS) | {
+        "gpu_memory_utilization", "enable_prefix_caching", "enforce_eager",
+    }
+    unknown = sorted(set(values) - allowed)
+    if unknown:
+        raise ValueError("unsupported vllm options: " + ", ".join(unknown))
+
+    normalized: dict[str, Any] = {}
+    for key, (minimum, maximum) in _VLLM_INT_OPTIONS.items():
+        if key not in values or values[key] is None:
+            continue
+        raw = values[key]
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError(f"vllm option {key} must be an integer")
+        if not minimum <= raw <= maximum:
+            raise ValueError(
+                f"vllm option {key} must be between {minimum} and {maximum}"
+            )
+        normalized[key] = raw
+
+    for key in ("gpu_memory_utilization",):
+        if key not in values or values[key] is None:
+            continue
+        raw = values[key]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"vllm option {key} must be a number")
+        value = float(raw)
+        if not 0.0 < value <= 1.0:
+            raise ValueError("vllm option gpu_memory_utilization must be in (0, 1]")
+        normalized[key] = value
+
+    for key, choices in _VLLM_ENUM_OPTIONS.items():
+        if key not in values or values[key] is None:
+            continue
+        value = str(values[key]).strip().lower()
+        if value not in choices:
+            raise ValueError(
+                f"vllm option {key} must be one of: " + ", ".join(sorted(choices))
+            )
+        normalized[key] = value
+
+    for key in ("enable_prefix_caching", "enforce_eager"):
+        if key not in values or values[key] is None:
+            continue
+        raw = values[key]
+        if not isinstance(raw, bool):
+            raise ValueError(f"vllm option {key} must be a boolean")
+        normalized[key] = raw
+
     return normalized
 
 

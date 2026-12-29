@@ -14,15 +14,23 @@
  * otherwise they remain user-managed external endpoints.
  */
 
-import React, { useEffect } from 'react';
-import { Alert, AutoComplete, Col, Collapse, Form, Input, InputNumber, Modal, Radio, Row, Select } from 'antd';
+import React, { useEffect, useState } from 'react';
+import { Alert, AutoComplete, Col, Collapse, Form, Input, InputNumber, Modal, Radio, Row, Select, Switch } from 'antd';
 import { useTranslation } from 'react-i18next';
-import type { ComputeResource, RpcWorkerDirectoryEntry } from '@api/endpoints';
+import type { ComputeResource, GgufSpecHint, RpcWorkerDirectoryEntry } from '@api/endpoints';
+import type { ModelVersionFile } from '../types/api';
+import { modelApi } from '@api/endpoints';
 import { formatBytes } from '../utils/format';
 import {
+  DRAFT_MODEL_SPEC_TYPES,
+  DRAFT_N_MAX_SPEC_TYPES,
   LLAMA_CPP_CACHE_TYPES,
   LLAMA_CPP_FLASH_ATTN_MODES,
   LLAMA_CPP_SPEC_TYPES,
+  VLLM_DISTRIBUTED_BACKEND_VALUES,
+  VLLM_DTYPE_VALUES,
+  VLLM_KV_CACHE_DTYPE_VALUES,
+  VLLM_QUANTIZATION_VALUES,
   ServingMode,
   defaultRpcSelectionForWorkers,
   isEnabledManagedRpcWorker,
@@ -30,6 +38,7 @@ import {
   validateRpcServers,
   validateSelectedRpcWorkers,
 } from '../utils/serving';
+import type { LlamaCppSpecType } from '../utils/serving';
 
 /**
  * showDeployWarnings keeps non-fatal backend capacity warnings visible after
@@ -68,6 +77,10 @@ interface ServingCapacityFieldsProps {
   computeResources?: ComputeResource[];
   /** Administrator-maintained external RPC endpoint suggestions. */
   rpcWorkers?: RpcWorkerDirectoryEntry[];
+  /** Registry model id used to list this version's files for the drafter picker. */
+  modelId?: string;
+  /** Version whose file listing feeds the drafter GGUF dropdown. */
+  version?: string;
 }
 
 /** ServingCapacityFields renders shared node, CPU, memory, context, TP, and RPC controls. */
@@ -76,6 +89,8 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
   modelSizeBytes = 0,
   computeResources = [],
   rpcWorkers = [],
+  modelId = '',
+  version = '',
 }) => {
   const { t } = useTranslation();
   const form = Form.useFormInstance();
@@ -91,7 +106,64 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
   const rpcSelection = Form.useWatch('rpc_selection', form) || defaultRpcSelection;
   const llamaSpecType = Form.useWatch(
     ['llama_cpp_options', 'spec_type'], form,
-  );
+  ) as LlamaCppSpecType | undefined;
+  // Drafter GGUF candidates for external-draft spec types come from the
+  // version's own file listing. Only top-level .gguf names are offered: the
+  // backend rejects any value containing '/', '\' or '..', so nested files
+  // would be unusable even if listed.
+  const [draftFiles, setDraftFiles] = useState<ModelVersionFile[] | null>(null);
+  const [draftFilesFailed, setDraftFilesFailed] = useState(false);
+  useEffect(() => {
+    if (mode !== 'llama-rpc' || !modelId || !version) {
+      setDraftFiles(null);
+      setDraftFilesFailed(false);
+      return;
+    }
+    let alive = true;
+    setDraftFiles(null);
+    setDraftFilesFailed(false);
+    modelApi.getVersionFiles(modelId, version)
+      .then((res) => { if (alive) setDraftFiles(res.data.files || []); })
+      .catch(() => { if (alive) setDraftFilesFailed(true); });
+    return () => { alive = false; };
+  }, [mode, modelId, version]);
+  // GGUF MTP auto-detection: the backend probe reads only the artifact's header
+  // and tensor names. A positive result pre-selects draft-mtp (which reuses the
+  // target's own heads and needs no drafter file) unless the operator already
+  // chose a spec type; any probe failure keeps the manual choice intact.
+  const [specHint, setSpecHint] = useState<GgufSpecHint | null>(null);
+  useEffect(() => {
+    if (mode !== 'llama-rpc' || !modelId || !version) {
+      setSpecHint(null);
+      return;
+    }
+    let alive = true;
+    setSpecHint(null);
+    modelApi.getGgufSpecHint(modelId, version)
+      .then((res) => {
+        if (!alive) return;
+        setSpecHint(res.data);
+        const current = form.getFieldValue(['llama_cpp_options', 'spec_type']);
+        if (res.data.available && res.data.has_mtp && !current) {
+          form.setFieldValue(['llama_cpp_options', 'spec_type'], 'draft-mtp');
+        }
+      })
+      .catch(() => { if (alive) setSpecHint(null); });
+    return () => { alive = false; };
+  }, [mode, modelId, version, form]);
+  // Preset guidance shown under the spec selector: MTP heads win outright,
+  // then DFlash2 for code/math with a matching drafter, then ngram-mod as the
+  // universal fallback.
+  const specHintAlert = specHint && specHint.available
+    ? specHint.has_mtp
+      ? t('pages.models.llamaSpecHintMtpFound')
+      : t('pages.models.llamaSpecHintNoMtp')
+    : null;
+  const draftFileOptions = (draftFiles || [])
+    .map(file => file.name)
+    .filter(name => /\.gguf$/i.test(name) && !name.includes('/'))
+    .sort()
+    .map(name => ({ value: name, label: name }));
   const rpcServerValues = Form.useWatch('rpc_servers', form);
   const selectedRpcServers = Array.isArray(rpcServerValues)
     ? rpcServerValues.map(item => String(item ?? '').trim()).filter(Boolean)
@@ -169,6 +241,14 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
     max: maximum,
     message: t('pages.models.llamaOptionIntegerError', { minimum, maximum }),
   }];
+  // vLLM knobs share the same integer-shape rules but report their own message
+  // so an operator never sees a llama.cpp label on a vLLM field.
+  const vllmIntegerRules = (minimum: number, maximum: number) => [{
+    type: 'integer' as const,
+    min: minimum,
+    max: maximum,
+    message: t('pages.models.vllmOptionIntegerError', { minimum, maximum }),
+  }];
   const enumOptions = (values: readonly string[], labels: Record<string, string>) => (
     values.map(value => ({ value, label: labels[value] || value }))
   );
@@ -179,6 +259,10 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
     }
     if (!isVllm) {
       form.setFieldValue('tensor_parallel_size', undefined);
+      // vLLM engine settings belong to the vLLM runtime only; leaving stale
+      // values behind would submit vllm_options for a different runtime, which
+      // the backend rejects with HTTP 400.
+      form.setFieldValue('vllm_options', undefined);
     }
     if (!isLlamaRpc) {
       form.setFieldValue('rpc_servers', undefined);
@@ -406,6 +490,148 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
           <InputNumber min={1} precision={0} style={{ width: '100%' }} />
         </Form.Item>
       )}
+      {isVllm && (
+        <Collapse
+          ghost
+          style={{ marginBottom: 16 }}
+          items={[{
+            key: 'vllm-engine',
+            label: t('pages.models.vllmAdvancedPerformance'),
+            children: (
+              <>
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 16 }}
+                  message={t('pages.models.vllmAdvancedHint')}
+                />
+                <Row gutter={16}>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['vllm_options', 'gpu_memory_utilization']}
+                      label={t('pages.models.vllmGpuMemUtil')}
+                      extra={t('pages.models.vllmGpuMemUtilHint')}
+                      rules={[{
+                        type: 'number' as const,
+                        min: 0,
+                        max: 1,
+                        message: t('pages.models.vllmGpuMemUtilRangeError'),
+                      }]}
+                    >
+                      <InputNumber min={0} max={1} step={0.05} precision={2} style={{ width: '100%' }} placeholder="0.9" />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['vllm_options', 'max_num_seqs']}
+                      label={t('pages.models.vllmMaxNumSeqs')}
+                      extra={t('pages.models.vllmMaxNumSeqsHint')}
+                      rules={vllmIntegerRules(1, 1024)}
+                    >
+                      <InputNumber min={1} max={1024} precision={0} style={{ width: '100%' }} placeholder={t('pages.models.vllmRuntimeDefault')} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['vllm_options', 'max_num_batched_tokens']}
+                      label={t('pages.models.vllmMaxNumBatchedTokens')}
+                      extra={t('pages.models.vllmMaxNumBatchedTokensHint')}
+                      rules={vllmIntegerRules(1, 1048576)}
+                    >
+                      <InputNumber min={1} max={1048576} precision={0} style={{ width: '100%' }} placeholder="2048" />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['vllm_options', 'swap_space']}
+                      label={t('pages.models.vllmSwapSpace')}
+                      extra={t('pages.models.vllmSwapSpaceHint')}
+                      rules={vllmIntegerRules(0, 1024)}
+                    >
+                      <InputNumber min={0} max={1024} precision={0} style={{ width: '100%' }} placeholder="4" />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['vllm_options', 'enable_prefix_caching']}
+                      label={t('pages.models.vllmPrefixCaching')}
+                      extra={t('pages.models.vllmPrefixCachingHint')}
+                      valuePropName="checked"
+                    >
+                      <Switch />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['vllm_options', 'enforce_eager']}
+                      label={t('pages.models.vllmEnforceEager')}
+                      extra={t('pages.models.vllmEnforceEagerHint')}
+                      valuePropName="checked"
+                    >
+                      <Switch />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['vllm_options', 'dtype']}
+                      label={t('pages.models.vllmDtype')}
+                      extra={t('pages.models.vllmDtypeHint')}
+                    >
+                      <Select
+                        allowClear
+                        placeholder={t('pages.models.vllmRuntimeDefault')}
+                        options={enumOptions(VLLM_DTYPE_VALUES, {})}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['vllm_options', 'kv_cache_dtype']}
+                      label={t('pages.models.vllmKvCacheDtype')}
+                      extra={t('pages.models.vllmKvCacheDtypeHint')}
+                    >
+                      <Select
+                        allowClear
+                        placeholder={t('pages.models.vllmRuntimeDefault')}
+                        options={enumOptions(VLLM_KV_CACHE_DTYPE_VALUES, {})}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['vllm_options', 'quantization']}
+                      label={t('pages.models.vllmQuantization')}
+                      extra={t('pages.models.vllmQuantizationHint')}
+                    >
+                      <Select
+                        allowClear
+                        placeholder={t('pages.models.vllmRuntimeDefault')}
+                        options={enumOptions(VLLM_QUANTIZATION_VALUES, {})}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      name={['vllm_options', 'distributed_executor_backend']}
+                      label={t('pages.models.vllmExecutorBackend')}
+                      extra={t('pages.models.vllmExecutorBackendHint')}
+                    >
+                      <Select
+                        allowClear
+                        placeholder={t('pages.models.vllmRuntimeDefault')}
+                        options={enumOptions(VLLM_DISTRIBUTED_BACKEND_VALUES, {
+                          mp: 'mp (single-node)',
+                          ray: 'ray (multi-process, single node)',
+                        })}
+                      />
+                    </Form.Item>
+                  </Col>
+                </Row>
+              </>
+            ),
+          }]}
+        />
+      )}
       {isLlamaRpc && (
         <Collapse
           ghost
@@ -517,6 +743,16 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                       />
                     </Form.Item>
                   </Col>
+                  {specHintAlert && (
+                    <Col xs={24}>
+                      <Alert
+                        type="info"
+                        showIcon
+                        style={{ marginBottom: 8 }}
+                        message={specHintAlert}
+                      />
+                    </Col>
+                  )}
                   <Col xs={24} sm={12}>
                     <Form.Item
                       name={['llama_cpp_options', 'spec_type']}
@@ -526,25 +762,147 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                       <Select
                         allowClear
                         placeholder={t('pages.models.llamaSpecDisabled')}
-                        onChange={(value) => {
-                          if (value !== 'draft-mtp') {
+                        onChange={() => {
+                          // Draft and ngram knobs only apply to specific spec
+                          // types; drop stale values when switching so a
+                          // submission never carries an inapplicable option.
+                          for (const key of [
+                            'spec_draft_model_file', 'spec_draft_n_max',
+                            'spec_draft_ngl', 'spec_draft_threads',
+                            'spec_draft_threads_batch', 'spec_draft_cache_type_k',
+                            'spec_draft_cache_type_v', 'spec_ngram_mod_n_min',
+                            'spec_ngram_mod_n_max', 'spec_ngram_mod_n_match',
+                            'spec_ngram_simple_size_n',
+                          ]) {
                             form.setFieldValue(
-                              ['llama_cpp_options', 'spec_draft_n_max'], undefined,
+                              ['llama_cpp_options', key], undefined,
                             );
                           }
                         }}
                         options={enumOptions(LLAMA_CPP_SPEC_TYPES, {
                           none: t('pages.models.llamaSpecNone'),
+                          'draft-simple': t('pages.models.llamaSpecDraftSimple'),
+                          'draft-eagle3': t('pages.models.llamaSpecDraftEagle3'),
                           'draft-mtp': t('pages.models.llamaSpecMtp'),
+                          'draft-dflash': t('pages.models.llamaSpecDraftDflash'),
+                          'draft-dspark': t('pages.models.llamaSpecDraftDspark'),
+                          'draft-dflash2': t('pages.models.llamaSpecDraftDflash2'),
+                          'draft-lilicorr': t('pages.models.llamaSpecDraftLilicorr'),
                           'ngram-simple': t('pages.models.llamaSpecNgramSimple'),
                           'ngram-map-k': t('pages.models.llamaSpecNgramMapK'),
                           'ngram-map-k4v': t('pages.models.llamaSpecNgramMapK4v'),
                           'ngram-mod': t('pages.models.llamaSpecNgramMod'),
+                          'ngram-cache': t('pages.models.llamaSpecNgramCache'),
                         })}
                       />
                     </Form.Item>
                   </Col>
-                  {llamaSpecType === 'draft-mtp' && (
+                  {llamaSpecType !== undefined
+                    && DRAFT_MODEL_SPEC_TYPES.includes(llamaSpecType) && (
+                    <>
+                      <Col xs={24} sm={12}>
+                        <Form.Item
+                          name={['llama_cpp_options', 'spec_draft_model_file']}
+                          label={t('pages.models.llamaSpecDraftFile')}
+                          extra={t('pages.models.llamaSpecDraftFileHint')}
+                          rules={[{ required: true, message: t('pages.models.llamaSpecDraftFileRequired') }]}
+                        >
+                          <Select
+                            showSearch
+                            allowClear
+                            placeholder={t('pages.models.llamaSpecDraftFilePlaceholder')}
+                            options={draftFileOptions}
+                            optionFilterProp="label"
+                            notFoundContent={draftFilesFailed
+                              ? t('pages.models.versionFilesFailed')
+                              : draftFiles === null
+                                ? t('common.loading')
+                                : t('pages.models.llamaSpecDraftFileNone')}
+                          />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={24} sm={12}>
+                        <Form.Item
+                          name={['llama_cpp_options', 'spec_draft_ngl']}
+                          label={t('pages.models.llamaSpecDraftNgl')}
+                          extra={t('pages.models.llamaSpecDraftNglHint')}
+                          rules={llamaIntegerRules(-1, 999)}
+                        >
+                          <InputNumber
+                            min={-1}
+                            max={999}
+                            precision={0}
+                            style={{ width: '100%' }}
+                            placeholder={t('pages.models.llamaRuntimeDefault')}
+                          />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={24} sm={12}>
+                        <Form.Item
+                          name={['llama_cpp_options', 'spec_draft_threads']}
+                          label={t('pages.models.llamaSpecDraftThreads')}
+                          extra={t('pages.models.llamaSpecDraftThreadsHint')}
+                          rules={llamaIntegerRules(1, 64)}
+                        >
+                          <InputNumber
+                            min={1}
+                            max={64}
+                            precision={0}
+                            style={{ width: '100%' }}
+                            placeholder={t('pages.models.llamaRuntimeDefault')}
+                          />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={24} sm={12}>
+                        <Form.Item
+                          name={['llama_cpp_options', 'spec_draft_threads_batch']}
+                          label={t('pages.models.llamaSpecDraftThreadsBatch')}
+                          extra={t('pages.models.llamaSpecDraftThreadsBatchHint')}
+                          rules={llamaIntegerRules(1, 64)}
+                        >
+                          <InputNumber
+                            min={1}
+                            max={64}
+                            precision={0}
+                            style={{ width: '100%' }}
+                            placeholder={t('pages.models.llamaRuntimeDefault')}
+                          />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={24} sm={12}>
+                        <Form.Item
+                          name={['llama_cpp_options', 'spec_draft_cache_type_k']}
+                          label={t('pages.models.llamaSpecDraftCacheK')}
+                          extra={t('pages.models.llamaSpecDraftCacheKHint')}
+                        >
+                          <Select
+                            allowClear
+                            placeholder="F16"
+                            options={LLAMA_CPP_CACHE_TYPES.map(value => ({
+                              value, label: value.toUpperCase(),
+                            }))}
+                          />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={24} sm={12}>
+                        <Form.Item
+                          name={['llama_cpp_options', 'spec_draft_cache_type_v']}
+                          label={t('pages.models.llamaSpecDraftCacheV')}
+                          extra={t('pages.models.llamaSpecDraftCacheVHint')}
+                        >
+                          <Select
+                            allowClear
+                            placeholder="F16"
+                            options={LLAMA_CPP_CACHE_TYPES.map(value => ({
+                              value, label: value.toUpperCase(),
+                            }))}
+                          />
+                        </Form.Item>
+                      </Col>
+                    </>
+                  )}
+                  {llamaSpecType !== undefined
+                    && DRAFT_N_MAX_SPEC_TYPES.includes(llamaSpecType) && (
                     <Col xs={24} sm={12}>
                       <Form.Item
                         name={['llama_cpp_options', 'spec_draft_n_max']}
@@ -558,6 +916,93 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                           precision={0}
                           style={{ width: '100%' }}
                           placeholder="3"
+                        />
+                      </Form.Item>
+                    </Col>
+                  )}
+                  {llamaSpecType === 'ngram-mod' && (
+                    <>
+                      <Col xs={24} sm={12}>
+                        <Form.Item
+                          name={['llama_cpp_options', 'spec_ngram_mod_n_min']}
+                          label={t('pages.models.llamaSpecNgramModNMin')}
+                          extra={t('pages.models.llamaSpecNgramModNMinHint')}
+                          rules={llamaIntegerRules(1, 256)}
+                        >
+                          <InputNumber
+                            min={1}
+                            max={256}
+                            precision={0}
+                            style={{ width: '100%' }}
+                            placeholder="48"
+                          />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={24} sm={12}>
+                        <Form.Item
+                          name={['llama_cpp_options', 'spec_ngram_mod_n_max']}
+                          label={t('pages.models.llamaSpecNgramModNMax')}
+                          extra={t('pages.models.llamaSpecNgramModNMaxHint')}
+                          dependencies={['llama_cpp_options', 'spec_ngram_mod_n_min']}
+                          rules={[
+                            ...llamaIntegerRules(1, 256),
+                            {
+                              validator(_rule, value) {
+                                const min = form.getFieldValue(
+                                  ['llama_cpp_options', 'spec_ngram_mod_n_min'],
+                                );
+                                if (min !== undefined && min !== null
+                                    && Number(value) < Number(min)) {
+                                  return Promise.reject(new Error(
+                                    t('pages.models.llamaSpecNgramModRangeError'),
+                                  ));
+                                }
+                                return Promise.resolve();
+                              },
+                            },
+                          ]}
+                        >
+                          <InputNumber
+                            min={1}
+                            max={256}
+                            precision={0}
+                            style={{ width: '100%' }}
+                            placeholder="64"
+                          />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={24} sm={12}>
+                        <Form.Item
+                          name={['llama_cpp_options', 'spec_ngram_mod_n_match']}
+                          label={t('pages.models.llamaSpecNgramModNMatch')}
+                          extra={t('pages.models.llamaSpecNgramModNMatchHint')}
+                          rules={llamaIntegerRules(1, 256)}
+                        >
+                          <InputNumber
+                            min={1}
+                            max={256}
+                            precision={0}
+                            style={{ width: '100%' }}
+                            placeholder="24"
+                          />
+                        </Form.Item>
+                      </Col>
+                    </>
+                  )}
+                  {llamaSpecType === 'ngram-simple' && (
+                    <Col xs={24} sm={12}>
+                      <Form.Item
+                        name={['llama_cpp_options', 'spec_ngram_simple_size_n']}
+                        label={t('pages.models.llamaSpecNgramSimpleSizeN')}
+                        extra={t('pages.models.llamaSpecNgramSimpleSizeNHint')}
+                        rules={llamaIntegerRules(1, 256)}
+                      >
+                        <InputNumber
+                          min={1}
+                          max={256}
+                          precision={0}
+                          style={{ width: '100%' }}
+                          placeholder="12"
                         />
                       </Form.Item>
                     </Col>
