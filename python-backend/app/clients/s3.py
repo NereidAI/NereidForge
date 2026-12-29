@@ -285,6 +285,23 @@ class SeaweedFSClient:
         resp = self.client.get_object(Bucket=bucket, Key=key)
         return resp["Body"].read()
 
+    def read_range(self, filer_path: str, start: int, end: int) -> bytes:
+        """Read a bounded byte range [start, end) of an object via HTTP Range.
+
+        Used to probe a GGUF header/tensor table without downloading the whole
+        weight file: SeaweedFS's S3 gateway honors Range headers, so a model
+        probing a few megabytes of a multi-gigabyte GGUF costs a few megabytes.
+        ``end`` is inclusive per the HTTP Range header semantics; callers pass
+        ``end = size - 1`` for "to the end". Raises the underlying client error
+        when the object or range is invalid; callers treat a failure as "probe
+        unavailable" and fall back to manual configuration.
+        """
+        bucket, key = self._split_filer_path(filer_path)
+        resp = self.client.get_object(
+            Bucket=bucket, Key=key, Range=f"bytes {start}-{end}",
+        )
+        return resp["Body"].read()
+
     def object_size(self, uri_or_path: str) -> int:
         """Return an object's byte size via HEAD (no body download).
 

@@ -53,8 +53,35 @@ SERVING_UPSTREAMS = {
     "openvino": "openvino/model_server:latest",
     "triton": "nvcr.io/nvidia/tritonserver:26.01-py3",
     "torch": "pytorch/pytorch:2.1.2-cuda12.1-cudnn8-runtime",
-    "vllm": "vllm/vllm-openai:v0.20.0",
+    # vLLM's CUDA image is the vendor-neutral default; per-vendor ROCm/XPU
+    # images resolve through vllm_serving_image() below.
+    "vllm": "vllm/vllm-openai:v0.36.0",
 }
+
+# vLLM ships one *independent* image per GPU vendor (root treaty §19 / ADR-012
+# "no all-in-one image" rule applied to serving runtimes): CUDA, ROCm (AMD),
+# and XPU (Intel) are separate official tags on Docker Hub. The accelerator
+# vendor selected in the deploy form therefore picks the image, never a
+# shared CUDA-only tag that cannot load on non-NVIDIA silicon.
+VLLM_VENDOR_IMAGES = {
+    "nvidia": "vllm/vllm-openai:v0.36.0",
+    "amd": "vllm/vllm-openai-rocm:v0.36.0",
+    "intel": "vllm/vllm-openai-xpu:v0.36.0",
+}
+# CUDA is the fallback so a vendorless caller still gets a valid image.
+VLLM_DEFAULT_VENDOR = "nvidia"
+
+
+def vllm_serving_image(vendor: str) -> str:
+    """Return the official per-vendor vLLM image reference for a vendor.
+
+    ``vendor`` is the normalized accelerator id (``nvidia``/``amd``/``intel``).
+    Unknown or empty values fall back to the CUDA image. These are class-B
+    upstream coordinates, so an air-gapped node resolves them through the
+    containerd registry mirror without any in-repo rewrite (root treaty §18).
+    """
+    key = str(vendor or "").strip().lower() or VLLM_DEFAULT_VENDOR
+    return VLLM_VENDOR_IMAGES.get(key, VLLM_VENDOR_IMAGES[VLLM_DEFAULT_VENDOR])
 
 
 def _release_tag() -> str:

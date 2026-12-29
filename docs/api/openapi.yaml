@@ -1420,6 +1420,40 @@ paths:
         '404':
           description: Model or version not found
 
+  /models/{model_name}/versions/{version}/gguf-spec-hint:
+    get:
+      tags: [models]
+      summary: Best-effort GGUF probe for the model's own MTP/nextn heads
+      description: >-
+        Reads only the GGUF header, metadata, and tensor-info prefix over S3
+        (bounded to 8 MiB; weight bytes are never downloaded) and reports whether
+        the artifact's own MTP/nextn multi-token-prediction heads are parseable.
+        The deploy dialog uses this to auto-select the draft-mtp speculative
+        preset for GGUF versions. Any probe failure degrades to available=false
+        with a reason rather than failing the request, so the UI always keeps a
+        manual "model has MTP heads" fallback.
+      operationId: ggufSpecHint
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/ModelRef'
+        - in: path
+          name: version
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Probe result; unavailable results still return 200 with a reason
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GgufSpecHintResponse' }
+        '404':
+          description: Model or version not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelUploadError' }
+
   /models/{model_name}/versions/{version}/download:
     get:
       tags: [models]
@@ -1524,7 +1558,12 @@ paths:
             Version has no deployable artifact, registration/download-only artifact,
             NFS root without a serving PVC mapping, incompatible runtime or vendor,
             invalid domain/resource quantity, impossible tensor-parallel layout,
-            invalid llama_cpp_options or MTP draft-length dependency,
+            invalid llama_cpp_options — including speculative-decoding contract
+            violations such as a missing spec_draft_model_file for an
+            external-draft-model spec type, draft options on an inapplicable
+            spec type, or a filename that is not a plain .gguf name —
+            invalid vllm_options (out-of-range or unknown engine values, or
+            vllm_options sent for a non-HuggingFace runtime),
             invalid node/nodes/colocate_predictor/rpc_worker_nodes placement,
             invalid rpc_selection, selected RPC mode with unmanaged/disabled/
             node-less/duplicate-node Workers, or automatic RPC selection with no
@@ -2301,7 +2340,13 @@ components:
         retain runtime/model defaults. These flags do not guarantee that a
         particular GGUF, backend, KV layout, or VRAM/RAM configuration will
         start. NF continues to own the model path, RPC endpoints, GPU-layer
-        count, and split mode. spec_draft_n_max requires spec_type=draft-mtp.
+        count, and split mode. Speculative-decoding applicability follows
+        spec_type: external-draft-model types (draft-simple, draft-eagle3,
+        draft-dflash, draft-dspark, draft-dflash2, draft-lilicorr) require
+        spec_draft_model_file and accept spec_draft_n_max, spec_draft_ngl,
+        spec_draft_threads, spec_draft_threads_batch, and the draft KV cache
+        types; draft-mtp accepts spec_draft_n_max only; ngram modes accept
+        their own sizing knobs. Cross-type values are rejected with HTTP 400.
       properties:
         parallel:
           type: integer
@@ -2332,23 +2377,254 @@ components:
           description: Flash Attention mode; maps to --flash-attn.
         spec_type:
           type: string
-          enum: [none, draft-mtp, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod]
+          enum:
+            - none
+            - draft-simple
+            - draft-eagle3
+            - draft-mtp
+            - draft-dflash
+            - draft-dspark
+            - draft-dflash2
+            - draft-lilicorr
+            - ngram-simple
+            - ngram-map-k
+            - ngram-map-k4v
+            - ngram-mod
+            - ngram-cache
           description: >-
-            Speculative decoding strategy. draft-mtp requires usable MTP/nextn
-            tensors in the exact GGUF; ngram modes use prompt-text matches.
+            Speculative decoding strategy. draft-mtp reuses the target GGUF's
+            own MTP/nextn heads; draft-simple, draft-eagle3, draft-dflash,
+            draft-dspark, draft-dflash2, and draft-lilicorr load a separate
+            drafter GGUF named by spec_draft_model_file; the ngram modes draft
+            from matching prompt text; none disables speculative decoding.
+        spec_draft_model_file:
+          type: string
+          maxLength: 255
+          description: >-
+            Drafter GGUF filename inside the model directory; maps to
+            --spec-draft-model. Required by every external-draft-model spec
+            type, rejected for draft-mtp and the ngram modes. Filename only:
+            no '/', '\', '..', or absolute paths. NF exposes --spec-draft-hf
+            nowhere, so no network drafter download is ever triggered.
         spec_draft_n_max:
           type: integer
           minimum: 1
           maximum: 16
           description: >-
-            Maximum drafted tokens for draft-mtp; maps to
-            --spec-draft-n-max and is rejected for other spec_type values.
+            Maximum drafted tokens; maps to --spec-draft-n-max. Valid only
+            with draft-mtp or an external-draft-model spec type; rejected for
+            ngram modes and none.
+        spec_draft_ngl:
+          type: integer
+          minimum: -1
+          maximum: 999
+          description: >-
+            Maximum draft-model layers kept in VRAM; -1 means every layer.
+            Maps to --spec-draft-ngl. Valid only with external-draft-model
+            spec types.
+        spec_draft_threads:
+          type: integer
+          minimum: 1
+          maximum: 64
+          description: >-
+            CPU threads for draft-model generation; maps to --spec-draft-threads
+            (runtime default: the main --threads value). Valid only with
+            external-draft-model spec types.
+        spec_draft_threads_batch:
+          type: integer
+          minimum: 1
+          maximum: 64
+          description: >-
+            CPU threads for draft-model batch/prompt processing; maps to
+            --spec-draft-threads-batch (runtime default: --spec-draft-threads).
+            Valid only with external-draft-model spec types.
+        spec_draft_cache_type_k:
+          type: string
+          enum: [f16, q8_0, q4_0]
+          description: >-
+            K-cache quantization for the draft model; maps to --spec-draft-type-k.
+            Valid only with external-draft-model spec types. NF exposes the
+            conservative KV whitelist; the runtime additionally accepts f32,
+            bf16, f8_e4m3, q4_1, iq4_nl, q5_0, and q5_1.
+        spec_draft_cache_type_v:
+          type: string
+          enum: [f16, q8_0, q4_0]
+          description: >-
+            V-cache quantization for the draft model; maps to --spec-draft-type-v.
+            Valid only with external-draft-model spec types; runtime value set
+            as for the K variant.
+        spec_ngram_mod_n_min:
+          type: integer
+          minimum: 1
+          maximum: 256
+          description: >-
+            Minimum ngram token count for ngram-mod; maps to
+            --spec-ngram-mod-n-min (runtime default 48). Rejected for every
+            other spec type.
+        spec_ngram_mod_n_max:
+          type: integer
+          minimum: 1
+          maximum: 256
+          description: >-
+            Maximum ngram token count for ngram-mod; maps to
+            --spec-ngram-mod-n-max (runtime default 64). Must not be smaller
+            than spec_ngram_mod_n_min. Rejected for every other spec type.
+        spec_ngram_mod_n_match:
+          type: integer
+          minimum: 1
+          maximum: 256
+          description: >-
+            Lookup length for ngram-mod matching; maps to
+            --spec-ngram-mod-n-match (runtime default 24). Rejected for every
+            other spec type.
+        spec_ngram_simple_size_n:
+          type: integer
+          minimum: 1
+          maximum: 256
+          description: >-
+            Lookup n-gram length for ngram-simple; maps to
+            --spec-ngram-simple-size-n (runtime default 12). Rejected for
+            every other spec type.
+
+    VllmDeployOptions:
+      type: object
+      additionalProperties: false
+      description: >-
+        Structured optional vLLM engine settings for HuggingFace serving. Every
+        field maps to a fixed ``vllm serve`` flag; the model path, served name,
+        host, port, and tensor-parallel width stay owned by NF. Booleans emit the
+        correct --flag/--no-flag pair, enums and numbers are whitelisted, and
+        unknown keys are rejected with HTTP 400, so no free-form text ever reaches
+        the predictor command. Accepted only for the HuggingFace/vLLM runtime.
+      properties:
+        gpu_memory_utilization:
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 1.0
+          description: >-
+            Fraction of GPU memory the engine may use; maps to
+            --gpu-memory-utilization (runtime default 0.9). Must be greater
+            than 0 and at most 1.
+          example: 0.9
+        max_num_seqs:
+          type: integer
+          minimum: 1
+          maximum: 1024
+          description: >-
+            Maximum concurrent sequences the engine will schedule; maps to
+            --max-num-seqs. Raise it for high-concurrency serving at the cost of
+            KV-cache memory.
+          example: 256
+        max_num_batched_tokens:
+          type: integer
+          minimum: 1
+          maximum: 1048576
+          description: >-
+            Maximum tokens processed per scheduler step; maps to
+            --max-num-batched-tokens (runtime default 2048). Larger values
+            improve prompt throughput but raise activation memory.
+          example: 8192
+        enable_prefix_caching:
+          type: boolean
+          description: >-
+            Reuse KV blocks across requests with a shared prefix; maps to
+            --enable-prefix-caching / --no-enable-prefix-caching (runtime
+            default on).
+        enforce_eager:
+          type: boolean
+          description: >-
+            Disable CUDA graphs and torch.compile for maximal compatibility; maps
+            to --enforce-eager / --no-enforce-eager (runtime default off).
+            Sacrifices throughput for stability.
+        dtype:
+          type: string
+          enum: [auto, bfloat16, float, float16, float32, half]
+          description: >-
+            Model weight/activation dtype; maps to --dtype. 'auto' derives BF16/
+            FP16 from the checkpoint.
+        swap_space:
+          type: integer
+          minimum: 0
+          maximum: 1024
+          description: >-
+            CPU swap space per GPU in GiB; maps to --swap-space (runtime default
+            4). 0 disables swapping.
+        distributed_executor_backend:
+          type: string
+          enum: [mp, ray]
+          description: >-
+            Executor backend; maps to --distributed-executor-backend. 'mp' is the
+            single-node default; 'ray' is the only multi-process backend exposed
+            (cross-node Ray is not in scope).
+        kv_cache_dtype:
+          type: string
+          enum: [auto, bfloat16, float16, fp8, fp8_e4m3, fp8_e5m2]
+          description: >-
+            KV-cache storage dtype; maps to --kv-cache-dtype. fp8 requires CUDA
+            11.8+/ROCm/Intel Gaudi; bfloat16/float16 must match the model dtype.
+        quantization:
+          type: string
+          enum: [awq, awq_marlin, gptq, gptq_marlin, gptqmodel, marlin, bnb,
+                 fp8, int8, compressed-tensors]
+          description: >-
+            Override the checkpoint's quantization method; maps to
+            --quantization. Leave unset to let vLLM auto-detect it.
+
+    GgufSpecHintResponse:
+      type: object
+      description: >-
+        Result of the bounded GGUF header probe. available=false never means a
+        deploy failure: the reason explains why (not a GGUF artifact, no primary
+        file, non-S3 bundle, or storage unavailable) and the UI falls back to the
+        manual MTP checkbox.
+      required: [available]
+      properties:
+        available:
+          type: boolean
+          description: True when the GGUF header prefix was read successfully.
+        has_mtp:
+          type: boolean
+          description: >-
+            True when parseable nextn/MTP multi-token-prediction heads were found
+            in the artifact's own tensor names, making draft-mtp applicable.
+        tensor_count:
+          type: integer
+          minimum: 0
+          description: Total tensor count parsed from the tensor-info table.
+        tensor_names_parsed:
+          type: integer
+          minimum: 0
+          description: Number of tensor names successfully parsed within the bound.
+        mtp_tensor_names:
+          type: array
+          maxItems: 32
+          items: { type: string }
+          description: Up to 32 MTP/nextn tensor names found, for diagnostics.
+        complete:
+          type: boolean
+          description: >-
+            True when the tensor-info table fit inside the 8 MiB probe bound;
+            false means the artifact may contain MTP heads beyond the bound and
+            the result must not be trusted as authoritative.
+        error:
+          type: string
+          description: >-
+            Parse diagnostic when available=true but the header was malformed;
+            empty when the probe succeeded cleanly.
+        reason:
+          type: string
+          description: >-
+            Why the probe is unavailable, present only when available=false
+            (not a GGUF artifact, no primary GGUF recorded, no artifact URI
+            recorded, non-S3 bundle URI, or artifact probe unavailable).
 
     DeployModelVersionRequest:
       type: object
       description: >-
         One predictor pod's requested resources. For HuggingFace/vLLM, gpu must
-        select NVIDIA, gpu_count controls accelerator count, and
+        select one of nvidia, amd, or intel, gpu_count controls accelerator
+        count, and
         tensor_parallel_size defaults to gpu_count and cannot exceed it. The
         optional node is a hard kubernetes.io/hostname predictor constraint and
         nodes is a restricted candidate hostname list rendered as a required
@@ -2364,9 +2640,13 @@ components:
         policy that derives node from the selected managed Worker(s) directory
         metadata and is mutually exclusive with node/nodes. Structured
         llama_cpp_options may tune slots, CPU threads, physical batch size,
-        K/V cache types, Flash Attention, and speculative decoding for GGUF
-        only; free-form arguments are not accepted. vLLM and llama.cpp use CPU
-        default 8; memory defaults are 32Gi for vLLM and 16Gi for the CPU-only
+        K/V cache types, Flash Attention, and speculative decoding — including
+        external drafter GGUF selection, draft length/layers/threads/KV, and
+        ngram sizing — for GGUF only; free-form arguments are not accepted.
+        Structured vllm_options may tune vLLM engine concurrency, KV-cache
+        memory, dtype, quantization, and executor backend for
+        HuggingFace/vLLM only. vLLM and llama.cpp use CPU default 8; memory
+        defaults are 32Gi for vLLM and 16Gi for the CPU-only
         llama.cpp RPC predictor so it can co-locate on a 32GiB Worker host.
         Other runtimes retain gpu_count=1, reject node/nodes for CPU placement,
         tensor_parallel_size/max_model_len/llama_cpp_options/rpc_servers, and
@@ -2385,7 +2665,11 @@ components:
         runtime_image: { type: string, description: Optional configured-image override }
         gpu:
           type: string
-          description: Accelerator vendor/resource selected by the customer; nvidia for HuggingFace/vLLM and cpu for GGUF/llama.cpp RPC
+          description: >-
+            Accelerator vendor/resource selected by the customer. For
+            HuggingFace/vLLM it is one of nvidia, amd, or intel; each vendor
+            resolves to its own official vLLM image (CUDA, ROCm, XPU) and the
+            backend rejects cpu. For GGUF/llama.cpp RPC it must be cpu.
           example: nvidia
         node:
           type: string
@@ -2447,6 +2731,8 @@ components:
           example: 32768
         llama_cpp_options:
           $ref: '#/components/schemas/LlamaCppDeployOptions'
+        vllm_options:
+          $ref: '#/components/schemas/VllmDeployOptions'
         rpc_servers:
           type: array
           maxItems: 16

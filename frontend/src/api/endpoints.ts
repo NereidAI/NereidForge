@@ -334,6 +334,13 @@ export const modelApi = {
     apiClient.get<{ model_name: string; version: string; files: ModelVersionFile[]; total: number }>(
       `/models/${modelId}/versions/${version}/files`,
     ),
+  // Bounded GGUF header probe: does this artifact carry its own MTP/nextn
+  // heads? available=false never means failure; the deploy dialog degrades to
+  // the manual speculative-decoding choice.
+  getGgufSpecHint: (modelId: string, version: string) =>
+    apiClient.get<GgufSpecHint>(
+      `/models/${modelId}/versions/${version}/gguf-spec-hint`,
+    ),
   // Inspect the selected artifact through the ML Backend's decoder registry.
   // The saved per-artifact selection is returned alongside graph tensor metadata.
   getTrySchema: (modelId: string, version: string, artifactPath?: string) => {
@@ -560,6 +567,24 @@ export interface RpcWorkerDirectoryEntry {
   enabled?: boolean;
   in_use?: boolean;
   available?: boolean;
+}
+
+/**
+ * GgufSpecHint is the backend's bounded GGUF header probe for the deploy dialog:
+ * whether the artifact's own MTP/nextn heads are parseable. available=false
+ * always carries a reason and must not block deployment — the UI falls back to
+ * the manual speculative-decoding choice.
+ */
+export interface GgufSpecHint {
+  available: boolean;
+  has_mtp?: boolean;
+  tensor_count?: number;
+  tensor_names_parsed?: number;
+  mtp_tensor_names?: string[];
+  /** False when the tensor table exceeded the 8 MiB probe bound; not authoritative. */
+  complete?: boolean;
+  error?: string;
+  reason?: string;
 }
 
 /** GpuVendorCapacity reports the schedulable devices of one accelerator vendor. */

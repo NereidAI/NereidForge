@@ -509,7 +509,7 @@ def test_huggingface_deploy_enqueues_bundle_for_vllm_without_conversion() -> Non
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["runtime"] == "kserve-vllm"
-    assert payload["image"] == "vllm/vllm-openai:v0.20.0"
+    assert payload["image"] == "vllm/vllm-openai:v0.36.0"
     task = client.app.state.route_db.tasks[0]
     assert task.params["model_uri"] == bundle
     assert task.params["artifact_format"] == "huggingface"
@@ -600,12 +600,14 @@ def test_huggingface_deploy_rejects_invalid_capacity_before_enqueue(monkeypatch)
     assert "llama_cpp_options" in llama_only.json()["detail"]
     assert client.app.state.route_db.tasks == []
 
+    # AMD and Intel are supported vLLM vendors now (each resolves to its own
+    # image); CPU is not, because no vLLM CPU image is pinned in this release.
     unsupported_vendor = client.post(
         "/api/v1/models/demo/versions/llm-bad/deploy",
-        json={"gpu": "amd"},
+        json={"gpu": "cpu"},
     )
     assert unsupported_vendor.status_code == 400
-    assert "NVIDIA" in unsupported_vendor.json()["detail"]
+    assert "CPU" in unsupported_vendor.json()["detail"]
 
     invalid_domain = client.post(
         "/api/v1/models/demo/versions/llm-bad/deploy",
@@ -789,6 +791,105 @@ def test_gguf_deploy_rejects_irrelevant_mtp_draft_length() -> None:
             },
         )
         assert invalid.status_code == 422, invalid.text
+    assert client.app.state.route_db.tasks == []
+
+
+def test_gguf_deploy_accepts_external_drafter_spec() -> None:
+    """A complete draft-dflash2 request carries the drafter file and knobs."""
+    model, _bundle = _gguf_version()
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy",
+        json={
+            "gpu": "cpu",
+            "rpc_servers": ["worker-a.lan:50052"],
+            "llama_cpp_options": {
+                "spec_type": "draft-dflash2",
+                "spec_draft_model_file": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                "spec_draft_n_max": 15,
+                "spec_draft_ngl": 999,
+                "spec_draft_cache_type_k": "q4_0",
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    params = client.app.state.route_db.tasks[0].params
+    assert params["llama_cpp_options"] == {
+        "spec_type": "draft-dflash2",
+        "spec_draft_model_file": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "spec_draft_n_max": 15,
+        "spec_draft_ngl": 999,
+        "spec_draft_cache_type_k": "q4_0",
+    }
+
+
+def test_gguf_deploy_rejects_spec_contract_violations() -> None:
+    """Cross-type draft/ngram rules fail with 400 before any task is queued."""
+    model, _bundle = _gguf_version()
+    client = _client(model, _MemS3())
+    cases = [
+        # External drafters require their companion GGUF.
+        ({"spec_type": "draft-dflash2"}, "spec_draft_model_file is required"),
+        # draft-mtp never takes a drafter file.
+        (
+            {"spec_type": "draft-mtp", "spec_draft_model_file": "a.gguf"},
+            "applies only",
+        ),
+        # ngram modes never take draft-model options.
+        (
+            {"spec_type": "ngram-simple", "spec_draft_ngl": 5},
+            "applies only",
+        ),
+        # Wrong-mode ngram knobs.
+        (
+            {"spec_type": "ngram-mod", "spec_ngram_simple_size_n": 8},
+            "spec_ngram_simple_size_n",
+        ),
+        # Reversed mod window.
+        (
+            {"spec_type": "ngram-mod", "spec_ngram_mod_n_min": 64,
+             "spec_ngram_mod_n_max": 32},
+            "must not exceed",
+        ),
+        # Traversal in the drafter filename.
+        (
+            {"spec_type": "draft-dflash2", "spec_draft_model_file": "../evil.gguf"},
+            "plain filename",
+        ),
+        # Non-.gguf extension.
+        (
+            {"spec_type": "draft-dflash2", "spec_draft_model_file": "model.bin"},
+            ".gguf",
+        ),
+    ]
+    for options, expected in cases:
+        response = client.post(
+            "/api/v1/models/demo/versions/gguf-v1/deploy",
+            json={
+                "gpu": "cpu",
+                "rpc_servers": ["worker-a.lan:50052"],
+                "llama_cpp_options": options,
+            },
+        )
+        assert response.status_code == 400, (options, response.text)
+        assert expected in response.json()["detail"], (options, response.text)
+    # Out-of-range integers are rejected by request validation before the
+    # service layer runs, so the API answers 422 instead of 400.
+    for options in (
+        {"spec_type": "draft-dflash2", "spec_draft_model_file": "a.gguf",
+         "spec_draft_ngl": 1000},
+        {"spec_type": "draft-dflash2", "spec_draft_model_file": "a.gguf",
+         "spec_draft_n_max": 17},
+    ):
+        response = client.post(
+            "/api/v1/models/demo/versions/gguf-v1/deploy",
+            json={
+                "gpu": "cpu",
+                "rpc_servers": ["worker-a.lan:50052"],
+                "llama_cpp_options": options,
+            },
+        )
+        assert response.status_code == 422, (options, response.text)
     assert client.app.state.route_db.tasks == []
 
 

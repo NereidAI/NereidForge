@@ -38,9 +38,11 @@ import EndpointLinks from '@components/EndpointLinks';
 import { apiErrorMessage, primaryCandidatesFromError } from '../utils/apiErrors';
 import { formatBytes, formatDateTime } from '../utils/format';
 import {
+  VLLM_GPU_VENDORS,
   buildServingDeployOptions,
   defaultRpcSelectionForWorkers,
   normalizeLlamaCppOptions,
+  normalizeVllmOptions,
   runtimeLabelForMode,
   servingModeForArtifact,
 } from '../utils/serving';
@@ -675,6 +677,13 @@ const Models: React.FC = () => {
       ?.metadata?.llama_cpp_options;
     deployForm.setFieldValue(
       'llama_cpp_options', normalizeLlamaCppOptions(previousOptions),
+    );
+    // Carry the last deployment's vLLM engine settings into the dialog so
+    // re-deploys keep tuning without retyping every knob.
+    const previousVllmOptions = versions.find(item => item.version === version)
+      ?.metadata?.vllm_options;
+    deployForm.setFieldValue(
+      'vllm_options', normalizeVllmOptions(previousVllmOptions),
     );
     setDeployTarget({ modelId, version });
     // Load cluster compute resources (select based on available hardware)
@@ -1725,16 +1734,20 @@ const Models: React.FC = () => {
               initialValue={deployMode === 'vllm' ? 'nvidia' : 'cpu'}
             >
               <Select
-                disabled={deployMode === 'vllm'}
                 onChange={() => {
                   deployForm.setFieldValue('placement_mode', 'auto');
                   deployForm.setFieldValue('node', undefined);
                   deployForm.setFieldValue('nodes', []);
                   deployForm.setFieldValue('colocate_predictor', false);
                 }}
-                options={deployMode === 'vllm' ? [
-                  { value: 'nvidia', label: 'NVIDIA CUDA' },
-                ] : [
+                // vLLM is vendor-selectable: each vendor resolves to its own
+                // official image (CUDA/ROCm/XPU) server-side. CPU is absent
+                // because no vLLM CPU image is pinned in this release.
+                options={deployMode === 'vllm' ? VLLM_GPU_VENDORS.map(value => ({
+                  value,
+                  label: value === 'nvidia' ? 'NVIDIA CUDA'
+                    : value === 'amd' ? 'AMD ROCm' : 'Intel XPU',
+                })) : [
                   { value: 'cpu', label: 'CPU' },
                   ...computeResources.filter(r => r.device !== 'cpu').map(r => ({
                     value: r.device,
@@ -1749,6 +1762,8 @@ const Models: React.FC = () => {
             modelSizeBytes={deployVersion?.size_bytes}
             computeResources={computeResources}
             rpcWorkers={rpcWorkers}
+            modelId={selectedModel?.id || ''}
+            version={deployTarget?.version || ''}
           />
           <Form.Item name="domain" label={`${t('pages.models.domain')} (${t('pages.training.recommended')})`} extra={t('pages.models.domainHint')}>
             <Input placeholder="model-detect.example.com" />

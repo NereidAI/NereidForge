@@ -2196,6 +2196,7 @@ class Worker:
             tensor_parallel_size=params.get("tensor_parallel_size") or None,
             max_model_len=params.get("max_model_len") or None,
             llama_cpp_options=dict(params.get("llama_cpp_options") or {}),
+            vllm_options=dict(params.get("vllm_options") or {}),
             cpu_request=str(
                 params.get("cpu_request") or ("8" if is_llm else "1")
             ),

@@ -232,6 +232,136 @@ def test_vllm_capacity_controls_reach_command_and_gpu_resources(monkeypatch) -> 
     ]
 
 
+def test_vllm_engine_options_map_to_serve_flags(monkeypatch) -> None:
+    """Every whitelisted vLLM knob reaches the predictor as its fixed flag."""
+    captured = {}
+
+    def fake_submit(pipeline, **kwargs):
+        """Capture the deploy pipeline arguments without contacting KFP."""
+        captured.update(kwargs)
+        return "run-llm-opts"
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", fake_submit)
+    spec = InferenceServiceSpec(
+        name="model-opts-v1",
+        namespace="nereidforge",
+        model_uri="s3://nereidforge/models/demo/opts/",
+        runtime_image="vllm/vllm-openai:v0.36.0",
+        runtime_type="kserve-vllm",
+        gpu="nvidia",
+        model_files=["config.json", "model.safetensors"],
+        vllm_options={
+            "gpu_memory_utilization": 0.9,
+            "max_num_seqs": 128,
+            "max_num_batched_tokens": 4096,
+            "enable_prefix_caching": False,
+            "enforce_eager": True,
+            "dtype": "bfloat16",
+            "swap_space": 2,
+            "distributed_executor_backend": "mp",
+            "kv_cache_dtype": "fp8",
+            "quantization": "awq",
+        },
+    )
+
+    K8sService("nereidforge").create_inference_service(spec)
+
+    script = _isvc_manifest(captured)["spec"]["predictor"]["model"]["command"][2]
+    assert "--gpu-memory-utilization 0.9" in script
+    assert "--max-num-seqs 128" in script
+    assert "--max-num-batched-tokens 4096" in script
+    assert "--dtype bfloat16" in script
+    assert "--swap-space 2" in script
+    assert "--distributed-executor-backend mp" in script
+    assert "--kv-cache-dtype fp8" in script
+    assert "--quantization awq" in script
+    # Booleans emit the correct flag/--no-flag pair, never a bare truthy token.
+    assert "--no-enable-prefix-caching" in script
+    assert "--enable-prefix-caching" not in script
+    assert "--enforce-eager" in script
+
+
+def test_vllm_boolean_options_default_to_runtime_behaviour(monkeypatch) -> None:
+    """Unset booleans emit neither flag, leaving the image's defaults intact."""
+    captured = {}
+
+    def fake_submit(pipeline, **kwargs):
+        """Capture the deploy pipeline arguments without contacting KFP."""
+        captured.update(kwargs)
+        return "run-llm-bool"
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", fake_submit)
+    spec = InferenceServiceSpec(
+        name="model-bool-v1",
+        namespace="nereidforge",
+        model_uri="s3://nereidforge/models/demo/bool/",
+        runtime_image="vllm/vllm-openai:v0.36.0",
+        runtime_type="kserve-vllm",
+        gpu="nvidia",
+        model_files=["config.json", "model.safetensors"],
+    )
+
+    K8sService("nereidforge").create_inference_service(spec)
+
+    script = _isvc_manifest(captured)["spec"]["predictor"]["model"]["command"][2]
+    assert "prefix-caching" not in script
+    assert "enforce-eager" not in script
+
+
+@pytest.mark.parametrize(
+    "gpu,expected_image",
+    [
+        ("nvidia", "vllm/vllm-openai:v0.36.0"),
+        ("amd", "vllm/vllm-openai-rocm:v0.36.0"),
+        ("intel", "vllm/vllm-openai-xpu:v0.36.0"),
+        ("rocm", "vllm/vllm-openai-rocm:v0.36.0"),  # vendor alias
+    ],
+)
+def test_vllm_image_resolved_per_vendor(monkeypatch, gpu, expected_image):
+    """With no explicit image, the accelerator vendor picks the vLLM image.
+
+    This prevents the historical NVIDIA-only CUDA image from being scheduled on
+    AMD or Intel silicon, where it cannot load.
+    """
+    captured = {}
+
+    def fake_submit(pipeline, **kwargs):
+        """Capture the deploy pipeline arguments without contacting KFP."""
+        captured.update(kwargs)
+        return "run-llm-vend"
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", fake_submit)
+    spec = InferenceServiceSpec(
+        name="model-vend-v1",
+        namespace="nereidforge",
+        model_uri="s3://nereidforge/models/demo/vend/",
+        runtime_type="kserve-vllm",
+        gpu=gpu,
+        model_files=["config.json", "model.safetensors"],
+    )
+
+    K8sService("nereidforge").create_inference_service(spec)
+
+    image = _isvc_manifest(captured)["spec"]["predictor"]["model"]["image"]
+    assert image == expected_image
+
+
+def test_vllm_options_rejected_for_non_huggingface_runtime(monkeypatch) -> None:
+    """vLLM options are refused on any runtime that is not HuggingFace/vLLM."""
+    spec = InferenceServiceSpec(
+        name="model-ov-v1",
+        namespace="nereidforge",
+        model_uri="s3://nereidforge/models/demo/ov/",
+        runtime_type="openvino",
+        artifact_format="openvino_ir",
+        gpu="cpu",
+        vllm_options={"max_num_seqs": 64},
+    )
+
+    with pytest.raises(ValueError, match="vllm_options apply only"):
+        K8sService("nereidforge").create_inference_service(spec)
+
+
 def test_s3_prefix_is_encoded_before_sigv4_download(monkeypatch) -> None:
     """User-controlled model/version names cannot break the signed object URL."""
     captured = {}
@@ -491,6 +621,137 @@ def test_llama_cpp_option_whitelist_rejects_unsafe_or_ignored_values() -> None:
             normalize_llama_cpp_options(options)
 
 
+def test_llama_cpp_spec_contract_covers_all_draft_and_ngram_types() -> None:
+    """Every spec type accepts only its applicable draft/ngram knobs."""
+    from typing import get_args
+
+    from app.services.serving import LlamaCppSpecType, normalize_llama_cpp_options
+
+    assert len(get_args(LlamaCppSpecType)) == 13
+
+    # A complete external-drafter configuration canonicalizes as expected.
+    options = normalize_llama_cpp_options({
+        "spec_type": "draft-dflash2",
+        "spec_draft_model_file": " dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf ",
+        "spec_draft_n_max": 15,
+        "spec_draft_ngl": 999,
+        "spec_draft_threads": 4,
+        "spec_draft_threads_batch": 2,
+        "spec_draft_cache_type_k": "Q8_0",
+        "spec_draft_cache_type_v": "q4_0",
+    })
+    assert options == {
+        "spec_type": "draft-dflash2",
+        "spec_draft_model_file": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "spec_draft_n_max": 15,
+        "spec_draft_ngl": 999,
+        "spec_draft_threads": 4,
+        "spec_draft_threads_batch": 2,
+        "spec_draft_cache_type_k": "q8_0",
+        "spec_draft_cache_type_v": "q4_0",
+    }
+
+    # ngram-mod sizing, ngram-simple sizing, and MTP draft length each pass.
+    assert normalize_llama_cpp_options({
+        "spec_type": "ngram-mod",
+        "spec_ngram_mod_n_min": 48,
+        "spec_ngram_mod_n_max": 64,
+        "spec_ngram_mod_n_match": 24,
+    }) == {
+        "spec_type": "ngram-mod",
+        "spec_ngram_mod_n_min": 48,
+        "spec_ngram_mod_n_max": 64,
+        "spec_ngram_mod_n_match": 24,
+    }
+    assert normalize_llama_cpp_options({
+        "spec_type": "ngram-simple",
+        "spec_ngram_simple_size_n": 12,
+    }) == {"spec_type": "ngram-simple", "spec_ngram_simple_size_n": 12}
+    assert normalize_llama_cpp_options({
+        "spec_type": "draft-mtp",
+        "spec_draft_n_max": 2,
+    }) == {"spec_type": "draft-mtp", "spec_draft_n_max": 2}
+
+    invalid_cases = [
+        # External drafters require their companion GGUF file.
+        {"spec_type": "draft-dflash2"},
+        {"spec_type": "draft-eagle3"},
+        {"spec_type": "draft-lilicorr"},
+        {"spec_type": "draft-dspark"},
+        # draft-mtp and the ngram modes never take a drafter file.
+        {"spec_type": "draft-mtp", "spec_draft_model_file": "a.gguf"},
+        {"spec_type": "ngram-map-k", "spec_draft_model_file": "a.gguf"},
+        # Draft options on inapplicable spec types.
+        {"spec_type": "none", "spec_draft_ngl": 5},
+        {"spec_type": "ngram-simple", "spec_draft_n_max": 2},
+        {"spec_type": "draft-mtp", "spec_draft_ngl": 5},
+        {"spec_type": "ngram-cache", "spec_draft_cache_type_k": "q8_0"},
+        # Wrong-mode ngram knobs.
+        {"spec_type": "ngram-mod", "spec_ngram_simple_size_n": 8},
+        {"spec_type": "ngram-simple", "spec_ngram_mod_n_match": 8},
+        {"spec_type": "draft-dflash2", "spec_ngram_mod_n_min": 8},
+        # Reversed mod window.
+        {"spec_type": "ngram-mod", "spec_ngram_mod_n_min": 64, "spec_ngram_mod_n_max": 32},
+        # Out-of-range values.
+        {
+            "spec_type": "draft-dflash2",
+            "spec_draft_model_file": "a.gguf",
+            "spec_draft_n_max": 17,
+        },
+        {
+            "spec_type": "draft-dflash2",
+            "spec_draft_model_file": "a.gguf",
+            "spec_draft_ngl": 1000,
+        },
+        {
+            "spec_type": "draft-dflash2",
+            "spec_draft_model_file": "a.gguf",
+            "spec_draft_ngl": -2,
+        },
+        {
+            "spec_type": "draft-dflash2",
+            "spec_draft_model_file": "a.gguf",
+            "spec_draft_threads": 0,
+        },
+        {"spec_type": "ngram-mod", "spec_ngram_mod_n_match": 0},
+        {"spec_type": "ngram-mod", "spec_ngram_mod_n_min": 257},
+        # Traversal, separator, and extension violations.
+        {"spec_type": "draft-dflash2", "spec_draft_model_file": "../evil.gguf"},
+        {"spec_type": "draft-dflash2", "spec_draft_model_file": "a/b.gguf"},
+        {"spec_type": "draft-dflash2", "spec_draft_model_file": "a\\b.gguf"},
+        {"spec_type": "draft-dflash2", "spec_draft_model_file": "/etc/passwd.gguf"},
+        {"spec_type": "draft-dflash2", "spec_draft_model_file": "a\x00.gguf"},
+        {"spec_type": "draft-dflash2", "spec_draft_model_file": "model.bin"},
+        {"spec_type": "draft-dflash2", "spec_draft_model_file": ""},
+        {"spec_type": "draft-dflash2", "spec_draft_model_file": 42},
+        {"spec_type": "draft-dflash2", "spec_draft_model_file": "a" * 256 + ".gguf"},
+        # Unknown spec type token and draft KV enum violation.
+        {"spec_type": "draft-gptj"},
+        {
+            "spec_type": "draft-dflash2",
+            "spec_draft_model_file": "a.gguf",
+            "spec_draft_cache_type_k": "q2_k",
+        },
+    ]
+    for options in invalid_cases:
+        with pytest.raises(ValueError):
+            normalize_llama_cpp_options(options)
+
+
+def test_spec_draft_model_file_validation_rejects_paths_and_non_gguf() -> None:
+    """The standalone filename validator mirrors the deploy whitelist."""
+    from app.services.serving import normalize_spec_draft_model_file
+
+    assert normalize_spec_draft_model_file(" Drafter.gguf ") == "Drafter.gguf"
+    assert normalize_spec_draft_model_file("a" * 250 + ".gguf") == "a" * 250 + ".gguf"
+    for bad in (
+        "", "  ", "../a.gguf", "a/b.gguf", "a\\b.gguf", "/a.gguf",
+        "a.gguf\x00", "model.bin", None, 42, "a" * 256 + ".gguf",
+    ):
+        with pytest.raises(ValueError):
+            normalize_spec_draft_model_file(bad)
+
+
 def test_gguf_rpc_manifest_uses_selected_object_and_external_workers(monkeypatch) -> None:
     """The RPC main Pod downloads one GGUF and never requests a local GPU."""
     captured = {}
@@ -577,6 +838,58 @@ def test_gguf_rpc_manifest_uses_selected_object_and_external_workers(monkeypatch
         assert expected in script
     assert "--tensor-parallel-size" not in script
     assert predictor["annotations"]["serving.knative.dev/progress-deadline"] == "120m"
+
+
+def test_gguf_rpc_manifest_passes_drafter_file_through_environment(monkeypatch) -> None:
+    """The user-selected drafter filename reaches the command only via env."""
+    captured = {}
+
+    def fake_submit(_pipeline, **kwargs):
+        """Capture the GGUF manifest without contacting KFP."""
+        captured.update(kwargs)
+        return "run-gguf-2"
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", fake_submit)
+    monkeypatch.setattr(
+        "app.clients.k8s.config.serving.download_url_base", "http://s3.test",
+    )
+    spec = InferenceServiceSpec(
+        name="model-gguf-dflash",
+        namespace="tenant-a",
+        model_uri="s3://nereidforge/models/demo/gguf-v1/",
+        runtime_type="kserve-llama-cpp-rpc",
+        artifact_format="gguf",
+        rpc_servers=["worker-a.lan:50052"],
+        llama_cpp_options={
+            "spec_type": "draft-dflash2",
+            "spec_draft_model_file": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+            "spec_draft_n_max": 15,
+            "spec_draft_ngl": 999,
+            "spec_draft_cache_type_k": "q4_0",
+        },
+        cpu_request="8",
+        memory_request="32Gi",
+        model_files=["model-q4.gguf"],
+    )
+
+    K8sService("tenant-a").create_inference_service(spec)
+
+    manifest = _isvc_manifest(captured)
+    predictor = manifest["spec"]["predictor"]
+    model = predictor["containers"][0]
+    env = _plain_env(model)
+    assert env["NF_SPEC_DRAFT_MODEL_FILE"] == (
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    )
+    script = model["command"][2]
+    assert '--spec-draft-model "$NF_SPEC_DRAFT_MODEL_FILE"' in script
+    assert "--spec-type draft-dflash2" in script
+    assert "--spec-draft-n-max 15" in script
+    assert "--spec-draft-ngl 999" in script
+    assert "--spec-draft-type-k q4_0" in script
+    # The filename never appears raw in the shell command text.
+    assert "dflash-Muse" not in script
+    assert "--tensor-parallel-size" not in script
 
 
 def test_gguf_rpc_predictor_pins_to_worker_node_without_gpu_request() -> None:

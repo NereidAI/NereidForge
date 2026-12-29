@@ -159,6 +159,73 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
   assert.equal(Object.hasOwn(cpuVision, 'colocate_predictor'), false);
 });
 
+test('vLLM options are whitelisted, range-checked, and vendor-aware', () => {
+  const { normalizeVllmOptions, buildServingDeployOptions } = loadServingUtils();
+
+  // A fully specified set canonicalizes enums to lowercase and keeps real booleans.
+  assert.deepEqual(normalizeVllmOptions({
+    gpu_memory_utilization: 0.9,
+    max_num_seqs: 256,
+    max_num_batched_tokens: 8192,
+    enable_prefix_caching: true,
+    enforce_eager: false,
+    dtype: 'Auto',
+    swap_space: 8,
+    distributed_executor_backend: 'MP',
+    kv_cache_dtype: 'FP8_E4M3',
+    quantization: 'awq_marlin',
+  }), {
+    gpu_memory_utilization: 0.9,
+    max_num_seqs: 256,
+    max_num_batched_tokens: 8192,
+    enable_prefix_caching: true,
+    enforce_eager: false,
+    dtype: 'auto',
+    swap_space: 8,
+    distributed_executor_backend: 'mp',
+    kv_cache_dtype: 'fp8_e4m3',
+    quantization: 'awq_marlin',
+  });
+  assert.deepEqual(normalizeVllmOptions(null), {});
+  assert.deepEqual(normalizeVllmOptions({}), {});
+
+  // Out-of-range, wrong-typed, unknown, and smuggled values are all dropped.
+  assert.deepEqual(normalizeVllmOptions({
+    gpu_memory_utilization: 1.5,
+    max_num_seqs: 0,
+    max_num_batched_tokens: true,
+    swap_space: -1,
+    dtype: 'fp16x',
+    kv_cache_dtype: 'int4',
+    quantization: 'awq --evil',
+    distributed_executor_backend: 'slurm',
+    enable_prefix_caching: 'yes',
+    unknown: 'value',
+  }), {});
+
+  // gpu_memory_utilization rejects booleans but keeps a valid float.
+  assert.deepEqual(normalizeVllmOptions({ gpu_memory_utilization: true }), {});
+  assert.deepEqual(normalizeVllmOptions({ gpu_memory_utilization: 0.5 }), { gpu_memory_utilization: 0.5 });
+
+  // vLLM GPU is vendor-selectable; a non-vendor value falls back to NVIDIA.
+  assert.equal(buildServingDeployOptions({ gpu: 'amd' }, 'vllm').gpu, 'amd');
+  assert.equal(buildServingDeployOptions({ gpu: 'intel' }, 'vllm').gpu, 'intel');
+  assert.equal(buildServingDeployOptions({ gpu: 'cpu' }, 'vllm').gpu, 'nvidia');
+  assert.equal(buildServingDeployOptions({}, 'vllm').gpu, 'nvidia');
+
+  // vllm_options ride along only for the vLLM mode.
+  const vllmWithOpts = buildServingDeployOptions({
+    gpu: 'nvidia',
+    vllm_options: { max_num_seqs: 64 },
+  }, 'vllm');
+  assert.deepEqual(vllmWithOpts.vllm_options, { max_num_seqs: 64 });
+  const llama = buildServingDeployOptions({
+    gpu: 'cpu',
+    vllm_options: { max_num_seqs: 64 },
+  }, 'llama-rpc');
+  assert.equal(Object.hasOwn(llama, 'vllm_options'), false);
+});
+
 test('llama.cpp advanced options are whitelisted and only sent for GGUF', () => {
   const { normalizeLlamaCppOptions, buildServingDeployOptions } = loadServingUtils();
 
@@ -206,6 +273,108 @@ test('llama.cpp advanced options are whitelisted and only sent for GGUF', () => 
     llama_cpp_options: { parallel: 8 },
   }, 'vllm');
   assert.equal(Object.hasOwn(vllm, 'llama_cpp_options'), false);
+});
+
+test('speculative-decoding options follow the 13-type contract', () => {
+  const {
+    normalizeLlamaCppOptions,
+    isValidDraftModelFile,
+    DRAFT_MODEL_SPEC_TYPES,
+    DRAFT_N_MAX_SPEC_TYPES,
+    LLAMA_CPP_SPEC_TYPES,
+  } = loadServingUtils();
+
+  assert.equal(LLAMA_CPP_SPEC_TYPES.length, 13);
+  assert.equal(DRAFT_MODEL_SPEC_TYPES.length, 6);
+  assert.equal(DRAFT_N_MAX_SPEC_TYPES.length, 7);
+
+  // A complete external-drafter configuration survives normalization.
+  assert.deepEqual(normalizeLlamaCppOptions({
+    spec_type: 'draft-dflash2',
+    spec_draft_model_file: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',
+    spec_draft_n_max: 15,
+    spec_draft_ngl: 999,
+    spec_draft_threads: 4,
+    spec_draft_threads_batch: 2,
+    spec_draft_cache_type_k: 'q8_0',
+    spec_draft_cache_type_v: 'q4_0',
+  }), {
+    spec_type: 'draft-dflash2',
+    spec_draft_model_file: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',
+    spec_draft_n_max: 15,
+    spec_draft_ngl: 999,
+    spec_draft_threads: 4,
+    spec_draft_threads_batch: 2,
+    spec_draft_cache_type_k: 'q8_0',
+    spec_draft_cache_type_v: 'q4_0',
+  });
+
+  // Draft options attached to an inapplicable spec type are dropped silently.
+  assert.deepEqual(normalizeLlamaCppOptions({
+    spec_type: 'draft-mtp',
+    spec_draft_model_file: 'x.gguf',
+    spec_draft_ngl: 10,
+    spec_draft_cache_type_k: 'q8_0',
+  }), { spec_type: 'draft-mtp' });
+  assert.deepEqual(normalizeLlamaCppOptions({
+    spec_type: 'ngram-mod',
+    spec_draft_n_max: 4,
+    spec_ngram_simple_size_n: 8,
+    spec_ngram_mod_n_min: 48,
+    spec_ngram_mod_n_max: 64,
+    spec_ngram_mod_n_match: 24,
+  }), {
+    spec_type: 'ngram-mod',
+    spec_ngram_mod_n_min: 48,
+    spec_ngram_mod_n_max: 64,
+    spec_ngram_mod_n_match: 24,
+  });
+
+  // draft-mtp keeps the draft length but never a companion drafter file.
+  assert.deepEqual(normalizeLlamaCppOptions({
+    spec_type: 'draft-mtp',
+    spec_draft_n_max: 2,
+  }), { spec_type: 'draft-mtp', spec_draft_n_max: 2 });
+
+  // ngram-mod requires min <= max.
+  assert.deepEqual(normalizeLlamaCppOptions({
+    spec_type: 'ngram-mod',
+    spec_ngram_mod_n_min: 64,
+    spec_ngram_mod_n_max: 32,
+  }), { spec_type: 'ngram-mod' });
+
+  // Out-of-range integers are dropped, keeping submissions within API bounds.
+  assert.deepEqual(normalizeLlamaCppOptions({
+    spec_type: 'draft-dflash2',
+    spec_draft_model_file: 'a.gguf',
+    spec_draft_n_max: 17,
+    spec_draft_ngl: 1000,
+    spec_draft_threads: 0,
+  }), {
+    spec_type: 'draft-dflash2',
+    spec_draft_model_file: 'a.gguf',
+  });
+
+  // Draft options without a spec type are inapplicable.
+  assert.deepEqual(normalizeLlamaCppOptions({
+    spec_draft_n_max: 2,
+    spec_draft_ngl: 10,
+  }), {});
+
+  // Filename validation mirrors the backend whitelist.
+  assert.equal(isValidDraftModelFile('drafter.gguf'), true);
+  assert.equal(isValidDraftModelFile('Drafter.GGUF'), true);
+  assert.equal(isValidDraftModelFile(' a.gguf '), true);
+  assert.equal(isValidDraftModelFile('a/b.gguf'), false);
+  assert.equal(isValidDraftModelFile('a\\b.gguf'), false);
+  assert.equal(isValidDraftModelFile('/etc/passwd.gguf'), false);
+  assert.equal(isValidDraftModelFile('../evil.gguf'), false);
+  assert.equal(isValidDraftModelFile('a.gguf\u0000'), false);
+  assert.equal(isValidDraftModelFile('model.bin'), false);
+  assert.equal(isValidDraftModelFile(''), false);
+  assert.equal(isValidDraftModelFile(42), false);
+  assert.equal(isValidDraftModelFile('a'.repeat(256) + '.gguf'), false);
+  assert.equal(isValidDraftModelFile('a'.repeat(250) + '.gguf'), true);
 });
 
 test('managed Worker selection defaults and enforces availability and one per node', () => {

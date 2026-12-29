@@ -21,7 +21,7 @@ from urllib.parse import quote
 
 from app.clients import cluster_ops
 from app.core.config import PVC_NAME_PATTERN, config, require_s3_credentials
-from app.core.images import nf_image, serving_image
+from app.core.images import nf_image, serving_image, vllm_serving_image
 from app.services.model_format import (
     FORMAT_GGUF,
     FORMAT_HUGGINGFACE,
@@ -39,6 +39,7 @@ from app.services.serving import (
     normalize_llama_cpp_options,
     normalize_node_name,
     normalize_rpc_endpoints,
+    normalize_vllm_options,
     runtime_object_name,
 )
 
@@ -521,6 +522,9 @@ class InferenceServiceSpec:
     # Structured llama.cpp performance flags, already validated at the API and
     # normalized again here for legacy queued tasks and direct manifest callers.
     llama_cpp_options: dict[str, Any] = field(default_factory=dict)
+    # Structured vLLM engine flags for HuggingFace serving; validated at the API
+    # and normalized again here for legacy queued tasks.
+    vllm_options: dict[str, Any] = field(default_factory=dict)
     cpu_request: str = "1"
     memory_request: str = "2Gi"
     replicas: int = 1
@@ -642,6 +646,12 @@ class K8sService:
         )
         if spec.llama_cpp_options and not is_llama:
             raise ValueError("llama_cpp_options apply only to llama.cpp RPC")
+        vllm_options = (
+            normalize_vllm_options(spec.vllm_options)
+            if is_vllm else {}
+        )
+        if spec.vllm_options and not is_vllm:
+            raise ValueError("vllm_options apply only to the HuggingFace/vLLM runtime")
         model_size_bytes = int(spec.model_size_bytes or 0)
         if model_size_bytes < 0:
             raise ValueError("model_size_bytes cannot be negative")
@@ -721,10 +731,15 @@ class K8sService:
             if is_llama:
                 img_key = "llama_cpp_rpc"
             elif is_vllm:
+                # vLLM ships independent CUDA/ROCm/XPU images; pick the one
+                # matching the selected accelerator vendor (no shared CUDA-only
+                # tag that cannot load on non-NVIDIA silicon).
+                image = vllm_serving_image(vendor)
                 img_key = "vllm"
             else:
                 img_key = "triton" if is_triton else ("openvino" if is_openvino else rt_lower)
-            image = config.serving.runtime_images.get(img_key) or list(config.serving.runtime_images.values())[0]
+            if not image:
+                image = config.serving.runtime_images.get(img_key) or list(config.serving.runtime_images.values())[0]
         if is_intel_gpu:
             image = config.serving.runtime_images.get("openvino_xpu") or image
 
@@ -828,6 +843,30 @@ class K8sService:
                     "VLLM_CONFIG_ROOT": "/tmp",
                     "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
                 })
+                # Map validated vLLM options to fixed flags. Booleans emit the
+                # correct --flag/--no-flag pair; every other value is a whitelisted
+                # token or a range-checked number, so interpolation cannot
+                # introduce additional arguments. Topology controls (model path,
+                # served name, host, port, tensor-parallel width) stay owned by NF.
+                vllm_option_args = ""
+                for key in (
+                    "gpu_memory_utilization", "max_num_seqs",
+                    "max_num_batched_tokens", "swap_space", "dtype",
+                    "distributed_executor_backend", "kv_cache_dtype",
+                    "quantization",
+                ):
+                    if key in vllm_options:
+                        vllm_option_args += (
+                            f" --{key.replace('_', '-')} {vllm_options[key]}"
+                        )
+                for key in ("enable_prefix_caching", "enforce_eager"):
+                    if key in vllm_options:
+                        flag = (
+                            f"--{key.replace('_', '-')}"
+                            if vllm_options[key]
+                            else f"--no-{key.replace('_', '-')}"
+                        )
+                        vllm_option_args += f" {flag}"
                 # The official vLLM image provides python3 but no python alias.
                 serve_cmd = (
                     download_prefix
@@ -836,6 +875,7 @@ class K8sService:
                     f" --host 0.0.0.0 --port {serving_port}"
                     f" --tensor-parallel-size {tensor_parallel_size}"
                     + (f" --max-model-len {int(spec.max_model_len)}" if spec.max_model_len else "")
+                    + vllm_option_args
                 )
             else:
                 container_env.update({
@@ -845,7 +885,10 @@ class K8sService:
                 # Values come from the strict whitelist above, so direct shell
                 # interpolation cannot introduce additional arguments. Keep
                 # topology controls such as --rpc, -ngl and split-mode owned by
-                # NF rather than exposing a free-form args override.
+                # NF rather than exposing a free-form args override. The
+                # drafter filename is user-selected text and therefore joins
+                # RPC and the model path in the environment instead of shell
+                # interpolation (NF_SPEC_DRAFT_MODEL_FILE below).
                 option_flags = (
                     ("parallel", "--parallel"),
                     ("threads", "--threads"),
@@ -855,16 +898,31 @@ class K8sService:
                     ("flash_attn", "--flash-attn"),
                     ("spec_type", "--spec-type"),
                     ("spec_draft_n_max", "--spec-draft-n-max"),
+                    ("spec_draft_ngl", "--spec-draft-ngl"),
+                    ("spec_draft_threads", "--spec-draft-threads"),
+                    ("spec_draft_threads_batch", "--spec-draft-threads-batch"),
+                    ("spec_draft_cache_type_k", "--spec-draft-type-k"),
+                    ("spec_draft_cache_type_v", "--spec-draft-type-v"),
+                    ("spec_ngram_mod_n_min", "--spec-ngram-mod-n-min"),
+                    ("spec_ngram_mod_n_max", "--spec-ngram-mod-n-max"),
+                    ("spec_ngram_mod_n_match", "--spec-ngram-mod-n-match"),
+                    ("spec_ngram_simple_size_n", "--spec-ngram-simple-size-n"),
                 )
                 llama_option_args = "".join(
                     f" {flag} {llama_cpp_options[key]}"
                     for key, flag in option_flags
                     if key in llama_cpp_options
                 )
-                # RPC endpoints and the relative filename are passed through
-                # the environment after strict validation, never interpolated
-                # into shell syntax. llama.cpp distributes layers across the
-                # external devices according to its upstream memory policy.
+                # RPC endpoints, the relative filename, and the drafter GGUF
+                # are passed through the environment after strict validation,
+                # never interpolated into shell syntax. llama.cpp distributes
+                # layers across the external devices according to its upstream
+                # memory policy.
+                if llama_cpp_options.get("spec_draft_model_file"):
+                    container_env["NF_SPEC_DRAFT_MODEL_FILE"] = str(
+                        llama_cpp_options["spec_draft_model_file"]
+                    )
+                    llama_option_args += ' --spec-draft-model "$NF_SPEC_DRAFT_MODEL_FILE"'
                 serve_cmd = (
                     download_prefix
                     + "set -- /app/llama-server"
