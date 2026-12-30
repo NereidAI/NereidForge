@@ -52,11 +52,15 @@ Prerequisites:
 
 ```bash
 kubectl apply -f rpc-vulkan-workers.yaml
-
-for deployment in rpc-rx9060xt rpc-xpu rpc-rtx3060; do
-  kubectl -n llm-serving rollout status "deployment/${deployment}" --timeout=300s
-done
 ```
+
+The manifest stages all three Deployments at `replicas: 0`. This is the
+required NF-managed baseline: upstream `ggml-rpc-server` handles one client at
+a time per endpoint, and NF uses durable leases to scale the selected
+Deployment from zero to one during model deployment and back to zero after
+undeployment. A warm `replicas: 1` Deployment with an NF directory binding is
+rejected by `RpcWorkerClient.scale_up` to prevent NF from stealing an
+unowned manual consumer.
 
 The Service objects omit `clusterIP`, so applying the manifest preserves an
 existing ClusterIP and DNS binding. Do not delete and recreate these Services
@@ -73,27 +77,34 @@ Each Deployment therefore has a readiness probe that runs:
 /opt/rpc/llama-cli --list-devices
 ```
 
-and requires the expected vendor GPU. During an image update, also verify the
-server banner directly:
+and requires the expected vendor GPU once NF or an operator scales the
+Deployment to one replica. During an image update, scale one stopped Worker
+temporarily and verify the server banner directly:
 
 ```bash
+kubectl -n llm-serving scale deploy/rpc-rx9060xt --replicas=1
+kubectl -n llm-serving wait --for=condition=Available deploy/rpc-rx9060xt --timeout=300s
 kubectl -n llm-serving exec deploy/rpc-rx9060xt -- \
   /opt/rpc/llama-cli --list-devices
-kubectl -n llm-serving exec deploy/rpc-xpu -- \
-  /opt/rpc/llama-cli --list-devices
-kubectl -n llm-serving exec deploy/rpc-rtx3060 -- \
-  /opt/rpc/llama-cli --list-devices
+# Repeat for rpc-xpu and rpc-rtx3060, then return the manually tested
+# Deployment to replicas=0 unless it is intentionally serving an NF lease.
 ```
 
 Expected output contains a `Vulkan0:` line for the physical GPU listed in the
-table above.
+table above. After a manual test, scale the Deployment back to zero so the NF
+lease lifecycle can acquire it.
 
 ## End-to-end smoke test
 
 Mount the existing `llm-large-models` PVC in a temporary predictor Pod and run
-the CPU llama.cpp server with `--rpc` pointing at one Worker. For example:
+the CPU llama.cpp server with `--rpc` pointing at one Worker. For a manual
+smoke test, temporarily scale the selected stopped Worker to one replica and
+scale it back to zero when the test is complete. For example:
 
 ```bash
+kubectl -n llm-serving scale deploy/rpc-rtx3060 --replicas=1
+kubectl -n llm-serving wait --for=condition=Available deploy/rpc-rtx3060 --timeout=300s
+
 kubectl -n llm-serving run rpc-vulkan-e2e --rm -i --restart=Never \
   --image=ghcr.io/nereidai/inference-model-server-llama-cpp:0.0.0-dev \
   --overrides='{
@@ -113,7 +124,12 @@ kubectl -n llm-serving run rpc-vulkan-e2e --rm -i --restart=Never \
 In another shell, forward port `8080` and send a Chat Completions request with
 `chat_template_kwargs.enable_thinking=false` for Qwen3 models. A successful
 response plus `[set_tensor]` entries in the Worker logs confirms that model
-tensors were sent over RPC.
+tensors were sent over RPC. After deleting the temporary predictor, return the
+Worker to the NF-owned stopped baseline:
+
+```bash
+kubectl -n llm-serving scale deploy/rpc-rtx3060 --replicas=0
+```
 
 The validated baseline in this manifest is
 `inference-rpc-vulkan:0.0.0-dev-623f09a`. It passed device enumeration and a

@@ -23,11 +23,11 @@
 # ggml-rpc-server is running with only its CPU backend, so the probe executes
 # llama-cli device enumeration and requires the expected physical Vulkan GPU.
 #
-# Apply:
+# Apply the stopped baseline:
 #   kubectl apply -f rpc-vulkan-workers.yaml
-#   kubectl -n llm-serving rollout status deploy/rpc-rx9060xt --timeout=300s
-#   kubectl -n llm-serving rollout status deploy/rpc-xpu --timeout=300s
-#   kubectl -n llm-serving rollout status deploy/rpc-rtx3060 --timeout=300s
+# NF scales the selected Deployment to one replica during model deployment and
+# back to zero after undeployment. For manual GPU checks, scale one Worker up
+# temporarily and return it to replicas=0 when finished.
 
 apiVersion: v1
 kind: Namespace
@@ -72,7 +72,10 @@ metadata:
     app.kubernetes.io/component: rpc-worker
     app.kubernetes.io/part-of: nereidforge
 spec:
-  replicas: 1
+  # NF-managed Workers use exclusive leases and scale from zero during model
+  # deployment. Keep the GitOps baseline stopped; do not leave warm replicas
+  # here or RpcWorkerClient.scale_up refuses to acquire the Deployment.
+  replicas: 0
   strategy:
     type: Recreate
   selector:
@@ -172,7 +175,10 @@ metadata:
     app.kubernetes.io/component: rpc-worker
     app.kubernetes.io/part-of: nereidforge
 spec:
-  replicas: 1
+  # NF-managed Workers use exclusive leases and scale from zero during model
+  # deployment. Keep the GitOps baseline stopped; do not leave warm replicas
+  # here or RpcWorkerClient.scale_up refuses to acquire the Deployment.
+  replicas: 0
   strategy:
     type: Recreate
   selector:
@@ -272,7 +278,10 @@ metadata:
     app.kubernetes.io/component: rpc-worker
     app.kubernetes.io/part-of: nereidforge
 spec:
-  replicas: 1
+  # NF-managed Workers use exclusive leases and scale from zero during model
+  # deployment. Keep the GitOps baseline stopped; do not leave warm replicas
+  # here or RpcWorkerClient.scale_up refuses to acquire the Deployment.
+  replicas: 0
   strategy:
     type: Recreate
   selector:
