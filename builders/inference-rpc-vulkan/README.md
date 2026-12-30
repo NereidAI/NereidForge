@@ -69,7 +69,12 @@ therefore slower than the CPU image but needs no host GPU.
 
 The image build already runs an `ldd` gate, `ggml-rpc-server --help`, and
 `vulkaninfo --summary`; the latter enumerates llvmpipe on a GPU-free
-builder. To run the same checks manually:
+builder. Note that ggml's Vulkan backend does **not** expose llvmpipe as a
+compute device, so on a GPU-free host `ggml-rpc-server` logs
+`ggml_vulkan: No devices found.` and `llama-cli --list-devices` prints
+`(none)` even though `vulkaninfo` succeeds; the `--help` gate still exits
+zero. Real Vulkan compute devices appear only with `/dev/dri` mounted. To
+run the same checks manually:
 
 ```sh
 docker run --rm --entrypoint vulkaninfo \
