@@ -127,7 +127,7 @@ spec:
         - name: rpc-agent
           # Bump past 0.0.0-dev-bf6b6be to the first image with bundled
           # rocBLAS Tensile data (see the file header note).
-          image: ghcr.io/nereidai/inference-rpc-hip:0.0.0-dev-bf6b6be
+          image: ghcr.io/nereidai/inference-rpc-hip:0.0.0-dev-710b00e
           imagePullPolicy: IfNotPresent
           ports:
             - name: rpc
