@@ -925,6 +925,11 @@ class K8sService:
                     llama_option_args += (
                         ' --spec-draft-model "/mnt/models/$NF_SPEC_DRAFT_MODEL_FILE"'
                     )
+                if llama_cpp_options.get("api_key"):
+                    container_env["NF_LLAMA_API_KEY"] = str(
+                        llama_cpp_options["api_key"]
+                    )
+                    llama_option_args += ' --api-key "$NF_LLAMA_API_KEY"'
                 serve_cmd = (
                     download_prefix
                     + "set -- /app/llama-server"
@@ -938,8 +943,19 @@ class K8sService:
                     ' set -- "$@" --ctx-size "$NF_MAX_MODEL_LEN"; fi\n'
                     'exec "$@"'
                 )
+            # With --api-key set, llama.cpp v1.2 enforces auth on /v1/models
+            # (only /health and /v1/health stay public), so the unauthenticated
+            # probe would receive 401 and the revision would never become Ready.
+            # /health reports 503 while the model is loading and 200 once ready,
+            # which is exactly the startup/readiness signal these probes need.
+            # Unauthenticated deployments keep the historical /v1/models probe.
+            probe_path = (
+                "/health"
+                if is_llama and llama_cpp_options.get("api_key")
+                else "/v1/models"
+            )
             http_probe = {
-                "httpGet": {"path": "/v1/models", "port": serving_port},
+                "httpGet": {"path": probe_path, "port": serving_port},
                 "timeoutSeconds": 10,
             }
             startup_initial_delay = 30

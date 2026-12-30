@@ -91,6 +91,12 @@ _DRAFT_N_MAX_SPEC_TYPES = frozenset({"draft-mtp", *_DRAFT_MODEL_SPEC_TYPES})
 _DRAFT_MODEL_FILE_MAX_LENGTH = 255
 _DRAFT_MODEL_FILE_FORBIDDEN = ("/", "\\", "..")
 _DRAFT_MODEL_FILE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+# API key is opt-in: when set, the UI generates it and llama.cpp enforces it on
+# every request. The value is passed via an environment variable, never shell
+# interpolation, so the character set is still restricted to keep manifests and
+# logs predictable.
+_LLAMA_CPP_API_KEY_MAX_LENGTH = 128
+_LLAMA_CPP_API_KEY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _LLAMA_CPP_INT_OPTIONS: dict[str, tuple[int, int]] = {
     "parallel": (1, 16),
     "threads": (1, 64),
@@ -145,7 +151,7 @@ def normalize_spec_draft_model_file(value: Any) -> str:
 
 
 def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Validate and canonicalize customer-selected llama.cpp performance flags.
+    """Validate and canonicalize customer-selected llama.cpp predictor flags.
 
     Only the structured whitelist accepted by the deploy API may reach the
     predictor command. Numbers and enum tokens are returned unchanged in their
@@ -156,12 +162,17 @@ def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, A
     exactly those external-draft-model types, the draft KV/layer/thread options
     belong to those types alone, and the ngram sizing knobs belong to their
     single matching ngram mode.
+
+    ``api_key`` is an opt-in access credential. When present it is validated
+    against a strict character whitelist and passed to llama.cpp via an
+    environment variable so the command line never interpolates free-form text.
     """
     if not values:
         return {}
     allowed = set(_LLAMA_CPP_INT_OPTIONS) | {
         "cache_type_k", "cache_type_v", "flash_attn", "spec_type",
         "spec_draft_model_file", "spec_draft_cache_type_k", "spec_draft_cache_type_v",
+        "api_key",
     }
     unknown = sorted(set(values) - allowed)
     if unknown:
@@ -255,7 +266,41 @@ def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, A
         raise ValueError(
             "spec_ngram_simple_size_n applies only when spec_type=ngram-simple"
         )
+
+    if "api_key" in values and values["api_key"] is not None:
+        raw_key = values["api_key"]
+        if not isinstance(raw_key, str):
+            raise ValueError("llama.cpp option api_key must be a string")
+        key = raw_key.strip()
+        if not key:
+            raise ValueError("llama.cpp option api_key must not be empty")
+        if len(key) > _LLAMA_CPP_API_KEY_MAX_LENGTH:
+            raise ValueError(
+                f"llama.cpp option api_key must be at most {_LLAMA_CPP_API_KEY_MAX_LENGTH} characters"
+            )
+        if not _LLAMA_CPP_API_KEY_RE.fullmatch(key):
+            raise ValueError(
+                "llama.cpp option api_key may contain only letters, digits, '.', '_', and '-'"
+            )
+        normalized["api_key"] = key
     return normalized
+
+
+def redact_llama_cpp_options_for_metadata(
+    options: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Copy validated llama.cpp options without the write-only API key.
+
+    The deploy worker still receives the full mapping (including ``api_key``)
+    in its queued task parameters, but version metadata is readable through the
+    version/list GET endpoints and prefills the deploy dialog, so the raw
+    credential must never be persisted there. The key's presence is
+    intentionally not recorded: the deploy form always starts with the
+    access-key switch off and a freshly generated value.
+    """
+    redacted = dict(options or {})
+    redacted.pop("api_key", None)
+    return redacted
 
 
 # vLLM --dtype choices (docs.vllm.ai). "auto" derives BF16/FP16 from the

@@ -71,6 +71,7 @@ from app.services.serving import (
     normalize_node_name,
     normalize_rpc_endpoints,
     normalize_vllm_options,
+    redact_llama_cpp_options_for_metadata,
 )
 
 router = APIRouter()
@@ -366,17 +367,32 @@ _PUBLICATION_RESPONSES = {
 
 
 class LlamaCppDeployOptions(BaseModel):
-    """Validated optional llama.cpp predictor performance settings.
+    """Validated optional llama.cpp predictor performance and access settings.
 
     These fields map only to fixed upstream flags. RPC endpoints, model path,
-    layer count, split mode, and other topology/security settings remain owned
-    by NF and cannot be overridden by request text. Draft-model options follow
-    the speculative-decoding contract: external-draft-model spec types require
+    layer count, split mode, and other topology settings remain owned by NF and
+    cannot be overridden by request text. Draft-model options follow the
+    speculative-decoding contract: external-draft-model spec types require
     ``spec_draft_model_file`` and accept draft length, draft layers, draft
     threads, and draft KV quantization; ngram modes use their own sizing knobs.
+
+    ``api_key`` is opt-in: when supplied (the UI can auto-generate one), the
+    predictor requires it on every request via ``--api-key``.
     """
 
     model_config = ConfigDict(extra="forbid")
+
+    api_key: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description=(
+            "Optional access key for the llama.cpp OpenAI-compatible endpoint. "
+            "When set, the predictor requires this value on every request "
+            "(maps to --api-key). Leave empty to keep the endpoint unauthenticated. "
+            "Allowed characters: letters, digits, '.', '_', '-'."
+        ),
+    )
 
     parallel: Optional[int] = Field(
         default=None,
@@ -698,8 +714,9 @@ class DeployRequest(BaseModel):
     llama_cpp_options: Optional[LlamaCppDeployOptions] = Field(
         default=None,
         description=(
-            "Optional structured llama.cpp performance flags; accepted only "
-            "for GGUF/llama.cpp RPC and rejected for every other runtime."
+            "Optional structured llama.cpp performance flags and the opt-in "
+            "api_key access credential; accepted only for GGUF/llama.cpp RPC "
+            "and rejected for every other runtime."
         ),
     )
     vllm_options: Optional[VllmDeployOptions] = Field(
@@ -2577,9 +2594,16 @@ async def deploy_model_version(
     )
     svc.db.add(task)
     try:
+        # Version metadata is readable through the version/list GET endpoints
+        # and prefills the deploy dialog, so persist a redacted copy without
+        # the opt-in api_key; the queued task params above keep the full
+        # mapping for the worker's manifest generation.
+        metadata_llama_cpp_options = redact_llama_cpp_options_for_metadata(
+            llama_cpp_options,
+        )
         svc.model.mark_deploying(
             tenant, m["id"], version, is_name, runtime_type, domain, task_id,
-            llama_cpp_options=llama_cpp_options,
+            llama_cpp_options=metadata_llama_cpp_options,
             vllm_options=vllm_options,
         )
         svc.db.commit()

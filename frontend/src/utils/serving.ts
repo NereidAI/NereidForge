@@ -84,6 +84,12 @@ export interface LlamaCppDeployValues {
   spec_ngram_mod_n_max?: number;
   spec_ngram_mod_n_match?: number;
   spec_ngram_simple_size_n?: number;
+  /**
+   * Optional access key. When set, llama.cpp requires it on every request.
+   * The UI can auto-generate this value; it is never rendered back from
+   * deployment status.
+   */
+  api_key?: string;
 }
 
 /** VllmDtype mirrors the backend --dtype whitelist (docs.vllm.ai). */
@@ -459,6 +465,13 @@ export const normalizeLlamaCppOptions = (value: unknown): LlamaCppDeployValues =
   if (isValidDraftModelFile(file)) {
     normalized.spec_draft_model_file = String(file).trim();
   }
+  const apiKey = raw.api_key;
+  if (typeof apiKey === 'string') {
+    const trimmed = apiKey.trim();
+    if (trimmed.length > 0 && trimmed.length <= 128 && /^[A-Za-z0-9._-]+$/.test(trimmed)) {
+      normalized.api_key = trimmed;
+    }
+  }
 
   // Applicability: draft options belong to the spec types that load a separate
   // drafter, draft length additionally covers MTP, and each ngram knob belongs
@@ -500,6 +513,39 @@ export const normalizeLlamaCppOptions = (value: unknown): LlamaCppDeployValues =
     drop('spec_ngram_simple_size_n');
   }
   return normalized;
+};
+
+/**
+ * LLAMA_API_KEY_PATTERN mirrors the backend validator
+ * (`^[A-Za-z0-9._-]+$`, max 128) so generated keys always pass normalization.
+ */
+export const LLAMA_API_KEY_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Generate a strong opt-in access key for llama.cpp.
+ *
+ * Prefers `crypto.randomUUID()` (32 hex chars after removing dashes) and falls
+ * back to 16 cryptographically random bytes formatted as hex via
+ * `crypto.getRandomValues()`. `Math.random` is only a last-resort fallback for
+ * ancient runtimes without WebCrypto; supported browsers and the Node test
+ * runtime always take a WebCrypto path. The `nf-` prefix keeps generated keys
+ * recognizable while staying inside the backend character whitelist.
+ */
+export const generateLlamaApiKey = (): string => {
+  const cryptoApi: Crypto | undefined = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.randomUUID === 'function') {
+    return `nf-${cryptoApi.randomUUID().replace(/-/g, '')}`;
+  }
+  const bytes = new Uint8Array(16);
+  if (cryptoApi && typeof cryptoApi.getRandomValues === 'function') {
+    cryptoApi.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `nf-${hex}`;
 };
 
 /**

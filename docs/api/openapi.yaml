@@ -2347,7 +2347,23 @@ components:
         spec_draft_threads, spec_draft_threads_batch, and the draft KV cache
         types; draft-mtp accepts spec_draft_n_max only; ngram modes accept
         their own sizing knobs. Cross-type values are rejected with HTTP 400.
+        api_key is an optional opt-in access credential: when present the
+        predictor requires it (Authorization: Bearer <key>) on every request
+        via llama.cpp --api-key; omitted or empty keeps the endpoint
+        unauthenticated. The UI generates the value, and the backend never
+        persists it in readable version metadata or task-status responses.
       properties:
+        api_key:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[A-Za-z0-9._-]+$'
+          description: >-
+            Optional access key for the llama.cpp OpenAI-compatible endpoint.
+            When set, the predictor requires this exact value as a Bearer token
+            on every request (maps to --api-key). Omit or send null to keep the
+            endpoint unauthenticated. Allowed characters are ASCII letters,
+            digits, '.', '_', and '-'; surrounding whitespace is trimmed.
         parallel:
           type: integer
           minimum: 1
@@ -2643,6 +2659,10 @@ components:
         K/V cache types, Flash Attention, and speculative decoding — including
         external drafter GGUF selection, draft length/layers/threads/KV, and
         ngram sizing — for GGUF only; free-form arguments are not accepted.
+        The optional llama_cpp_options.api_key opts into Bearer-token
+        authentication (UI-generated, strict charset/length validated); it is
+        injected into the predictor container as NF_LLAMA_API_KEY and is
+        redacted from persisted version metadata and task status responses.
         Structured vllm_options may tune vLLM engine concurrency, KV-cache
         memory, dtype, quantization, and executor backend for
         HuggingFace/vLLM only. vLLM and llama.cpp use CPU default 8; memory

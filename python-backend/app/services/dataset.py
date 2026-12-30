@@ -132,13 +132,21 @@ _TASK_TERMINAL_STATUSES = ("paused", "cancelled", "completed", "failed")
 
 
 def public_async_task_params(params: dict[str, Any] | None) -> dict[str, Any]:
-    """Copy task parameters while masking one-time model-import credentials."""
+    """Copy task parameters while masking credentials in queued parameters."""
     public = dict(params or {})
     for key in _SENSITIVE_TASK_PARAM_KEYS:
         if key in public:
             public[key] = "***"
     for key in _WORKER_LEASE_PARAM_KEYS:
         public.pop(key, None)
+    # llama.cpp deploy tasks carry the opt-in predictor access key inside the
+    # nested llama_cpp_options mapping; mask it in every task status response
+    # while leaving the stored worker params and manifest generation intact.
+    llama_options = public.get("llama_cpp_options")
+    if isinstance(llama_options, dict) and "api_key" in llama_options:
+        masked_llama_options = dict(llama_options)
+        masked_llama_options["api_key"] = "***"
+        public["llama_cpp_options"] = masked_llama_options
     return public
 
 
