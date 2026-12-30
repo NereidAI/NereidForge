@@ -54,6 +54,16 @@
       }
     },
     {
+      "name": "inference-rpc-vulkan",
+      "dockerfile": "builders/inference-rpc-vulkan/Dockerfile",
+      "context": "builders/inference-rpc-vulkan",
+      "platforms": ["linux/amd64"],
+      "dependencies": [],
+      "dev_build": {
+        "args": []
+      }
+    },
+    {
       "name": "ml-backend",
       "dockerfile": "builders/ml-backend/Dockerfile",
       "context": "builders/ml-backend",
@@ -316,6 +326,7 @@
       "inference-rpc-cuda",
       "inference-rpc-hip",
       "inference-rpc-sycl",
+      "inference-rpc-vulkan",
       "ml-backend",
       "ml-backend-custom",
       "nf-runtime",
@@ -339,6 +350,7 @@
     ],
     "core": [
       "inference-model-server-llama-cpp",
+      "inference-rpc-vulkan",
       "ml-backend",
       "ml-backend-custom",
       "nf-runtime",

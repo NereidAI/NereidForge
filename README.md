@@ -81,11 +81,11 @@ make nf-verify
 ```
 
 The builders gate includes its SDK, Paddle, XPU, inventory, and Dockerfile
-contracts. The NF gate composes the builder-owned image inventory (25 builder
+contracts. The NF gate composes the builder-owned image inventory (26 builder
 images split into the self-contained `core`/`xpu`/`cu`/`rocm` hardware
-partitions of 12/6/4/3 images, plus the `full` union) with the two application
+partitions of 13/6/4/3 images, plus the `full` union) with the two application
 images: `backend-frontend` publishes only the two application images, and the
-formal release gate still requires all 27 images. The pre gate verifies only
+formal release gate still requires all 28 images. The pre gate verifies only
 infrastructure, its five charts, installer, and handoff. The legacy aggregate
 `make test` remains as compatibility coverage while assertions move to their
 owning Modules.
@@ -106,10 +106,11 @@ An NF development publication explicitly selects one of six image profiles.
 `nereidforge-frontend` and schedules no builder or dependent-image jobs. The
 four hardware profiles publish builder images only, and each is self-contained
 (every NF base image its members depend on ships inside the same profile):
-`core` covers the 12 vendor-neutral pipeline images (runtime base, converters,
-ml-backend, the CPU llama.cpp server, notebook workbench, optimizer/evaluator
-and the CPU trainers), `xpu` the 6 Intel-XPU images, `cu` the 4 NVIDIA CUDA
-images, and `rocm` the 3 AMD ROCm images. `full` is the 25-image union of
+`core` covers the 13 vendor-neutral pipeline images (runtime base, converters,
+ml-backend, the CPU llama.cpp server, notebook workbench, optimizer/evaluator,
+the CPU trainers and the multi-vendor Vulkan RPC Worker), `xpu` the 6
+Intel-XPU images, `cu` the 4 NVIDIA CUDA images, and `rocm` the 3 AMD ROCm
+images. `full` is the 26-image union of
 the four hardware partitions and remains the default. No hardware profile builds the application
 images; they are exclusive to `backend-frontend`. Profile membership and the
 per-image development build specs (context, Dockerfile, platforms, build
@@ -130,12 +131,12 @@ never a pull-request check. Select only the intended scope:
 gh workflow run publish-dev.yml --repo NereidAI/NereidForge --ref main \
   -f image_profile=backend-frontend
 
-# One hardware partition (12 core, 6 XPU, 4 CUDA or 3 ROCm images) plus
+# One hardware partition (13 core, 6 XPU, 4 CUDA or 3 ROCm images) plus
 # three floating charts; each partition is independently publishable.
 gh workflow run publish-dev.yml --repo NereidAI/NereidForge --ref main \
   -f image_profile=xpu
 
-# Full 25-builder-image union plus three floating charts (the default).
+# Full 26-builder-image union plus three floating charts (the default).
 gh workflow run publish-dev.yml --repo NereidAI/NereidForge --ref main \
   -f image_profile=full
 ```
@@ -150,7 +151,7 @@ Charts follow the opposite identity rule: a development chart keeps the rolling
 three floating charts publish only after the image gate succeeds, on every
 profile; the moving tag is replaced through a digest read-back with rollback,
 and a same-commit rerun is a verified no-op. The run summary records the profile
-and all 2, 3, 4, 6, 12 or 25 verified digests. Excluded aliases are not evidence
+and all 2, 3, 4, 6, 13 or 26 verified digests. Excluded aliases are not evidence
 for the selected snapshot. Registry failures and source-revision collisions fail closed.
 Repeating a manual dispatch for the same commit and profile resumes missing
 artifacts without rewriting existing ones; no formal release is created. Only a
@@ -194,7 +195,7 @@ The legacy `infra/charts/kubeflow` Helm umbrella is not an active installation
 path and is not packaged. Kubeflow remains an ordered Kustomize/platform
 installer in the pre module, not an umbrella Helm chart.
 
-A formal NF Git tag `v<SemVer>` publishes the 26 NF-owned images and only the
+A formal NF Git tag `v<SemVer>` publishes the 28 NF-owned images and only the
 three charts under `charts/`. Its GitHub Release contains only
 `nereidforge-images-<version>.txt` and `nereidforge-charts-<version>.txt`. NF is
 installed through those OCI Helm charts against a compatible pre-NereidForge
@@ -215,7 +216,7 @@ aliases of the immutable manifests; no moving GitHub Release is created.
 
 The separate NF development workflow publishes either the two-image
 `backend-frontend` application scope, or one of the builder-only hardware
-partitions (`core` 12, `xpu` 6, `cu` 4, `rocm` 3) / their 25-image `full`
+partitions (`core` 13, `xpu` 6, `cu` 4, `rocm` 3) / their 26-image `full`
 union; every profile then publishes the same three floating `0.0.0-dev`
 charts. The application images are never part of a hardware-profile run. Images and charts use deliberately different identity
 contracts: image builds never overwrite an existing immutable tag and push no

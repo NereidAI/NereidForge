@@ -4,14 +4,15 @@
 # Scoped NereidForge development publication (root treaty §19.5). An explicit
 # manual dispatch on main selects one image profile:
 # - backend-frontend publishes only the two application images;
-# - core publishes the 12 vendor-neutral pipeline images (runtime base,
+# - core publishes the 13 vendor-neutral pipeline images (runtime base,
 #   converters, ml-backend, llama.cpp server, notebook workbench,
-#   optimizer/evaluator and the CPU trainers);
+#   optimizer/evaluator, the CPU trainers and the multi-vendor Vulkan
+#   RPC Worker with RADV/ANV/lvp ICDs);
 # - xpu publishes the 6 Intel-XPU images (vendor base, torch/LLM trainers,
 #   XPU evaluator, the OpenVINO model server and the SYCL RPC Worker);
 # - cu publishes the 4 NVIDIA CUDA images (three trainers plus the CUDA RPC Worker);
 # - rocm publishes the 3 AMD ROCm images (two trainers plus the HIP RPC Worker);
-# - full publishes all 25 builder images, i.e. the union of the four hardware
+# - full publishes all 26 builder images, i.e. the union of the four hardware
 #   partitions.
 # Profile membership AND build specs are single-sourced in
 # builders/image-inventory.json ("profiles" and per-image "dev_build"). The
@@ -118,8 +119,8 @@ jobs:
           test "$GITHUB_REF_TYPE" = branch
           test "$GITHUB_REF_NAME" = main
           case "$IMAGE_PROFILE" in
-            full) expected_count=25 ;;
-            core) expected_count=12 ;;
+            full) expected_count=26 ;;
+            core) expected_count=13 ;;
             xpu) expected_count=6 ;;
             cu) expected_count=4 ;;
             rocm) expected_count=3 ;;

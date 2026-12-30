@@ -53,6 +53,7 @@ EXPECTED_IMAGES = {
     "inference-rpc-cuda",
     "inference-rpc-hip",
     "inference-rpc-sycl",
+    "inference-rpc-vulkan",
     "ml-backend",
     "ml-backend-custom",
     "nereidforge-backend",
@@ -77,7 +78,7 @@ EXPECTED_IMAGES = {
     "trainer-xpu-base",
 }
 # The two application images are exclusive to the backend-frontend profile;
-# hardware profiles select only the 25 builder images.
+# hardware profiles select only the 26 builder images.
 APPLICATION_IMAGES = {"nereidforge-backend", "nereidforge-frontend"}
 HARDWARE_IMAGES = EXPECTED_IMAGES - APPLICATION_IMAGES
 
@@ -141,10 +142,10 @@ class DevelopmentPublicationTest(unittest.TestCase):
             self.assertNotIn("path-scope", job_block(self.text, name))
 
     def test_complete_image_snapshot_is_published_before_the_three_charts(self):
-        self.assertEqual(len(EXPECTED_IMAGES), 27)
+        self.assertEqual(len(EXPECTED_IMAGES), 28)
         applications = matrix_names(self.text, "publish-applications")
         # Hardware jobs schedule preflight dynamic matrices; the full profile
-        # composes the complete 25-image builder snapshot.
+        # composes the complete 26-image builder snapshot.
         hardware = _composed_profile_names("full")
         # The application images never enter the hardware matrices, and the
         # hardware job blocks must not carry any static include entries.
@@ -172,8 +173,8 @@ class DevelopmentPublicationTest(unittest.TestCase):
         preflight = job_block(self.text, "preflight")
         self.assertIn('case "$IMAGE_PROFILE" in', preflight)
         for profile_name, size in (
-            ("full", 25),
-            ("core", 12),
+            ("full", 26),
+            ("core", 13),
             ("xpu", 6),
             ("cu", 4),
             ("rocm", 3),
@@ -241,8 +242,8 @@ class DevelopmentPublicationTest(unittest.TestCase):
         base/dependent tiering, so no excluded image ever consumes a runner."""
         inventory = json.loads(INVENTORY_PATH.read_text(encoding="utf-8"))
         expected_sizes = {
-            "full": 25,
-            "core": 12,
+            "full": 26,
+            "core": 13,
             "xpu": 6,
             "cu": 4,
             "rocm": 3,
@@ -315,7 +316,7 @@ class DevelopmentPublicationTest(unittest.TestCase):
                 [],
             )
         self.assertEqual(
-            len(dev_build_matrix.compose_matrices(inventory, "full")["base"]), 20
+            len(dev_build_matrix.compose_matrices(inventory, "full")["base"]), 21
         )
         self.assertEqual(
             len(dev_build_matrix.compose_matrices(inventory, "full")["dependent"]), 5

@@ -103,6 +103,7 @@ ghcr.io/nereidai/inference-model-server-openvino-xpu:0.0.1
 ghcr.io/nereidai/inference-rpc-cuda:0.0.1
 ghcr.io/nereidai/inference-rpc-hip:0.0.1
 ghcr.io/nereidai/inference-rpc-sycl:0.0.1
+ghcr.io/nereidai/inference-rpc-vulkan:0.0.1
 openvino/model_server:latest
 openvino/model_server:2025.1
 nvcr.io/nvidia/tritonserver:26.01-py3

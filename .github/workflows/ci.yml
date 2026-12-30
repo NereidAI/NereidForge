@@ -329,6 +329,17 @@ jobs:
           sbom: false
           cache-from: type=gha,scope=inference-rpc-hip
           cache-to: type=gha,mode=max,scope=inference-rpc-hip
+      - name: Warm Vulkan RPC Worker (single-arch exception, treaty §19.2.1)
+        uses: docker/build-push-action@v6
+        with:
+          context: builders/inference-rpc-vulkan
+          file: builders/inference-rpc-vulkan/Dockerfile
+          platforms: linux/amd64
+          push: false
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=inference-rpc-vulkan
+          cache-to: type=gha,mode=max,scope=inference-rpc-vulkan
       - name: Warm Intel GPU OVMS (single-arch exception, treaty §19.2.1)
         uses: docker/build-push-action@v6
         with:

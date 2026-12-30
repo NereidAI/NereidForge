@@ -41,6 +41,7 @@ BUILDER_IMAGES = {
     "inference-rpc-cuda",
     "inference-rpc-hip",
     "inference-rpc-sycl",
+    "inference-rpc-vulkan",
     "ml-backend",
     "ml-backend-custom",
     "nf-runtime",
@@ -63,12 +64,15 @@ BUILDER_IMAGES = {
     "trainer-xpu-base",
 }
 FULL_IMAGES = BUILDER_IMAGES | APPLICATION_IMAGES
-# Hardware dev profiles partition the 25 builder images. Each partition is
+# Hardware dev profiles partition the 26 builder images. Each partition is
 # self-contained (its NF base dependencies ship inside the same partition),
 # so any single profile can be published against an empty registry. The two
-# application images stay exclusive to the backend-frontend profile.
+# application images stay exclusive to the backend-frontend profile. The
+# vendor-neutral Vulkan RPC Worker joins core because one image carries the
+# AMD RADV, Intel ANV and llvmpipe ICD set and needs no vendor wheel index.
 CORE_IMAGES = {
     "inference-model-server-llama-cpp",
+    "inference-rpc-vulkan",
     "ml-backend",
     "ml-backend-custom",
     "nf-runtime",
@@ -102,7 +106,7 @@ HARDWARE_PARTITIONS = {
     "cu": CU_IMAGES,
     "rocm": ROCM_IMAGES,
 }
-PROFILE_SIZES = {"core": 12, "xpu": 6, "cu": 4, "rocm": 3, "full": 25}
+PROFILE_SIZES = {"core": 13, "xpu": 6, "cu": 4, "rocm": 3, "full": 26}
 NF_CHARTS = {
     "nereidforge": "charts/nereidforge",
     "nereidforge-ml-backend": "charts/ml-backend",
@@ -328,7 +332,7 @@ class ImageCompositionTests(unittest.TestCase):
         cls.application_entries = inventory_entries(APPLICATION_INVENTORY)
         cls.dev = PUBLISH_DEV.read_text(encoding="utf-8")
 
-    def test_inventories_compose_full_25_and_four_hardware_partitions_without_duplicates(self):
+    def test_inventories_compose_full_26_and_four_hardware_partitions_without_duplicates(self):
         self.assertEqual(self.builder_entries.keys(), BUILDER_IMAGES)
         self.assertEqual(self.application_entries.keys(), APPLICATION_IMAGES)
         self.assertTrue(self.builder_entries.keys().isdisjoint(self.application_entries.keys()))
@@ -349,8 +353,8 @@ class ImageCompositionTests(unittest.TestCase):
         self.assertEqual(partition_union, BUILDER_IMAGES)
         self.assertEqual(CU_IMAGES | ROCM_IMAGES, AMD_NVIDIA_IMAGES)
         full = set(profiles["full"]) | self.application_entries.keys()
-        self.assertEqual(len(BUILDER_IMAGES), 25)
-        self.assertEqual(len(full), 27)
+        self.assertEqual(len(BUILDER_IMAGES), 26)
+        self.assertEqual(len(full), 28)
         self.assertEqual(full, FULL_IMAGES)
         self.assertNotIn("opt-tensorrt", full)
         self.assertNotIn("opt-tensorrt", partition_union)
@@ -409,14 +413,14 @@ class ImageCompositionTests(unittest.TestCase):
                     {"name", "context", "file", "platforms", "build_args"},
                 )
 
-    def test_formal_release_still_requires_all_25_composed_images(self):
+    def test_formal_release_still_requires_all_26_composed_images(self):
         release = job_block(PUBLISH_IMAGES.read_text(encoding="utf-8"), "release-assets")
         match = re.search(r"(?ms)^          expected = \{\n(.*?)^          \}", release)
         self.assertIsNotNone(match)
         formal_images = set(re.findall(r'"([a-z0-9-]+)"', match.group(1)))
         self.assertEqual(formal_images, FULL_IMAGES)
-        self.assertEqual(len(formal_images), 27)
-        self.assertIn("assert len(expected) == 27", release)
+        self.assertEqual(len(formal_images), 28)
+        self.assertIn("assert len(expected) == 28", release)
         self.assertIn("assert references.keys() == expected", release)
         self.assertIn(
             'expected_tag = "py3.12" if repository == "prediction-jupyter-base" else sys.argv[2]',
@@ -485,7 +489,7 @@ class FormalReleaseTests(unittest.TestCase):
             self.assertNotIn(forbidden, release)
         self.assertIn('"${release_dir}/nereidforge-images-${VERSION}.txt"', release)
         self.assertIn('"${release_dir}/nereidforge-charts-${VERSION}.txt"', release)
-        self.assertIn("assert len(expected) == 27", release)
+        self.assertIn("assert len(expected) == 28", release)
         self.assertIn('test "${#assets[@]}" -eq 2', release)
 
 
@@ -539,7 +543,7 @@ class DevelopmentGateTests(unittest.TestCase):
             self.assertEqual(values["publication_tag"], "0.0.0-dev-0123456")
             self.assertEqual(values["floating"], "0.0.0-dev")
             self.assertEqual(values["image_profile"], "full")
-            self.assertEqual(values["expected_count"], "25")
+            self.assertEqual(values["expected_count"], "26")
 
             # Every hardware partition resolves to its pinned image count.
             for profile_name, size in PROFILE_SIZES.items():

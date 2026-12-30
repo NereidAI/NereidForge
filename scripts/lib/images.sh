@@ -124,6 +124,7 @@ $(nf_ref inference/model-server-openvino-xpu "$RELEASE_TAG")
 $(nf_ref inference/rpc-cuda "$RELEASE_TAG")
 $(nf_ref inference/rpc-hip "$RELEASE_TAG")
 $(nf_ref inference/rpc-sycl "$RELEASE_TAG")
+$(nf_ref inference/rpc-vulkan "$RELEASE_TAG")
 $IMG_OPENVINO
 openvino/model_server:2025.1
 $IMG_TRITONSERVER
