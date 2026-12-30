@@ -105,6 +105,7 @@ expected = {
     "inference-rpc-cuda",
     "inference-rpc-hip",
     "inference-rpc-sycl",
+    "inference-rpc-vulkan",
     "ml-backend",
     "ml-backend-custom",
     "nereidforge-backend",
