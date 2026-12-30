@@ -11,9 +11,9 @@
 # artifact (b13409), so HIP and Vulkan Workers run the same inference
 # code. The default target architecture is gfx1200 (RDNA4, e.g. RX 9060
 # XT); override HIP_ARCHITECTURES for other AMD cards. HIP runtime
-# libraries (hipBLAS, rocBLAS) are copied into the image; the amdgpu
-# driver is intentionally left to the host, matching the existing
-# host-root Worker deployments.
+# libraries (hipBLAS, rocBLAS) and the rocBLAS Tensile kernel/dispatch data
+# tree are copied into the image; the amdgpu driver is intentionally left to
+# the host, matching the existing host-root Worker deployments.
 ARG UBUNTU_BASE_IMAGE=ubuntu:24.04
 ARG LLAMA_CPP_COMMIT=e2dd959dea2a65f86019e6e99ad0c593d58eded1
 ARG HIP_ARCHITECTURES=gfx1200
@@ -84,6 +84,28 @@ echo "tarball download attempt $attempt failed, retrying..."; sleep 5; \
         done; \
     done; true
 
+# rocBLAS resolves its Tensile kernel/dispatch data relative to the bundled
+# librocblas.so location, so with the shared objects in /opt/rpc it searches
+# /opt/rpc/rocblas/library. The 2026-12-30 gfx1200 crash logged
+# "Cannot read /opt/rpc/rocblas/library/TensileLibrary.dat" and the Worker
+# segfaulted on the first GPU GEMM because this data tree was missing from the
+# image (the temporary site workaround mounted a PVC copy and pointed
+# ROCBLAS_TENSILE_LIBPATH at it). Copy the complete arch-tagged Tensile tree
+# so no site PVC path is required. The image targets only the
+# HIP_ARCHITECTURES family, but the upstream tree is split into small lazy
+# descriptors and per-arch code objects; the validated gfx1200 tree is about
+# 644 MiB. Fail the build when the pinned family's lazy descriptor or code
+# object is absent, catching a ROCm package layout regression here instead of
+# as a runtime crash. An optional xnack suffix (gfx90a:xnack+) is stripped
+# before forming the file names.
+RUN cp -a /opt/rocm/lib/rocblas /opt/rpc/rocblas \
+    && for arch_token in $(echo "${HIP_ARCHITECTURES}" | tr ';' ' '); do \
+           arch="${arch_token%%:*}"; \
+           test -s "/opt/rpc/rocblas/library/TensileLibrary_lazy_${arch}.dat"; \
+           find /opt/rpc/rocblas/library -maxdepth 1 \
+               -name "Kernels.so-*${arch}*.hsaco" | grep -q .; \
+       done
+
 # Collect the upstream llama.cpp/ggml license texts into the shipped tree so
 # the GHCR image satisfies the MIT/Apache-2.0 redistribution conditions. The
 # runtime stage copies the whole /opt/rpc directory, so these texts land at
@@ -123,6 +145,16 @@ COPY --from=build /opt/rpc/ /opt/rpc/
 # below then exercises the exact runtime environment the container starts
 # with instead of relying on a one-off command prefix.
 ENV LD_LIBRARY_PATH=/opt/rpc
+
+# Pin rocBLAS Tensile data lookup to the tree copied into the image. rocBLAS
+# derives /opt/rpc/rocblas/library next to the bundled librocblas.so anyway,
+# but exporting the path makes the contract explicit and independent of the
+# working directory. ROCm 7.2 ships no separate rocblaslt data tree here:
+# rocBLASLt logs a nonfatal "Cannot read TensileLibrary_lazy_<arch>.dat" and
+# hipBLASLt falls back to rocBLAS Tensile, which is the validated gfx1200
+# path (AMD Qwen3-8B RPC runs on 2026-12-29/30). Do not set
+# ROCBLAS_VERBOSE_TENSILE_ERROR in the image; that flag is diagnostic only.
+ENV ROCBLAS_TENSILE_LIBPATH=/opt/rpc/rocblas/library
 
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 libelf1 libdrm2 libdrm-amdgpu1 libnuma1 \
     && rm -rf /var/lib/apt/lists/* \

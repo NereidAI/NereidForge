@@ -130,6 +130,84 @@ for relative, artifact in json.loads(os.environ['NF_MODEL_FILES']).items():
 PY
 """
 
+# stdlib-only TCP preflight for llama.cpp RPC predictors. Upstream
+# llama-server merely logs "Failed to connect" when a --rpc endpoint is
+# unreachable and then keeps serving on the CPU, which lets KServe mark the
+# InferenceService Ready while no RPC Worker is attached (silent CPU
+# execution). NF already waits for the bound Worker Deployment to report a
+# ready replica before creating the ISVC; this in-container retry additionally
+# covers Endpoint propagation lag and a Worker restart between that wait and
+# predictor start, and turns a persistently unreachable endpoint into a loud
+# container exit instead of silent fallback. It is a TCP check only: an open
+# port does not prove the Worker's GPU or rocBLAS kernels are healthy. The
+# program is embedded as text because the predictor image executes it through
+# /bin/sh -c before exec'ing llama-server; tests execute the same text
+# directly. NF_RPC_PREFLIGHT_TIMEOUT/INTERVAL are test/operator overrides.
+_RPC_PREFLIGHT_PY = r"""
+import os
+import socket
+import sys
+import time
+
+raw = os.environ.get("NF_RPC_SERVERS", "")
+endpoints = [item.strip() for item in raw.split(",") if item.strip()]
+if not endpoints:
+    sys.exit(0)
+try:
+    timeout = max(1.0, float(os.environ.get("NF_RPC_PREFLIGHT_TIMEOUT", "180")))
+    interval = max(0.0, float(os.environ.get("NF_RPC_PREFLIGHT_INTERVAL", "3")))
+except ValueError:
+    timeout, interval = 180.0, 3.0
+deadline = time.monotonic() + timeout
+attempt = 0
+while True:
+    attempt += 1
+    failures = []
+    for endpoint in endpoints:
+        host, _, port_text = endpoint.rpartition(":")
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        try:
+            port = int(port_text)
+        except ValueError:
+            print(f"rpc preflight: invalid RPC endpoint {endpoint!r}", file=sys.stderr)
+            sys.exit(2)
+        try:
+            with socket.create_connection((host, port), timeout=5.0):
+                pass
+        except OSError as exc:
+            failures.append(f"{endpoint}: {exc}")
+    if not failures:
+        print(
+            f"rpc preflight: connected to {len(endpoints)} RPC endpoint(s) "
+            f"after {attempt} attempt(s)",
+            flush=True,
+        )
+        sys.exit(0)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        print(
+            f"rpc preflight: RPC endpoint(s) unreachable after {timeout:.0f}s; "
+            "refusing to start llama-server and silently fall back to CPU:",
+            file=sys.stderr,
+            flush=True,
+        )
+        for failure in failures:
+            print(f"  {failure}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    print(
+        "rpc preflight: waiting for RPC endpoint(s): " + "; ".join(failures),
+        file=sys.stderr,
+        flush=True,
+    )
+    time.sleep(min(interval, remaining))
+"""
+
+# Shell fragment that runs the embedded preflight with the predictor image's
+# python3 (the same interpreter the S3 downloader uses). The quoted heredoc
+# delimiter prevents shell expansion inside the Python source.
+_RPC_PREFLIGHT = "python3 - <<'PY'\n" + _RPC_PREFLIGHT_PY.strip("\n") + "\nPY\n"
+
 
 def validate_resource_quantity(value: str, field_name: str) -> str:
     """Validate one positive Kubernetes CPU/memory/storage quantity.
@@ -931,7 +1009,15 @@ class K8sService:
                     )
                     llama_option_args += ' --api-key "$NF_LLAMA_API_KEY"'
                 serve_cmd = (
-                    download_prefix
+                    # Fail the container if the preflight or model downloader
+                    # fails; without shell errexit the following exec could
+                    # still start llama-server in a degraded mode.
+                    "set -eu\n"
+                    # Gate on RPC reachability before the long model download
+                    # and llama-server startup so a missing Worker fails the
+                    # container loudly instead of degrading to silent CPU use.
+                    + _RPC_PREFLIGHT
+                    + download_prefix
                     + "set -- /app/llama-server"
                     ' --model "/mnt/models/$NF_MODEL_RELATIVE_PATH"'
                     " --alias model"

@@ -8,10 +8,15 @@ the cluster-deploy pipeline, so no Kubernetes cluster is required.
 """
 
 import json
+import os
+import socket
+import subprocess
+import sys
 import types
 
 import pytest
 
+from app.clients import k8s as k8s_module
 from app.clients.k8s import InferenceServiceSpec, K8sService
 from app.core.config import config
 from app.services.models import openai_endpoint_info
@@ -871,6 +876,9 @@ def test_gguf_rpc_manifest_uses_selected_object_and_external_workers(monkeypatch
     )
     assert files["nested/model-q4.gguf"]["size"] == 4_000_000_000
     script = model["command"][2]
+    assert script.startswith("set -eu\n")
+    assert "python3 - <<'PY'" in script
+    assert "rpc preflight: waiting for RPC endpoint(s)" in script
     assert "/app/llama-server" in script
     assert '--rpc "$NF_RPC_SERVERS"' in script
     assert "--n-gpu-layers 99" in script
@@ -888,6 +896,128 @@ def test_gguf_rpc_manifest_uses_selected_object_and_external_workers(monkeypatch
         assert expected in script
     assert "--tensor-parallel-size" not in script
     assert predictor["annotations"]["serving.knative.dev/progress-deadline"] == "120m"
+
+
+def test_rpc_preflight_accepts_open_tcp_endpoint() -> None:
+    """The embedded preflight exits successfully when every endpoint accepts TCP."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    env = os.environ.copy()
+    env.update({
+        "NF_RPC_SERVERS": f"127.0.0.1:{port}",
+        "NF_RPC_PREFLIGHT_TIMEOUT": "2",
+        "NF_RPC_PREFLIGHT_INTERVAL": "0",
+    })
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", k8s_module._RPC_PREFLIGHT_PY],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    finally:
+        listener.close()
+    assert result.returncode == 0, result.stderr
+    assert "connected to 1 RPC endpoint(s)" in result.stdout
+
+
+def test_rpc_preflight_fails_after_timeout_when_worker_closed() -> None:
+    """A closed Worker port fails loudly instead of allowing CPU fallback."""
+    reserved = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    reserved.bind(("127.0.0.1", 0))
+    closed_port = reserved.getsockname()[1]
+    reserved.close()
+    env = os.environ.copy()
+    env.update({
+        "NF_RPC_SERVERS": f"127.0.0.1:{closed_port}",
+        "NF_RPC_PREFLIGHT_TIMEOUT": "1",
+        "NF_RPC_PREFLIGHT_INTERVAL": "0.05",
+    })
+    result = subprocess.run(
+        [sys.executable, "-c", k8s_module._RPC_PREFLIGHT_PY],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "RPC endpoint(s) unreachable after 1s" in result.stderr
+    assert "refusing to start llama-server" in result.stderr
+
+
+def test_rpc_preflight_rejects_invalid_endpoint_and_empty_list_is_noop() -> None:
+    """Malformed endpoint grammar is a configuration failure; empty list is local mode."""
+    env = os.environ.copy()
+    env["NF_RPC_SERVERS"] = "worker-no-port"
+    invalid = subprocess.run(
+        [sys.executable, "-c", k8s_module._RPC_PREFLIGHT_PY],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert invalid.returncode == 2
+    assert "invalid RPC endpoint" in invalid.stderr
+
+    env["NF_RPC_SERVERS"] = ""
+    empty = subprocess.run(
+        [sys.executable, "-c", k8s_module._RPC_PREFLIGHT_PY],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert empty.returncode == 0
+
+
+def test_generated_gguf_shell_exits_before_server_when_rpc_unreachable(
+    monkeypatch,
+) -> None:
+    """The complete /bin/sh launcher honors preflight failure under errexit."""
+    captured = {}
+
+    def fake_submit(_pipeline, **kwargs):
+        """Capture the generated GGUF manifest without contacting KFP."""
+        captured.update(kwargs)
+        return "run-gguf-preflight"
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", fake_submit)
+    spec = InferenceServiceSpec(
+        name="model-gguf-preflight",
+        namespace="tenant-a",
+        model_uri="s3://bucket/models/demo/",
+        runtime_type="kserve-llama-cpp-rpc",
+        artifact_format="gguf",
+        rpc_servers=["127.0.0.1:1"],
+        model_files=["model.gguf"],
+    )
+    K8sService("tenant-a").create_inference_service(spec)
+    manifest = _isvc_manifest(captured)
+    script = manifest["spec"]["predictor"]["containers"][0]["command"][2]
+    env = os.environ.copy()
+    env.update({
+        "NF_RPC_SERVERS": "127.0.0.1:1",
+        "NF_RPC_PREFLIGHT_TIMEOUT": "1",
+        "NF_RPC_PREFLIGHT_INTERVAL": "0.05",
+    })
+    result = subprocess.run(
+        ["/bin/sh", "-c", script],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "refusing to start llama-server" in result.stderr
+    assert "exec /app/llama-server" not in result.stderr
 
 
 def test_gguf_rpc_manifest_passes_drafter_file_through_environment(monkeypatch) -> None:
