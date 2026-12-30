@@ -922,7 +922,9 @@ class K8sService:
                     container_env["NF_SPEC_DRAFT_MODEL_FILE"] = str(
                         llama_cpp_options["spec_draft_model_file"]
                     )
-                    llama_option_args += ' --spec-draft-model "$NF_SPEC_DRAFT_MODEL_FILE"'
+                    llama_option_args += (
+                        ' --spec-draft-model "/mnt/models/$NF_SPEC_DRAFT_MODEL_FILE"'
+                    )
                 serve_cmd = (
                     download_prefix
                     + "set -- /app/llama-server"
