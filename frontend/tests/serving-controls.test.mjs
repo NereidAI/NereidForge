@@ -275,6 +275,46 @@ test('llama.cpp advanced options are whitelisted and only sent for GGUF', () => 
   assert.equal(Object.hasOwn(vllm, 'llama_cpp_options'), false);
 });
 
+test('llama.cpp api_key is defensively normalized and generated strongly', () => {
+  const {
+    normalizeLlamaCppOptions,
+    generateLlamaApiKey,
+    LLAMA_API_KEY_PATTERN,
+  } = loadServingUtils();
+
+  // A valid generated-style key survives normalization with trimming.
+  assert.deepEqual(
+    normalizeLlamaCppOptions({ api_key: '  nf-abcDEF012._-xyz  ' }),
+    { api_key: 'nf-abcDEF012._-xyz' },
+  );
+  // The 128-character boundary is accepted.
+  assert.deepEqual(
+    normalizeLlamaCppOptions({ api_key: 'a'.repeat(128) }),
+    { api_key: 'a'.repeat(128) },
+  );
+  // Empty, over-long, bad-charset, and non-string values are dropped instead
+  // of being submitted (the backend rejects the same request with HTTP 400).
+  for (const bad of [
+    '', '   ', 'a'.repeat(129), 'has space', 'semi;drop', 'slash/a',
+    'dollar$', 'new\nline', 42, true, null, ['nf-x'],
+  ]) {
+    assert.deepEqual(
+      normalizeLlamaCppOptions({ api_key: bad }),
+      {},
+      `expected key to be dropped: ${JSON.stringify(bad)}`,
+    );
+  }
+
+  // The browser generator emits nf-<32 hex chars>, passes the whitelist, and
+  // never repeats within a small sample.
+  const keys = Array.from({ length: 5 }, () => generateLlamaApiKey());
+  for (const key of keys) {
+    assert.match(key, /^nf-[0-9a-f]{32}$/);
+    assert.equal(LLAMA_API_KEY_PATTERN.test(key), true);
+  }
+  assert.equal(new Set(keys).size, keys.length);
+});
+
 test('speculative-decoding options follow the 13-type contract', () => {
   const {
     normalizeLlamaCppOptions,

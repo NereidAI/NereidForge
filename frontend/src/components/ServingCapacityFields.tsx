@@ -15,7 +15,8 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import { Alert, AutoComplete, Col, Collapse, Form, Input, InputNumber, Modal, Radio, Row, Select, Switch } from 'antd';
+import { Alert, AutoComplete, Button, Col, Collapse, Form, Input, InputNumber, message, Modal, Radio, Row, Select, Space, Switch, Typography } from 'antd';
+import { CopyOutlined, ReloadOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import type { ComputeResource, GgufSpecHint, RpcWorkerDirectoryEntry } from '@api/endpoints';
 import type { ModelVersionFile } from '../types/api';
@@ -33,6 +34,7 @@ import {
   VLLM_QUANTIZATION_VALUES,
   ServingMode,
   defaultRpcSelectionForWorkers,
+  generateLlamaApiKey,
   isEnabledManagedRpcWorker,
   isSelectableManagedRpcWorker,
   validateRpcServers,
@@ -107,6 +109,47 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
   const llamaSpecType = Form.useWatch(
     ['llama_cpp_options', 'spec_type'], form,
   ) as LlamaCppSpecType | undefined;
+  // Opt-in llama.cpp API-key switch. Checked state is derived from the nested
+  // form value so reset/prefill keeps the form as the single source of truth:
+  // a non-empty generated key means enabled. Enabling always mints a fresh
+  // strong key in the browser; disabling clears the nested field so a stale
+  // secret can never be submitted with an otherwise unauthenticated deploy.
+  const llamaApiKey = Form.useWatch(
+    ['llama_cpp_options', 'api_key'], form,
+  ) as string | undefined;
+  const llamaApiKeyEnabled = typeof llamaApiKey === 'string' && llamaApiKey.length > 0;
+  const setLlamaApiKeyEnabled = (enabled: boolean) => {
+    form.setFieldValue(
+      ['llama_cpp_options', 'api_key'],
+      enabled ? generateLlamaApiKey() : undefined,
+    );
+  };
+  const regenerateLlamaApiKey = () => {
+    form.setFieldValue(['llama_cpp_options', 'api_key'], generateLlamaApiKey());
+  };
+  const copyLlamaApiKey = async () => {
+    const value = String(form.getFieldValue(['llama_cpp_options', 'api_key']) || '');
+    if (!value) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+      } else {
+        // Plain-HTTP contexts may not expose navigator.clipboard; fall back to
+        // a hidden textarea + execCommand, matching the ML Backend copy control.
+        const textarea = document.createElement('textarea');
+        textarea.value = value;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      message.success(t('common.copied'));
+    } catch {
+      message.error(t('common.copyFailed'));
+    }
+  };
   // Drafter GGUF candidates for external-draft spec types come from the
   // version's own file listing. Only top-level .gguf names are offered: the
   // backend rejects any value containing '/', '\' or '..', so nested files
@@ -695,6 +738,57 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                         placeholder="512"
                       />
                     </Form.Item>
+                  </Col>
+                  <Col xs={24} sm={12}>
+                    <Form.Item
+                      label={t('pages.models.llamaApiKey')}
+                      extra={llamaApiKeyEnabled
+                        ? t('pages.models.llamaApiKeyOnHint')
+                        : t('pages.models.llamaApiKeyHint')}
+                    >
+                      <Space>
+                        <Switch
+                          checked={llamaApiKeyEnabled}
+                          onChange={setLlamaApiKeyEnabled}
+                          checkedChildren={t('common.enabled')}
+                          unCheckedChildren={t('common.disabled')}
+                        />
+                        <Typography.Text type="secondary">
+                          {llamaApiKeyEnabled
+                            ? t('pages.models.llamaApiKeySwitchOn')
+                            : t('pages.models.llamaApiKeySwitchOff')}
+                        </Typography.Text>
+                      </Space>
+                    </Form.Item>
+                    {llamaApiKeyEnabled ? (
+                      <Form.Item
+                        label={t('pages.models.llamaApiKeyValueLabel')}
+                        extra={t('pages.models.llamaApiKeyValueHint')}
+                      >
+                        <Space.Compact style={{ width: '100%' }}>
+                          <Form.Item name={['llama_cpp_options', 'api_key']} noStyle>
+                            <Input.Password
+                              readOnly
+                              autoComplete="off"
+                              visibilityToggle
+                            />
+                          </Form.Item>
+                          <Button
+                            icon={<ReloadOutlined />}
+                            onClick={regenerateLlamaApiKey}
+                          >
+                            {t('pages.models.llamaApiKeyRegenerate')}
+                          </Button>
+                          <Button
+                            type="primary"
+                            icon={<CopyOutlined />}
+                            onClick={copyLlamaApiKey}
+                          >
+                            {t('common.copy')}
+                          </Button>
+                        </Space.Compact>
+                      </Form.Item>
+                    ) : null}
                   </Col>
                   <Col xs={24} sm={12}>
                     <Form.Item

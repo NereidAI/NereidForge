@@ -621,6 +621,56 @@ def test_llama_cpp_option_whitelist_rejects_unsafe_or_ignored_values() -> None:
             normalize_llama_cpp_options(options)
 
 
+def test_llama_cpp_api_key_normalization_contract() -> None:
+    """The opt-in key is trimmed and restricted to a strict charset/length."""
+    from app.services.serving import normalize_llama_cpp_options
+
+    assert normalize_llama_cpp_options(
+        {"api_key": "  nf-Ab1._-x  "},
+    ) == {"api_key": "nf-Ab1._-x"}
+    assert normalize_llama_cpp_options(
+        {"api_key": "a" * 128},
+    ) == {"api_key": "a" * 128}
+    # Explicit null means "no key" (the request model also excludes None).
+    assert normalize_llama_cpp_options({"api_key": None}) == {}
+    invalid_cases = [
+        {"api_key": ""},
+        {"api_key": "   "},
+        {"api_key": "a" * 129},
+        {"api_key": "has space"},
+        {"api_key": "semi;drop"},
+        {"api_key": "slash/a"},
+        {"api_key": "dollar$"},
+        {"api_key": "new\nline"},
+        {"api_key": 123},
+        {"api_key": True},
+        {"api_key": ["nf-x"]},
+    ]
+    for options in invalid_cases:
+        with pytest.raises(ValueError):
+            normalize_llama_cpp_options(options)
+
+
+def test_metadata_redaction_and_public_task_params_mask_api_key() -> None:
+    """Readable metadata and task-status JSON never carry the raw key."""
+    from app.services.dataset import public_async_task_params
+    from app.services.serving import redact_llama_cpp_options_for_metadata
+
+    assert redact_llama_cpp_options_for_metadata(
+        {"parallel": 4, "api_key": "nf-secret-value"},
+    ) == {"parallel": 4}
+    assert redact_llama_cpp_options_for_metadata(None) == {}
+
+    stored = {
+        "model_id": "model-id",
+        "llama_cpp_options": {"parallel": 4, "api_key": "nf-secret-value"},
+    }
+    public = public_async_task_params(stored)
+    assert public["llama_cpp_options"] == {"parallel": 4, "api_key": "***"}
+    # The stored worker params remain untouched.
+    assert stored["llama_cpp_options"]["api_key"] == "nf-secret-value"
+
+
 def test_llama_cpp_spec_contract_covers_all_draft_and_ngram_types() -> None:
     """Every spec type accepts only its applicable draft/ngram knobs."""
     from typing import get_args
@@ -890,6 +940,184 @@ def test_gguf_rpc_manifest_passes_drafter_file_through_environment(monkeypatch) 
     # The filename never appears raw in the shell command text.
     assert "dflash-Muse" not in script
     assert "--tensor-parallel-size" not in script
+
+
+def test_gguf_rpc_manifest_injects_api_key_via_env_and_health_probe(monkeypatch) -> None:
+    """The key reaches llama.cpp only through env plus a shell variable ref."""
+    captured = {}
+    api_key = "nf-0123456789abcdef0123456789abcdef"
+
+    def fake_submit(_pipeline, **kwargs):
+        """Capture the GGUF manifest without contacting KFP."""
+        captured.update(kwargs)
+        return "run-gguf-key"
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", fake_submit)
+    spec = InferenceServiceSpec(
+        name="model-gguf-key",
+        namespace="tenant-a",
+        model_uri="s3://nereidforge/models/demo/gguf-v1/",
+        runtime_type="kserve-llama-cpp-rpc",
+        artifact_format="gguf",
+        rpc_servers=["worker-a.lan:50052"],
+        llama_cpp_options={"api_key": api_key},
+        cpu_request="8",
+        memory_request="16Gi",
+        model_files=["model-q4.gguf"],
+    )
+
+    K8sService("tenant-a").create_inference_service(spec)
+
+    manifest = _isvc_manifest(captured)
+    model = manifest["spec"]["predictor"]["containers"][0]
+    env = _plain_env(model)
+    assert env["NF_LLAMA_API_KEY"] == api_key
+    script = model["command"][2]
+    assert '--api-key "$NF_LLAMA_API_KEY"' in script
+    # The raw secret must not be baked into the static shell command text.
+    assert api_key not in script
+    # /v1/models requires the key in llama.cpp v1.2; the probe must use the
+    # public /health endpoint so the authenticated revision can become Ready.
+    assert model["startupProbe"]["httpGet"]["path"] == "/health"
+    assert model["readinessProbe"]["httpGet"]["path"] == "/health"
+
+
+def test_gguf_rpc_manifest_without_api_key_keeps_historical_probe(monkeypatch) -> None:
+    """Default-off deploys emit no key env/args and keep the /v1/models probe."""
+    captured = {}
+
+    def fake_submit(_pipeline, **kwargs):
+        """Capture the GGUF manifest without contacting KFP."""
+        captured.update(kwargs)
+        return "run-gguf-nokey"
+
+    monkeypatch.setattr("app.clients.k8s.cluster_ops.submit_pipeline", fake_submit)
+    spec = InferenceServiceSpec(
+        name="model-gguf-nokey",
+        namespace="tenant-a",
+        model_uri="s3://nereidforge/models/demo/gguf-v1/",
+        runtime_type="kserve-llama-cpp-rpc",
+        artifact_format="gguf",
+        rpc_servers=["worker-a.lan:50052"],
+        llama_cpp_options={"parallel": 4},
+        cpu_request="8",
+        memory_request="16Gi",
+        model_files=["model-q4.gguf"],
+    )
+
+    K8sService("tenant-a").create_inference_service(spec)
+
+    manifest = _isvc_manifest(captured)
+    model = manifest["spec"]["predictor"]["containers"][0]
+    env = _plain_env(model)
+    assert "NF_LLAMA_API_KEY" not in env
+    script = model["command"][2]
+    assert "--api-key" not in script
+    assert model["startupProbe"]["httpGet"]["path"] == "/v1/models"
+    assert model["readinessProbe"]["httpGet"]["path"] == "/v1/models"
+
+
+def test_gguf_deploy_route_redacts_api_key_from_version_metadata() -> None:
+    """Task params keep the key for the worker; mark_deploying gets a copy."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.helpers import get_svc
+    from app.api.routers.models import router
+    from app.core.auth import Claims, require_auth
+
+    class _CapturingModel:
+        """Minimal model service capturing the mark_deploying kwargs."""
+
+        def __init__(self) -> None:
+            self.metadata_kwargs: dict = {}
+
+        def get_model(self, _tenant: str, _name: str) -> dict:
+            """Return the stable model identity used in task parameters."""
+            return {"id": "model-id", "name": "demo", "framework": "gguf"}
+
+        def get_version(self, *_args) -> dict:
+            """Return a deployable GGUF version."""
+            return {
+                "status": "ready",
+                "file_path": "s3://bucket/demo/gguf-v1/model.gguf",
+                "metadata": {
+                    "artifact_format": "gguf",
+                    "artifact_capabilities": ["deploy"],
+                    "primary_file": "model.gguf",
+                    "bundle_uri": "s3://bucket/demo/gguf-v1/",
+                },
+            }
+
+        def mark_deploying(self, *args, **kwargs) -> None:
+            """Capture the lifecycle call without a database."""
+            self.metadata_kwargs = kwargs
+
+    class _RouteDB:
+        """Capture queued AsyncTask objects without a real session."""
+
+        def __init__(self) -> None:
+            self.tasks: list = []
+
+        def add(self, task) -> None:
+            """Queue one ORM task object."""
+            self.tasks.append(task)
+
+        def commit(self) -> None:
+            """Simulate a successful transaction commit."""
+
+    model = _CapturingModel()
+    db = _RouteDB()
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+    app.dependency_overrides[get_svc] = lambda: types.SimpleNamespace(
+        model=model,
+        s3=types.SimpleNamespace(),
+        db=db,
+        admin=types.SimpleNamespace(get_system_config=lambda: {}),
+    )
+    app.dependency_overrides[require_auth] = lambda: Claims(
+        subject="tester", issuer="nereidforge", tenant_id="default", roles=["user"],
+    )
+    client = TestClient(app)
+    api_key = "nf-RouteSecret_01.2-ok"
+
+    response = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy",
+        json={
+            "gpu": "cpu",
+            "runtime_type": "kserve-llama-cpp-rpc",
+            "rpc_selection": "manual",
+            "rpc_servers": ["worker-a.lan:50052"],
+            "llama_cpp_options": {"parallel": 4, "api_key": api_key},
+        },
+        headers={"X-Tenant-Id": "default"},
+    )
+    assert response.status_code == 200, response.text
+
+    # The worker queue params retain the full credential for manifest build.
+    task_params = db.tasks[0].params
+    assert task_params["llama_cpp_options"]["api_key"] == api_key
+    assert task_params["llama_cpp_options"]["parallel"] == 4
+
+    # Readable version metadata gets a redacted copy without the raw key.
+    metadata_options = model.metadata_kwargs["llama_cpp_options"]
+    assert metadata_options == {"parallel": 4}
+    assert "api_key" not in metadata_options
+
+    # Strict validation still runs at the route boundary (HTTP 400).
+    rejected = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy",
+        json={
+            "gpu": "cpu",
+            "runtime_type": "kserve-llama-cpp-rpc",
+            "rpc_selection": "manual",
+            "rpc_servers": ["worker-a.lan:50052"],
+            "llama_cpp_options": {"api_key": "bad key with spaces"},
+        },
+        headers={"X-Tenant-Id": "default"},
+    )
+    assert rejected.status_code == 400, rejected.text
 
 
 def test_gguf_rpc_predictor_pins_to_worker_node_without_gpu_request() -> None:
