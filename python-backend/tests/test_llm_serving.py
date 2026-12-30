@@ -59,7 +59,7 @@ def test_create_hf_service_submits_complete_vllm_manifest(monkeypatch) -> None:
         name="model-llm-v1",
         namespace="nereidforge",
         model_uri="s3://nereidforge/models/demo/llm-v1/",
-        runtime_image="vllm/vllm-openai:v0.20.0",
+        runtime_image="vllm/vllm-openai:v0.36.0",
         runtime_type="kserve-vllm",
         gpu="nvidia",
         cpu_request="8",
@@ -82,7 +82,7 @@ def test_create_hf_service_submits_complete_vllm_manifest(monkeypatch) -> None:
     container = predictor["model"]
     assert predictor["model"]["runtime"] == "nereidforge-vllm"
     assert "name" not in predictor["model"]
-    assert container["image"] == "vllm/vllm-openai:v0.20.0"
+    assert container["image"] == "vllm/vllm-openai:v0.36.0"
     script = container["command"][2]
     assert "exec python3 -m vllm.entrypoints.openai.api_server" in script
     assert "exec python -m vllm" not in script
@@ -199,7 +199,7 @@ def test_vllm_capacity_controls_reach_command_and_gpu_resources(monkeypatch) -> 
         name="model-large-v1",
         namespace="nereidforge",
         model_uri="s3://nereidforge/models/demo/large/",
-        runtime_image="vllm/vllm-openai:v0.20.0",
+        runtime_image="vllm/vllm-openai:v0.36.0",
         runtime_type="kserve-vllm",
         gpu="nvidia",
         node="gpu-a",
@@ -379,7 +379,7 @@ def test_s3_prefix_is_encoded_before_sigv4_download(monkeypatch) -> None:
         name="model-encoded-v1",
         namespace="nereidforge",
         model_uri="s3://nereidforge/models/demo/llm #?/",
-        runtime_image="vllm/vllm-openai:v0.20.0",
+        runtime_image="vllm/vllm-openai:v0.36.0",
         runtime_type="kserve-vllm",
         gpu="nvidia",
         model_files=["config.json", "weights/model.safetensors"],
@@ -483,7 +483,7 @@ def test_worker_expands_s3_bundle_and_records_its_size(monkeypatch) -> None:
         "ns": "nereidforge",
         "is_name": "model-llm-v3",
         "runtime_type": "kserve-vllm",
-        "runtime_image": "vllm/vllm-openai:v0.20.0",
+        "runtime_image": "vllm/vllm-openai:v0.36.0",
         "model_uri": "s3://nereidforge/models/demo/llm-v3/",
         "artifact_format": "huggingface",
         "gpu": "nvidia",
@@ -882,7 +882,7 @@ def test_gguf_rpc_manifest_passes_drafter_file_through_environment(monkeypatch) 
         "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
     )
     script = model["command"][2]
-    assert '--spec-draft-model "$NF_SPEC_DRAFT_MODEL_FILE"' in script
+    assert '--spec-draft-model "/mnt/models/$NF_SPEC_DRAFT_MODEL_FILE"' in script
     assert "--spec-type draft-dflash2" in script
     assert "--spec-draft-n-max 15" in script
     assert "--spec-draft-ngl 999" in script
