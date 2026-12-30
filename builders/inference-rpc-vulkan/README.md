@@ -28,9 +28,11 @@ normal public OCI image, exactly like `inference-rpc-cuda`,
   (`intel_hasvk_icd.json`), Nouveau, and the llvmpipe (`lvp_icd.json`)
   software driver. `vulkan-tools` provides `vulkaninfo`.
 - The Vulkan loader (`libvulkan1`) and the OpenMP runtime (`libgomp1`).
-- `libxext6` (`libXext.so.6`), which the runtime-injected NVIDIA proprietary
-  Vulkan ICD (`libGLX_nvidia.so.0`) needs to dlopen. The Mesa ICDs do not
-  need it; it is present solely so the host NVIDIA userspace can load.
+- `libxext6` (`libXext.so.6`) and `libegl1` (the GLVND/EGL runtime closure),
+  which the runtime-injected NVIDIA proprietary Vulkan ICD
+  (`libGLX_nvidia.so.0`) needs to load and initialize. The Mesa ICDs do not
+  need these compatibility packages; they are present solely so the host
+  NVIDIA userspace can initialize inside the image.
 
 The image does **not** ship a kernel GPU driver: the host must provide
 `amdgpu` (AMD) or `i915`/`xe` (Intel) new enough for the installed Mesa
@@ -38,9 +40,9 @@ generation, plus the `/dev/dri` render nodes. AMD and Intel therefore use
 the Mesa ICDs shipped in the image. The image also ships no NVIDIA driver,
 ICD JSON, or apt repository: on NVIDIA nodes the NVIDIA container runtime
 injects the proprietary userspace and `/etc/vulkan/icd.d/nvidia_icd.json`,
-and the included `libxext6` closes the one image-side library gap that
-previously made that ICD fail to load (see [NVIDIA proprietary ICD
-(optional)](#nvidia-proprietary-icd-optional) below). The production-
+and the included `libxext6` + `libegl1` packages close the image-side loader
+and GLVND/EGL initialization gaps that previously made that ICD fail (see
+[NVIDIA proprietary ICD (optional)](#nvidia-proprietary-icd-optional) below). The production-
 preferred NVIDIA path remains the native CUDA Worker image
 `inference-rpc-cuda`; use the generic Vulkan image on NVIDIA only when a
 single vendor-neutral image is worth the extra runtime configuration and
@@ -147,26 +149,42 @@ the existing `rpc-rtx3060` CUDA Worker), and no NVIDIA apt package is added
 to the image. `/dev/dri` may additionally be mounted read-only for the
 loader's WSI/device discovery.
 
-The image ships `libxext6` because `libGLX_nvidia.so.0` has an ELF
-`NEEDED` entry for `libXext.so.6`, while the Mesa ICD closure does not
-provide it. Before that package was included, an NVIDIA node with otherwise
-correct injection showed this failure (captured with `VK_LOADER_DEBUG=all`):
+The image ships two compatibility packages for the injected NVIDIA stack:
 
-```text
-[vulkan Loader] ERROR: libXext.so.6: cannot open shared object file: No such file or directory
-[vulkan Loader] ERROR | DRIVER: loader_icd_scan: Failed loading library associated with ICD JSON libGLX_nvidia.so.0. Ignoring this JSON
-```
+1. `libxext6`, because `libGLX_nvidia.so.0` has an ELF `NEEDED` entry for
+   `libXext.so.6`, while the Mesa ICD closure does not provide it. Without
+   it, `VK_LOADER_DEBUG=all` shows:
 
-followed by `vulkaninfo` enumerating only `llvmpipe` and
+   ```text
+   [vulkan Loader] ERROR: libXext.so.6: cannot open shared object file: No such file or directory
+   [vulkan Loader] ERROR | DRIVER: loader_icd_scan: Failed loading library associated with ICD JSON libGLX_nvidia.so.0. Ignoring this JSON
+   ```
+
+2. `libegl1`, because satisfying the ELF `dlopen` dependency is not enough:
+   the NVIDIA ICD bootstrap can then fail with:
+
+   ```text
+   loader_scanned_icd_add: Could not get 'vkCreateInstance' via 'vk_icdGetInstanceProcAddr' for ICD libGLX_nvidia.so.0
+   ```
+
+   The NVIDIA container toolkit maintainers confirmed this second-stage
+   failure is resolved by the GLVND/EGL closure provided by `libegl1`
+   ([nvidia-container-toolkit#1472](https://github.com/NVIDIA/nvidia-container-toolkit/issues/1472)).
+   This was also reproduced on the NF cluster with an RTX 3060 and driver
+   `620.73.04`.
+
+Either failure leaves `vulkaninfo` enumerating only `llvmpipe` and
 `llama-cli --list-devices` / the ggml startup log reporting no Vulkan
-devices (`ggml_vulkan: No devices found.`). If that error still appears on
-an image built before the `libxext6` fix, rebuild/retag with the current
-Dockerfile. With the fixed image, verify inside the running Pod with
-`vulkaninfo --summary` (expect an `NVIDIA GeForce ...` GPU section) and
-`/opt/rpc/llama-cli --list-devices` (expect a `Vulkan0 = NVIDIA ...`
-entry). Other missing-dependency errors for the injected ICD should be
-fixed with the smallest proven runtime package in this Dockerfile, not by
-baking an NVIDIA driver into the image.
+devices (`ggml_vulkan: No devices found.`). If either error appears on an
+older image, rebuild/retag with the current Dockerfile. With the fixed
+image, verify inside the running Pod with `vulkaninfo --summary` (expect an
+`NVIDIA GeForce ...` GPU section) and `/opt/rpc/llama-cli --list-devices`
+(expect a `Vulkan0 = NVIDIA ...` entry). A TCP-ready RPC server alone is not
+sufficient acceptance: it still starts with the CPU backend when no Vulkan
+device is present. Other missing-dependency errors for the injected ICD
+should be fixed with the smallest proven runtime package in this Dockerfile,
+not by baking an NVIDIA driver into the image or hot-installing packages in
+an immutable running Pod.
 
 ## Troubleshooting
 
@@ -175,7 +193,8 @@ baking an NVIDIA driver into the image.
   permission problem (`/dev/dri/renderD*` not opened: use the
   `amd.com/gpu` / `gpu.intel.com/xe` device-plugin claim or the correct
   supplemental render GID; see the Kubernetes requirements below). On
-  NVIDIA this is the `libXext.so.6` ICD-load failure described above, or the
+  NVIDIA this is one of the two ICD bootstrap failures described above
+  (`libXext.so.6` missing or the `libegl1`/GLVND initialization gap), or the
   Pod is missing `runtimeClassName: nvidia` /
   `NVIDIA_DRIVER_CAPABILITIES=all`.
 - **`vulkaninfo` works but ggml lists `(none)` / logs `No devices found`:**

@@ -101,7 +101,7 @@ ARG LLAMA_CPP_COMMIT=e2dd959dea2a65f86019e6e99ad0c593d58eded1
 LABEL license='SPDX-License-Identifier: Apache-2.0' \
       copyright='Copyright (c) 2026: NereidAI' \
       org.opencontainers.image.title='inference-rpc-vulkan' \
-      org.opencontainers.image.description='Vulkan ggml-rpc-server Worker for NereidForge (AMD RADV + Intel ANV + llvmpipe; loads the runtime-injected NVIDIA proprietary ICD after the libxext6 dependency fix).' \
+      org.opencontainers.image.description='Vulkan ggml-rpc-server Worker for NereidForge (AMD RADV + Intel ANV + llvmpipe; loads the runtime-injected NVIDIA proprietary ICD after the libxext6/libegl1 dependency fixes).' \
       org.opencontainers.image.vendor='NereidAI' \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${GIT_SHA}" \
@@ -120,16 +120,16 @@ LABEL license='SPDX-License-Identifier: Apache-2.0' \
 # The host kernel driver (amdgpu/i915/xe) and /dev/dri device nodes are not
 # shipped in the image and must be provided at run time.
 #
-# libxext6 is NOT needed by the Mesa ICDs: their X11/XCB closure (libx11-6,
-# libxcb1, ...) is resolved automatically from the packages above. It exists
-# solely for the proprietary NVIDIA Vulkan ICD that the NVIDIA container
-# runtime injects at run time: /etc/vulkan/icd.d/nvidia_icd.json points at
-# libGLX_nvidia.so.0, whose ELF NEEDED list contains libXext.so.6. When that
-# library is absent the Vulkan loader dlopen fails with "libXext.so.6: cannot
-# open shared object file", logs "Failed loading library associated with ICD
-# JSON ... Ignoring this JSON" and vulkaninfo/ggml see only llvmpipe. Only
-# libxext6 is added: on Ubuntu 26.04 it provides libXext.so.6 and its only
-# non-libc dependency is libx11-6 (already present in this layer's closure).
+# libxext6 and libegl1 are NOT needed by the Mesa ICDs themselves; they exist
+# for the proprietary NVIDIA Vulkan/GLX ICD that the NVIDIA container runtime
+# injects at run time. /etc/vulkan/icd.d/nvidia_icd.json points at
+# libGLX_nvidia.so.0, whose ELF NEEDED list contains libXext.so.6. After that
+# dlopen dependency is satisfied, the NVIDIA ICD bootstrap can still fail with
+# "Could not get 'vkCreateInstance' via 'vk_icdGetInstanceProcAddr'" when the
+# GLVND/EGL runtime closure is incomplete; libegl1 supplies the vendor-neutral
+# EGL/GLVND entry points used during ICD initialization. The exact two-package
+# requirement (libxext6 + libegl1) is documented by NVIDIA container toolkit
+# issue #1472 and was reproduced on this cluster's RTX 3060 / driver 620.73.04.
 # No NVIDIA apt repository, driver package or ICD JSON is baked into the
 # image; the host driver and the nvidia runtime class inject those at run
 # time, so this stays a vendor-neutral image.
@@ -137,7 +137,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates libgomp1 \
         libvulkan1 vulkan-tools mesa-vulkan-drivers \
-        libxext6 \
+        libxext6 libegl1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /opt/rpc/ /opt/rpc/
@@ -152,9 +152,10 @@ ENV LD_LIBRARY_PATH=/opt/rpc
 # unresolved NEEDED library. Every image-owned Vulkan loader and Mesa ICD
 # dependency is installed in this runtime stage, so no image-binary
 # host-driver exception list is needed. The runtime-injected NVIDIA ICD is
-# not present at build time and cannot be ldd-checked here; its one
-# image-side NEEDED gap (libXext.so.6) is covered by the libxext6 install
-# above and verified on the GPU node after injection. `ggml-rpc-server
+# not present at build time and cannot be fully initialized here; its known
+# image-side closure gaps (libXext.so.6 and the GLVND/EGL bootstrap stack)
+# are covered by the libxext6/libegl1 installs above and verified on the GPU
+# node after injection. `ggml-rpc-server
 # --help` exits during argument parsing after backend registration, so it
 # works without a GPU. Finally
 # `vulkaninfo --summary` enumerates at least the llvmpipe ICD on a GPU-free
