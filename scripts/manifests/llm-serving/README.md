@@ -155,6 +155,40 @@ record at `<profile-name>.llm-serving.svc.cluster.local:50052` and NF scales
 that exact Deployment through the same zero-to-one lease lifecycle. Do not
 rename a profile after a record references it.
 
+### Apply and verify the profile pool
+
+`rpc-worker-profiles.yaml` contains **no editable placeholders**: it schedules
+purely through the operator-managed `nereidai.io/gpu-vendor` node labels
+described above, so it can be applied verbatim. The `<amd-node>`-style tokens
+in this file belong only to the registration JSON below, never to the
+manifest.
+
+```bash
+# 1. The only hard prerequisite: the three vendor labels must exist.
+kubectl get nodes -L nereidai.io/gpu-vendor
+
+# 2. Server-side validation before anything is created.
+kubectl apply -f rpc-worker-profiles.yaml --dry-run=server
+
+# 3. Apply. All six Deployments stay at replicas: 0, so nothing starts.
+kubectl apply -f rpc-worker-profiles.yaml
+
+# 4. Six Deployments (replicas 0) and six Services must appear.
+kubectl -n llm-serving get deploy,svc -l app=llm-rpc-profile
+
+# 5. Selector isolation: profile and legacy selectors must never overlap.
+kubectl -n llm-serving get deploy rpc-xpu \
+  -o jsonpath='{.spec.selector.matchLabels}{"\n"}'
+# legacy:  app=llm-rpc-agent, vendor=intel
+kubectl -n llm-serving get deploy rpc-xpu-vulkan \
+  -o jsonpath='{.spec.selector.matchLabels}{"\n"}'
+# profile: app=llm-rpc-profile, rpc.nereidai.io/profile=rpc-xpu-vulkan
+```
+
+If step 1 returns no node with a given vendor label, the matching Deployments
+are created but stay Pending forever; label the node first with
+`kubectl label node <node> nereidai.io/gpu-vendor=<vendor> --overwrite`.
+
 Migration and coexistence rules:
 
 - The file is additive: it does not modify or adopt the legacy
@@ -304,6 +338,26 @@ acquire it. Device enumeration does not exercise rocBLAS GEMM kernels; for an
 AMD image change also run a short real model/prompt smoke test and confirm the
 Worker log contains no `rocBLAS error` / segfault.
 
+### Gate a profile instead of a legacy pool
+
+Substitute a profile Deployment name for the legacy one. A profile that fails
+readiness stays `Available: False`, which is the signal that the device gate
+failed rather than that the port is closed:
+
+```bash
+kubectl -n llm-serving scale deploy/rpc-xpu-vulkan --replicas=1
+kubectl -n llm-serving wait --for=condition=Available deploy/rpc-xpu-vulkan --timeout=300s
+kubectl -n llm-serving exec deploy/rpc-xpu-vulkan -- \
+  /opt/rpc/llama-cli --list-devices
+# Expect a Vulkan0: line for the Vulkan profiles, ROCm0:/CUDA0:/SYCL0: for the
+# native ones. On failure read the probe output, then always return to zero:
+kubectl -n llm-serving scale deploy/rpc-xpu-vulkan --replicas=0
+```
+
+Never leave a profile at one replica after a manual gate unless it is serving
+an NF lease: `RpcWorkerClient.scale_up` refuses a pre-existing external replica
+precisely to avoid stealing an unowned Worker.
+
 ## End-to-end smoke test
 
 Mount the existing `llm-large-models` PVC in a temporary predictor Pod and run
@@ -340,6 +394,42 @@ Worker to the NF-owned stopped baseline:
 ```bash
 kubectl -n llm-serving scale deploy/rpc-rtx3060 --replicas=0
 ```
+
+For a profile, replace both the Deployment name and the `--rpc` host with the
+profile coordinates:
+
+```bash
+kubectl -n llm-serving scale deploy/rpc-rtx3060-cuda --replicas=1
+kubectl -n llm-serving wait --for=condition=Available deploy/rpc-rtx3060-cuda --timeout=300s
+# ...same predictor pod, but:
+#   --rpc rpc-rtx3060-cuda.llm-serving.svc.cluster.local:50052
+kubectl -n llm-serving scale deploy/rpc-rtx3060-cuda --replicas=0
+```
+
+A profile that starts but produces no `[set_tensor]` log lines is serving from
+the CPU backend: the device gate passed but the tensors never crossed RPC.
+
+## Verify through NereidForge
+
+Manual `kubectl` checks prove the Worker works. They do not prove that the
+deploy contract enforces the user's backend choice. After registering the
+profiles, run these from the UI or the API:
+
+1. Deploy a GGUF model with `rpc_backend=vulkan` and `rpc_selection=auto`. A
+   cluster with no free matching profile must return **400**, never silently
+   pick a different backend.
+2. After a successful deploy, `GET /system/compute-resources` must report the
+   bound profile as `backend_state=matched` and `in_use=true`; its paired
+   sibling on the same `device_group` must be `available=false` with
+   `device_group_leased_by` set to the bound endpoint.
+3. Force a mismatch (for example `rpc_backend=cuda` against
+   `rpc-xpu-sycl`) and expect **400** with a message naming both backends.
+4. Deploy in `selected` or `manual` mode against a legacy directory entry still
+   declared `backend=unknown`. Expect the deployment to succeed with warning
+   `rpc_backend_legacy_directory_unverified`, not a 400. `auto` mode excludes
+   `unknown` entries entirely, so it can never produce this warning.
+5. Undeploy, then confirm the profile Deployment is back at `replicas: 0` and
+   its lease row is gone, so the device group is free for the next request.
 
 ## Validated baselines
 
