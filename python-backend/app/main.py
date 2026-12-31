@@ -78,6 +78,7 @@ async def _startup_check():
     # create_all never alters existing tables; lightweight additive migrations
     # for already-deployed DBs are applied here (idempotent).
     _ensure_columns(engine)
+    _ensure_rpc_worker_device_groups(engine)
     _relax_job_timestamp_constraints(engine)
     _relax_dataset_version_constraints(engine)
 
@@ -240,6 +241,55 @@ def _ensure_columns(engine) -> None:
                 "UPDATE base_models SET status = 'original' "
                 "WHERE source = 's3-reconcile' AND status = 'develop'"
             ))
+
+
+def _ensure_rpc_worker_device_groups(engine) -> None:
+    """Upgrade existing RPC lease rows with backend Profile identity.
+
+    New databases get the columns and unique constraint from ``Base.metadata``.
+    Existing databases created by migration 003 need an additive, idempotent
+    upgrade before the new ORM entity is queried. Historical leases use their
+    endpoint as the device group, preserving one-endpoint exclusivity. The
+    unique index is valid on both PostgreSQL and SQLite. This expand-only
+    phase leaves the column nullable so a rolling API update cannot break
+    inserts from an old replica; current code always supplies a value.
+    """
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(engine)
+    if "rpc_worker_leases" not in set(inspector.get_table_names()):
+        return
+    present = {
+        column["name"]
+        for column in inspector.get_columns("rpc_worker_leases")
+    }
+    with engine.begin() as conn:
+        if "vendor" not in present:
+            conn.execute(text(
+                "ALTER TABLE rpc_worker_leases "
+                "ADD COLUMN vendor VARCHAR NOT NULL DEFAULT 'unknown'"
+            ))
+            log.info("applied lightweight migration: rpc_worker_leases.vendor added")
+        if "backend" not in present:
+            conn.execute(text(
+                "ALTER TABLE rpc_worker_leases "
+                "ADD COLUMN backend VARCHAR NOT NULL DEFAULT 'unknown'"
+            ))
+            log.info("applied lightweight migration: rpc_worker_leases.backend added")
+        if "device_group" not in present:
+            conn.execute(text(
+                "ALTER TABLE rpc_worker_leases ADD COLUMN device_group VARCHAR"
+            ))
+            log.info("applied lightweight migration: rpc_worker_leases.device_group added")
+        conn.execute(text(
+            "UPDATE rpc_worker_leases SET device_group = endpoint "
+            "WHERE device_group IS NULL OR device_group = ''"
+        ))
+        conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS "
+            "uq_rpc_worker_lease_device_group "
+            "ON rpc_worker_leases (device_group)"
+        ))
 
 
 @app.exception_handler(Exception)

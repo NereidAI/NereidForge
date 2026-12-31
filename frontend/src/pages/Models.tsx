@@ -724,6 +724,9 @@ const Models: React.FC = () => {
       setComputeResources(res.data.resources ?? []);
       setRpcWorkers(workers);
       deployForm.setFieldValue('rpc_selection', defaultRpcSelectionForWorkers(workers));
+      // resetFields already clears the store; clear the version-specific
+      // backend filter explicitly so a remounted dialog never inherits it.
+      deployForm.setFieldValue('rpc_backend', undefined);
     } catch {
       setComputeResources([]);
       setRpcWorkers([]);

@@ -122,6 +122,8 @@ const Deployments: React.FC = () => {
       rpc_servers: [],
       rpc_selection: defaultRpcSelectionForWorkers(rpcWorkers),
       rpc_worker_nodes: [],
+      // The backend filter is version-specific; never carry it across versions.
+      rpc_backend: undefined,
     });
   };
 
@@ -378,6 +380,7 @@ const Deployments: React.FC = () => {
                 rpc_servers: [],
                 rpc_selection: defaultRpcSelectionForWorkers(rpcWorkers),
                 rpc_worker_nodes: [],
+                rpc_backend: undefined,
               })}
             />
           </Form.Item>

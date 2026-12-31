@@ -208,12 +208,26 @@ class RpcWorkerLease(Base):
             "deployment_namespace", "deployment_name",
             name="uq_rpc_worker_lease_deployment",
         ),
+        UniqueConstraint(
+            "device_group",
+            name="uq_rpc_worker_lease_device_group",
+        ),
         Index("idx_rpc_worker_leases_owner", "owner_task_id"),
     )
     endpoint: Mapped[str] = mapped_column(String, primary_key=True)
     deployment_namespace: Mapped[str] = mapped_column(String, nullable=False)
     deployment_name: Mapped[str] = mapped_column(String, nullable=False)
     service_name: Mapped[str] = mapped_column(String, nullable=False)
+    # Administrator-declared profile identity snapshotted at reservation time.
+    # device_group is the exclusivity key for alternative backend Profiles on
+    # one physical GPU; it falls back to endpoint for legacy directory entries.
+    vendor: Mapped[str] = mapped_column(
+        String, nullable=False, default="unknown", server_default=text("'unknown'"),
+    )
+    backend: Mapped[str] = mapped_column(
+        String, nullable=False, default="unknown", server_default=text("'unknown'"),
+    )
+    device_group: Mapped[str | None] = mapped_column(String, nullable=True)
     owner_task_id: Mapped[str] = mapped_column(String, nullable=False)
     tenant_id: Mapped[str] = mapped_column(String, nullable=False)
     model_id: Mapped[str] = mapped_column(String, nullable=False)

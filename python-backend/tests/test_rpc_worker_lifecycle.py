@@ -45,6 +45,7 @@ _BINDING = {
     "deployment_namespace": "llm-serving",
     "deployment_name": "rpc-a",
     "service": "rpc-a",
+    "backend": "vulkan",
 }
 
 
@@ -185,6 +186,61 @@ def test_reservation_is_exclusive_and_fenced_after_release(db) -> None:
     assert new_lease.owner_task_id == "task-new"
     assert new_lease.state == LEASE_RESERVED
     assert new_lease.last_error == ""
+
+
+def test_device_group_lease_excludes_alternative_backend_profile(db) -> None:
+    """Vulkan and native Profiles for one physical GPU cannot lease together."""
+    vulkan_endpoint = "rpc-xpu-vulkan.llm-serving.svc.cluster.local:50052"
+    sycl_endpoint = "rpc-xpu-sycl.llm-serving.svc.cluster.local:50052"
+    vulkan_binding = {
+        "deployment_namespace": "llm-serving",
+        "deployment_name": "rpc-xpu-vulkan",
+        "service": "rpc-xpu-vulkan",
+        "vendor": "intel",
+        "backend": "vulkan",
+        "device_group": "ultra9/arc-b580-0",
+    }
+    sycl_binding = {
+        "deployment_namespace": "llm-serving",
+        "deployment_name": "rpc-xpu-sycl",
+        "service": "rpc-xpu-sycl",
+        "vendor": "intel",
+        "backend": "sycl",
+        "device_group": "ultra9/arc-b580-0",
+    }
+
+    RpcWorkerLeaseService(db).reserve(
+        task_id="task-vulkan",
+        tenant_id="default",
+        model_id="model-1",
+        model_version="v1",
+        isvc_namespace="nereidforge",
+        isvc_name="model-1-v1",
+        endpoints=[vulkan_endpoint],
+        bindings={vulkan_endpoint: vulkan_binding},
+    )
+    db.commit()
+
+    with pytest.raises(RpcWorkerBusy, match="device group|already in use"):
+        RpcWorkerLeaseService(db).reserve(
+            task_id="task-sycl",
+            tenant_id="default",
+            model_id="model-2",
+            model_version="v1",
+            isvc_namespace="nereidforge",
+            isvc_name="model-2-v1",
+            endpoints=[sycl_endpoint],
+            bindings={sycl_endpoint: sycl_binding},
+        )
+
+    service = RpcWorkerLeaseService(db)
+    assert service.choose_free_endpoint(
+        [sycl_endpoint], {sycl_endpoint: sycl_binding},
+    ) == ""
+    assert service.choose_free_endpoint(
+        [vulkan_endpoint, sycl_endpoint],
+        {vulkan_endpoint: vulkan_binding, sycl_endpoint: sycl_binding},
+    ) == ""
 
 
 def test_failed_task_keeps_worker_while_predictor_or_api_is_uncertain(
@@ -611,6 +667,7 @@ def _invoke_deploy(svc: SimpleNamespace):
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
+        rpc_backend="vulkan",
         rpc_servers=[_ENDPOINT],
     )
     return asyncio.run(deploy_model_version(
@@ -641,6 +698,7 @@ def test_deploy_and_undeploy_reject_conflicting_tenant_header(db) -> None:
     payload = {
         "runtime_type": "kserve-llama-cpp-rpc",
         "gpu": "cpu",
+        "rpc_backend": "vulkan",
         "rpc_servers": [_ENDPOINT],
     }
 
@@ -670,6 +728,7 @@ def test_preexisting_predictor_check_uses_authenticated_tenant_namespace(
     payload = {
         "runtime_type": "kserve-llama-cpp-rpc",
         "gpu": "cpu",
+        "rpc_backend": "vulkan",
         "rpc_servers": [_ENDPOINT],
     }
 
@@ -712,6 +771,7 @@ def test_auto_selection_chooses_free_managed_worker_and_enqueues(
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
+        rpc_backend="vulkan",
         rpc_selection="auto",
     )
 
@@ -729,6 +789,124 @@ def test_auto_selection_chooses_free_managed_worker_and_enqueues(
     assert lease.owner_task_id == response["task_id"]
 
 
+def test_auto_selection_filters_by_explicit_rpc_backend(
+    db, monkeypatch,
+) -> None:
+    """Auto mode resolves only the user-selected backend Profile."""
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    vulkan_endpoint = "rpc-xpu-vulkan.llm-serving.svc.cluster.local:50052"
+    sycl_endpoint = "rpc-xpu-sycl.llm-serving.svc.cluster.local:50052"
+    profile_fields = {
+        "deployment_namespace": "llm-serving",
+        "node": "ultra9",
+        "vendor": "intel",
+        "device_group": "ultra9/arc-b580-0",
+    }
+    svc = _deploy_service_ok(db, [
+        {
+            "endpoint": sycl_endpoint,
+            **profile_fields,
+            "deployment_name": "rpc-xpu-sycl",
+            "service": "rpc-xpu-sycl",
+            "backend": "sycl",
+        },
+        {
+            "endpoint": vulkan_endpoint,
+            **profile_fields,
+            "deployment_name": "rpc-xpu-vulkan",
+            "service": "rpc-xpu-vulkan",
+            "backend": "vulkan",
+        },
+    ])
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc",
+        gpu="cpu",
+        rpc_selection="auto",
+        rpc_backend="vulkan",
+    )
+
+    response = asyncio.run(deploy_model_version(
+        "demo", "v1", request, SimpleNamespace(headers={}), svc,
+        tenant_scope="default",
+    ))
+
+    task = db.get(AsyncTask, response["task_id"])
+    assert task is not None
+    assert task.params["rpc_servers"] == [vulkan_endpoint]
+    assert task.params["rpc_backend"] == "vulkan"
+    lease = db.get(RpcWorkerLease, vulkan_endpoint)
+    assert lease is not None
+    assert lease.backend == "vulkan"
+    assert lease.device_group == "ultra9/arc-b580-0"
+
+
+def test_rpc_backend_filter_without_matching_profile_is_rejected(
+    db, monkeypatch,
+) -> None:
+    """NF never silently falls back to another backend when a filter is set."""
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    svc = _deploy_service_ok(db, [{
+        "endpoint": _ENDPOINT,
+        **_BINDING,
+        "node": "ultra9",
+        "vendor": "intel",
+        "backend": "vulkan",
+        "device_group": "gpu-0",
+    }])
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc",
+        gpu="cpu",
+        rpc_selection="auto",
+        rpc_backend="cuda",
+    )
+
+    with pytest.raises(Exception) as excinfo:
+        asyncio.run(deploy_model_version(
+            "demo", "v1", request, SimpleNamespace(headers={}), svc,
+            tenant_scope="default",
+        ))
+    assert getattr(excinfo.value, "status_code", None) == 400
+    assert "rpc_backend" in str(getattr(excinfo.value, "detail", excinfo.value))
+    assert db.scalar(select(AsyncTask).where(AsyncTask.type == "model_deploy")) is None
+
+
+def test_selected_mode_rejects_backend_mismatch(db, monkeypatch) -> None:
+    """An explicit backend filter cannot authorize a differently labeled Profile."""
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    svc = _deploy_service_ok(db, [{
+        "endpoint": _ENDPOINT,
+        **_BINDING,
+        "node": "amd-9060xt",
+        "vendor": "amd",
+        "backend": "vulkan",
+        "device_group": "gpu-0",
+    }])
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc",
+        gpu="cpu",
+        rpc_selection="selected",
+        rpc_backend="hip",
+        rpc_servers=[_ENDPOINT],
+    )
+
+    with pytest.raises(Exception) as excinfo:
+        asyncio.run(deploy_model_version(
+            "demo", "v1", request, SimpleNamespace(headers={}), svc,
+            tenant_scope="default",
+        ))
+    assert "backend" in str(getattr(excinfo.value, "detail", excinfo.value))
+    assert db.scalar(select(AsyncTask).where(AsyncTask.type == "model_deploy")) is None
+
+
 def test_selected_mode_leases_multiple_managed_workers_on_distinct_nodes(
     db, monkeypatch,
 ) -> None:
@@ -737,6 +915,7 @@ def test_selected_mode_leases_multiple_managed_workers_on_distinct_nodes(
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-b",
         "service": "rpc-b",
+        "backend": "vulkan",
     }
     monkeypatch.setattr(
         "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
@@ -749,6 +928,7 @@ def test_selected_mode_leases_multiple_managed_workers_on_distinct_nodes(
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
+        rpc_backend="vulkan",
         rpc_selection="selected",
         rpc_servers=[_ENDPOINT, _OTHER_ENDPOINT],
     )
@@ -776,6 +956,7 @@ def test_selected_mode_rejects_invalid_managed_selection_before_enqueue(
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-b",
         "service": "rpc-b",
+        "backend": "vulkan",
     }
     monkeypatch.setattr(
         "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
@@ -786,6 +967,7 @@ def test_selected_mode_rejects_invalid_managed_selection_before_enqueue(
             [{"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"}],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_backend="vulkan",
                 rpc_selection="selected", rpc_servers=["external.lan:50052"],
             ),
             "unmanaged",
@@ -794,6 +976,7 @@ def test_selected_mode_rejects_invalid_managed_selection_before_enqueue(
             [{"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"}],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_backend="vulkan",
                 rpc_selection="selected", rpc_servers=[_ENDPOINT],
                 rpc_worker_nodes=["amd-9060xt"],
             ),
@@ -803,6 +986,7 @@ def test_selected_mode_rejects_invalid_managed_selection_before_enqueue(
             [{"endpoint": _ENDPOINT, **_BINDING}],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_backend="vulkan",
                 rpc_selection="selected", rpc_servers=[_ENDPOINT],
             ),
             "node metadata",
@@ -814,6 +998,7 @@ def test_selected_mode_rejects_invalid_managed_selection_before_enqueue(
             ],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_backend="vulkan",
                 rpc_selection="selected",
                 rpc_servers=[_ENDPOINT, _OTHER_ENDPOINT],
             ),
@@ -844,6 +1029,7 @@ def test_selected_mode_rejects_disabled_namespace_and_busy_worker(
     }])
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+        rpc_backend="vulkan",
         rpc_selection="selected", rpc_servers=[_ENDPOINT],
     )
     with pytest.raises(Exception) as excinfo:
@@ -891,6 +1077,7 @@ def test_auto_selection_leaves_predictor_scheduler_placed_by_default(
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
+        rpc_backend="vulkan",
         rpc_selection="auto",
     )
 
@@ -926,6 +1113,7 @@ def test_auto_selection_colocates_predictor_only_when_requested(
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
+        rpc_backend="vulkan",
         rpc_selection="auto",
         colocate_predictor=True,
     )
@@ -953,12 +1141,14 @@ def test_colocate_predictor_requires_worker_node_and_one_host(db, monkeypatch) -
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-b",
         "service": "rpc-b",
+        "backend": "vulkan",
     }
     for workers, request, message in (
         (
             [{"endpoint": _ENDPOINT, **_BINDING}],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_backend="vulkan",
                 rpc_selection="auto", colocate_predictor=True,
             ),
             "node metadata",
@@ -970,6 +1160,7 @@ def test_colocate_predictor_requires_worker_node_and_one_host(db, monkeypatch) -
             ],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_backend="vulkan",
                 rpc_servers=[_ENDPOINT, _OTHER_ENDPOINT],
                 colocate_predictor=True,
             ),
@@ -979,6 +1170,7 @@ def test_colocate_predictor_requires_worker_node_and_one_host(db, monkeypatch) -
             [{"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"}],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
+                rpc_backend="vulkan",
                 rpc_selection="auto", node="nuc", colocate_predictor=True,
             ),
             "cannot be combined",
@@ -1011,6 +1203,7 @@ def test_gguf_candidate_nodes_are_sorted_deduplicated_and_validated(
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
+        rpc_backend="vulkan",
         rpc_servers=[_ENDPOINT],
         nodes=["nuc", "amd-9060xt", "nuc"],
     )
@@ -1033,6 +1226,7 @@ def test_auto_selection_respects_rpc_worker_nodes_filter(db, monkeypatch) -> Non
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-b",
         "service": "rpc-b",
+        "backend": "vulkan",
     }
     monkeypatch.setattr(
         "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
@@ -1045,6 +1239,7 @@ def test_auto_selection_respects_rpc_worker_nodes_filter(db, monkeypatch) -> Non
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
+        rpc_backend="vulkan",
         rpc_selection="auto",
         rpc_worker_nodes=["nuc"],
     )
@@ -1077,6 +1272,7 @@ def test_explicit_gguf_predictor_node_overrides_worker_metadata(db, monkeypatch)
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
+        rpc_backend="vulkan",
         rpc_servers=[_ENDPOINT],
         node="nuc",
     )
@@ -1098,6 +1294,7 @@ def test_auto_selection_skips_leased_worker_and_picks_next_free(db, monkeypatch)
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-b",
         "service": "rpc-b",
+        "backend": "vulkan",
     }
     _reserve(db, "task-existing")
     monkeypatch.setattr(
@@ -1111,6 +1308,7 @@ def test_auto_selection_skips_leased_worker_and_picks_next_free(db, monkeypatch)
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
+        rpc_backend="vulkan",
         rpc_selection="auto",
     )
 
@@ -1138,6 +1336,7 @@ def test_auto_selection_returns_409_when_all_managed_workers_busy(
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
+        rpc_backend="vulkan",
         rpc_selection="auto",
     )
 
@@ -1164,6 +1363,7 @@ def test_auto_selection_rejects_no_enabled_managed_worker(db, monkeypatch) -> No
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
+        rpc_backend="vulkan",
         rpc_selection="auto",
     )
 
@@ -1414,3 +1614,51 @@ def test_successful_scale_marks_ownership_after_kubernetes_accepts_it() -> None:
     client.wait_for_ready(_cluster_lease(), timeout=1, interval=0)
 
     assert calls == ["scale:1"]
+
+
+def test_scale_up_rejects_live_backend_drift() -> None:
+    """NF refuses to scale a Deployment whose live backend differs from lease."""
+    scale_writes: list[int] = []
+
+    class _DriftedApps:
+        """Serve a stopped SYCL Deployment for a lease declaring Vulkan."""
+
+        @staticmethod
+        def read_namespaced_deployment_scale(*_args, **_kwargs):
+            """Return zero desired replicas before acquisition."""
+            return SimpleNamespace(spec=SimpleNamespace(replicas=0))
+
+        @staticmethod
+        def read_namespaced_deployment(*_args, **_kwargs):
+            """Return SYCL labels/image while the lease expects Vulkan."""
+            container = SimpleNamespace(
+                image="ghcr.io/nereidai/inference-rpc-sycl:0.0.0-dev",
+            )
+            return SimpleNamespace(
+                metadata=SimpleNamespace(labels={"backend": "sycl"}),
+                status=SimpleNamespace(replicas=0),
+                spec=SimpleNamespace(template=SimpleNamespace(
+                    spec=SimpleNamespace(containers=[container]),
+                )),
+            )
+
+        @staticmethod
+        def replace_namespaced_deployment_scale(_name, _namespace, *, body, **_kwargs):
+            """Record any forbidden scale mutation."""
+            scale_writes.append(body.spec.replicas)
+
+    lease = SimpleNamespace(
+        endpoint=_ENDPOINT,
+        deployment_namespace="llm-serving",
+        deployment_name="rpc-xpu-vulkan",
+        service_name="rpc-xpu-vulkan",
+        vendor="intel",
+        backend="vulkan",
+        device_group="ultra9/arc-b580-0",
+    )
+    client = _cluster_client(_DriftedApps())
+
+    with pytest.raises(RpcWorkerClusterError, match="backend drift|declares vulkan"):
+        client.scale_up(lease)
+
+    assert scale_writes == []

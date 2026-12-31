@@ -37,9 +37,19 @@ code; otherwise its pool queries will reference dropped columns.
   foreign-key or data migration dependency on `001`/`002`. The down script drops
   only lease records and never scales or deletes an RPC Deployment; roll back
   the backend first.
+- `004_rpc_worker_device_group.up.sql` adds `vendor`, `backend`, and
+  `device_group` to RPC leases and a unique index on `device_group`.
+  Existing rows backfill `device_group` from their endpoint, preserving the
+  old one-endpoint exclusivity; new side-by-side backend Profiles for one
+  physical GPU must share the same directory `device_group` so the database
+  prevents concurrent leases of both alternatives. Controlled deployments
+  should apply `004` before rolling out backend code; API startup also runs an
+  idempotent lightweight equivalent for existing databases. The matching down
+  script drops only the constraint/index and added metadata columns; it never
+  scales a Worker.
 
 Always back up the database and test the migration in a non-production
-environment first. The `002` and `003` scripts each use one explicit
+environment first. The `002`, `003`, and `004` scripts each use one explicit
 transaction, and each `001` type change is a single atomic PostgreSQL DDL
 statement. Run one script per
 `psql` invocation with `ON_ERROR_STOP=1`; do not continue after an error.

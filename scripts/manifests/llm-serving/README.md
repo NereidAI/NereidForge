@@ -6,18 +6,24 @@ SPDX-License-Identifier: Apache-2.0
 # `llm-serving` RPC Worker pools
 
 This directory contains the administrator-owned Worker pools for the optional
-llama.cpp/GGUF split serving path. Two alternative manifest flavors define the
-**same** Namespace, Deployment/Service names, selectors and Service ports:
+llama.cpp/GGUF split serving path. Two legacy alternative manifest flavors
+define the **same** Namespace, Deployment/Service names, selectors and Service
+ports. A third, additive profile manifest uses independent names and selectors
+for side-by-side backend choices:
 
 | File | Backend images | Use when |
 |---|---|---|
 | `rpc-native-workers.yaml` | `inference-rpc-hip` (AMD), `inference-rpc-cuda` (NVIDIA), `inference-rpc-sycl` (Intel) | Running the vendor-native ggml backends, matching the live pool reviewed on 2026-12-30 |
 | `rpc-vulkan-workers.yaml` | One shared `inference-rpc-vulkan` image for all three vendors | Running the unified Vulkan/RADV/ANV/NVIDIA-Vulkan pool validated on 2026-12-30 |
+| `rpc-worker-profiles.yaml` | One stopped Deployment/Service pair per device/backend Profile | Letting the deploying user explicitly choose Vulkan or the vendor-native backend through separate NF directory records |
 
-Apply exactly **one** flavor to a cluster. The object names and selectors are
-part of the NF Worker-record contract, so switching flavors is an in-place
-rollout of the same Deployments/Services; applying both files at once makes
-their declarative fields fight.
+Apply exactly **one** of the two legacy flavors to a cluster. Their object
+names and selectors are part of the NF Worker-record contract, so switching
+legacy flavors is an in-place rollout of the same Deployments/Services;
+applying both legacy files at once makes their declarative fields fight. The
+profile manifest is optional and additive: its isolated selectors allow it to
+coexist with either legacy file, but a legacy Worker and Profile for the same
+physical GPU must not be scaled to one replica concurrently.
 
 ## Architecture
 
@@ -108,6 +114,165 @@ The Service objects omit `clusterIP`, so applying the manifest preserves an
 existing ClusterIP and DNS binding. Do not delete and recreate these Services
 during an image migration: NereidForge Worker records and deployed predictors
 reference their names and endpoints.
+
+## Side-by-side selectable backend profiles
+
+`rpc-worker-profiles.yaml` adds six independently selectable, stopped
+Deployment/Service pairs that let an operator or NF Worker record choose the
+vendor backend per device without switching the shared legacy flavor file:
+
+| Profile name (Deployment and Service) | Vendor | Backend | Image |
+|---|---|---|---|
+| `rpc-rx9060xt-vulkan` | amd | vulkan | `inference-rpc-vulkan:0.0.0-dev` |
+| `rpc-rx9060xt-hip` | amd | hip | `inference-rpc-hip:0.0.0-dev` |
+| `rpc-rtx3060-vulkan` | nvidia | vulkan | `inference-rpc-vulkan:0.0.0-dev` |
+| `rpc-rtx3060-cuda` | nvidia | cuda | `inference-rpc-cuda:0.0.0-dev` |
+| `rpc-xpu-vulkan` | intel | vulkan | `inference-rpc-vulkan:0.0.0-dev` |
+| `rpc-xpu-sycl` | intel | sycl | `inference-rpc-sycl:0.0.0-dev` |
+
+Each profile copies the node selector, device resource, supplemental GIDs,
+NVIDIA runtime class and device environment, `/dev/dri` mount, probes and
+security context of the matching section in the two legacy manifests. Every
+profile is staged at `replicas: 0` with `strategy: Recreate`; its Service is
+`ClusterIP`, omits `clusterIP`, and exposes the named `rpc` port on
+`50052/TCP`.
+
+**Selector isolation and coexistence.** The legacy pools select
+`app=llm-rpc-agent, vendor=<vendor>`. Profile objects instead carry
+`app: llm-rpc-profile` plus the unique label
+`rpc.nereidai.io/profile: <profile-name>`; each Deployment selector and each
+Service selector is exactly that pair, with no `vendor` key in the selector.
+Profile Pods therefore never match legacy Services, and profile Services never
+select legacy Pods, so `rpc-worker-profiles.yaml` can be applied side by side
+with either legacy manifest:
+
+```bash
+kubectl apply -f rpc-worker-profiles.yaml
+```
+
+The profile names are new, separate NF Worker-record bindings. Point a Worker
+record at `<profile-name>.llm-serving.svc.cluster.local:50052` and NF scales
+that exact Deployment through the same zero-to-one lease lifecycle. Do not
+rename a profile after a record references it.
+
+Migration and coexistence rules:
+
+- The file is additive: it does not modify or adopt the legacy
+  `rpc-rx9060xt`, `rpc-rtx3060`, or `rpc-xpu` Deployments/Services, and the
+  legacy flavor files remain the runtime contract for existing Worker records.
+- A profile and the legacy Deployment for the same physical GPU must not both
+  run `replicas: 1` at the same time: upstream `ggml-rpc-server` handles one
+  client per endpoint and the GPU would be double-scheduled. Keep unused
+  profiles at zero.
+- Profiles use the same operator-managed `nereidai.io/gpu-vendor` node labels
+  and vendor prerequisites documented above; no node hostnames, internal IPs,
+  or site-specific paths are baked into the file.
+- To migrate a Worker record from a legacy name to a profile, update the
+  record's endpoint and deployment name, scale only the selected Deployment,
+  and return the replaced legacy Deployment to zero once it is unbound.
+- Remove the profile pool with
+  `kubectl delete -f rpc-worker-profiles.yaml` only after deleting or
+  migrating every NF Worker record that references a profile Service.
+
+### Register the profiles in NereidForge
+
+Applying the Kubernetes manifest creates Deployments/Services only. NF's
+deploy dialog reads the administrator-maintained `model_rpc_workers`
+directory, so register the six endpoints in **Settings → General → RPC
+Workers** (or the platform `system_config.model_rpc_workers` JSON). Replace
+each `node` placeholder with the real Kubernetes node name from
+`kubectl get nodes`; paired profiles for one card must use the same `node` and
+`device_group`:
+
+```json
+[
+  {
+    "endpoint": "rpc-rx9060xt-vulkan.llm-serving.svc.cluster.local:50052",
+    "label": "AMD RX 9060 XT · Vulkan/RADV",
+    "node": "<amd-node>",
+    "vendor": "amd",
+    "backend": "vulkan",
+    "device_group": "amd-rx9060xt-0",
+    "deployment_namespace": "llm-serving",
+    "deployment_name": "rpc-rx9060xt-vulkan",
+    "service": "rpc-rx9060xt-vulkan"
+  },
+  {
+    "endpoint": "rpc-rx9060xt-hip.llm-serving.svc.cluster.local:50052",
+    "label": "AMD RX 9060 XT · ROCm/HIP",
+    "node": "<amd-node>",
+    "vendor": "amd",
+    "backend": "hip",
+    "device_group": "amd-rx9060xt-0",
+    "deployment_namespace": "llm-serving",
+    "deployment_name": "rpc-rx9060xt-hip",
+    "service": "rpc-rx9060xt-hip"
+  },
+  {
+    "endpoint": "rpc-rtx3060-vulkan.llm-serving.svc.cluster.local:50052",
+    "label": "NVIDIA RTX 3060 · Vulkan",
+    "node": "<nvidia-node>",
+    "vendor": "nvidia",
+    "backend": "vulkan",
+    "device_group": "nvidia-rtx3060-0",
+    "deployment_namespace": "llm-serving",
+    "deployment_name": "rpc-rtx3060-vulkan",
+    "service": "rpc-rtx3060-vulkan"
+  },
+  {
+    "endpoint": "rpc-rtx3060-cuda.llm-serving.svc.cluster.local:50052",
+    "label": "NVIDIA RTX 3060 · CUDA",
+    "node": "<nvidia-node>",
+    "vendor": "nvidia",
+    "backend": "cuda",
+    "device_group": "nvidia-rtx3060-0",
+    "deployment_namespace": "llm-serving",
+    "deployment_name": "rpc-rtx3060-cuda",
+    "service": "rpc-rtx3060-cuda"
+  },
+  {
+    "endpoint": "rpc-xpu-vulkan.llm-serving.svc.cluster.local:50052",
+    "label": "Intel Arc B580 · Vulkan/ANV (recommended for GGUF RPC)",
+    "node": "<intel-node>",
+    "vendor": "intel",
+    "backend": "vulkan",
+    "device_group": "intel-arc-b580-0",
+    "deployment_namespace": "llm-serving",
+    "deployment_name": "rpc-xpu-vulkan",
+    "service": "rpc-xpu-vulkan"
+  },
+  {
+    "endpoint": "rpc-xpu-sycl.llm-serving.svc.cluster.local:50052",
+    "label": "Intel Arc B580 · SYCL (experimental; many quantized GGUFs fail over RPC)",
+    "node": "<intel-node>",
+    "vendor": "intel",
+    "backend": "sycl",
+    "device_group": "intel-arc-b580-0",
+    "deployment_namespace": "llm-serving",
+    "deployment_name": "rpc-xpu-sycl",
+    "service": "rpc-xpu-sycl"
+  }
+]
+```
+
+The backend stores `vendor`, `backend`, and `device_group`; the deploy dialog
+can then filter auto selection or validate an explicit selection by the
+user's chosen `rpc_backend`. The unique device-group lease prevents NF from
+leasing the Vulkan and native alternative for the same physical GPU at the
+same time.
+
+If the legacy `rpc-rx9060xt`, `rpc-rtx3060`, or `rpc-xpu` directory records
+remain during migration, update each legacy record with the same stable
+`device_group` as its replacement Profiles (and set `vendor`/`backend` to the
+legacy Deployment's current live labels/image when known). The device group is
+the exclusion key for **new or renewed leases**; without it, NF preserves the
+historical endpoint-only behavior and cannot infer that two differently named
+records occupy one card. An already-active lease keeps the identity snapshotted
+when it was reserved, so release/undeploy that lease and return its Deployment
+to zero before relying on a directory group edit to exclude a replacement
+Profile. Do not place a legacy Deployment and a profile for the same physical
+GPU under NF lease simultaneously until the legacy record has been removed or
+migrated.
 
 ## Acceptance gate
 

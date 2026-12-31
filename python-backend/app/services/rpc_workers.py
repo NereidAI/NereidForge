@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models.orm import ModelVersion, RpcWorkerLease
@@ -70,12 +70,44 @@ class RpcWorkerLeaseService:
         inserts at commit time, when one transaction loses the database race.
         """
         ordered = sorted({endpoint for endpoint in endpoints if endpoint in bindings})
+        identity_by_endpoint = {
+            endpoint: self._profile_identity(endpoint, bindings[endpoint])
+            for endpoint in ordered
+        }
+        requested_groups = {
+            identity["device_group"] for identity in identity_by_endpoint.values()
+        }
+        if len(requested_groups) != len(ordered):
+            raise RpcWorkerBusy(
+                "",
+                message=(
+                    "one deployment cannot reserve two RPC Worker Profiles from "
+                    "the same physical device group"
+                ),
+            )
         existing = {
             endpoint: self.db.get(RpcWorkerLease, endpoint)
             for endpoint in ordered
         }
+        group_leases = list(self.db.scalars(
+            select(RpcWorkerLease).where(
+                RpcWorkerLease.device_group.in_(requested_groups),
+            )
+        ).all())
+        lease_by_group = {lease.device_group: lease for lease in group_leases}
         for endpoint in ordered:
             lease = existing[endpoint]
+            identity = identity_by_endpoint[endpoint]
+            group_lease = lease_by_group.get(identity["device_group"])
+            if group_lease is not None and group_lease.endpoint != endpoint:
+                raise RpcWorkerBusy(
+                    group_lease.endpoint,
+                    group_lease.owner_task_id,
+                    message=(
+                        f"RPC Worker device group {identity['device_group']} is "
+                        f"already leased by {group_lease.endpoint}"
+                    ),
+                )
             if lease is None:
                 continue
             binding = bindings[endpoint]
@@ -95,11 +127,15 @@ class RpcWorkerLeaseService:
                 leases.append(existing[endpoint])
                 continue
             binding = bindings[endpoint]
+            identity = identity_by_endpoint[endpoint]
             lease = RpcWorkerLease(
                 endpoint=endpoint,
                 deployment_namespace=binding["deployment_namespace"],
                 deployment_name=binding["deployment_name"],
                 service_name=binding["service"],
+                vendor=identity["vendor"],
+                backend=identity["backend"],
+                device_group=identity["device_group"],
                 owner_task_id=task_id,
                 tenant_id=tenant_id,
                 model_id=model_id,
@@ -114,24 +150,57 @@ class RpcWorkerLeaseService:
             leases.append(lease)
         return leases
 
-    def choose_free_endpoint(self, endpoints: list[str]) -> str:
-        """Return the first canonical endpoint without an existing lease row.
+    @staticmethod
+    def _profile_identity(
+        endpoint: str, binding: dict[str, str],
+    ) -> dict[str, str]:
+        """Return lease-snapshotted vendor/backend/device-group coordinates."""
+        return {
+            "vendor": str(binding.get("vendor") or "unknown"),
+            "backend": str(binding.get("backend") or "unknown"),
+            "device_group": str(binding.get("device_group") or endpoint),
+        }
+
+    def choose_free_endpoint(
+        self,
+        endpoints: list[str],
+        bindings: dict[str, dict[str, str]] | None = None,
+    ) -> str:
+        """Return the first endpoint whose endpoint and device group are free.
 
         Automatic selection considers only administrator-configured NF-managed
         Workers whose namespace the operator enabled. Any lease row, including
-        release-pending rows, excludes the endpoint; a concurrent reservation
-        race is resolved by the reservation unique constraints and returns 409.
+        release-pending rows, excludes both the exact endpoint and every
+        alternative Profile sharing its physical device group. A concurrent
+        reservation race is resolved by the reservation unique constraints and
+        returns 409.
         """
         ordered = sorted(set(endpoints))
         if not ordered:
             return ""
-        used = set(self.db.scalars(
-            select(RpcWorkerLease.endpoint).where(
-                RpcWorkerLease.endpoint.in_(ordered),
+        profile_bindings = bindings or {}
+        group_by_endpoint = {
+            endpoint: str(
+                profile_bindings.get(endpoint, {}).get("device_group") or endpoint
+            )
+            for endpoint in ordered
+        }
+        groups = set(group_by_endpoint.values())
+        used_rows = list(self.db.scalars(
+            select(RpcWorkerLease).where(
+                or_(
+                    RpcWorkerLease.endpoint.in_(ordered),
+                    RpcWorkerLease.device_group.in_(groups),
+                )
             )
         ).all())
+        used_endpoints = {lease.endpoint for lease in used_rows}
+        used_groups = {lease.device_group for lease in used_rows}
         for endpoint in ordered:
-            if endpoint not in used:
+            if (
+                endpoint not in used_endpoints
+                and group_by_endpoint[endpoint] not in used_groups
+            ):
                 return endpoint
         return ""
 

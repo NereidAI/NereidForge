@@ -578,8 +578,12 @@ paths:
         nodes and their allocatable extended resources. Node counts are
         not free capacity. If node discovery is unavailable, only CPU is returned.
         rpc_workers is the non-secret administrator-maintained GGUF directory
-        enriched with managed/enabled/in_use/available flags for deploy selection;
-        entries are not probed and must not be treated as live inventory.
+        enriched with managed/enabled/in_use/available flags plus a best-effort
+        live Deployment backend probe for each enabled managed Profile. The probe
+        is advisory only: it never changes Worker state, and a failing or timed-out
+        read degrades that single entry to backend_state=not_checked instead of
+        failing the response. Treat rpc_workers as directory metadata, not as
+        verified GPU/model inventory.
       operationId: listComputeResources
       responses:
         '200':
@@ -2801,6 +2805,24 @@ components:
             in manual/selected modes and for non-GGUF runtimes. Empty considers
             every enabled managed Worker.
           items: { type: string, example: amd-9060xt }
+        rpc_backend:
+          type: string
+          enum: [vulkan, cuda, hip, sycl, cpu]
+          description: >-
+            Explicit GGUF RPC userspace backend chosen by the deploying user and
+            REQUIRED for GGUF/llama.cpp RPC deployments (400 when missing or
+            'unknown'): NF never infers or silently falls back to another
+            backend. In auto mode NF selects only an enabled managed Profile
+            whose administrator-declared backend matches, returning 400 when no
+            such Profile is free. In selected and manual modes every managed
+            endpoint whose declared backend is known must match, otherwise 400.
+            Legacy managed directory entries declared as backend=unknown accept
+            the explicit token as a per-deployment assertion, are not rejected,
+            and return warning `rpc_backend_legacy_directory_unverified`; they
+            stay outside live drift verification until an administrator declares
+            their backend. Unmanaged manual endpoints record the value as a user
+            declaration only. Rejected with 400 for non-GGUF runtimes.
+          example: vulkan
         domain:
           type: string
           description: >-
@@ -2830,11 +2852,15 @@ components:
           type: array
           description: >-
             Stable non-fatal warning codes. `vllm_vram_fit_not_verified` means
-            acceptance does not prove VRAM/model fit; clients should localize
-            known codes and display unknown codes for forward compatibility.
+            acceptance does not prove VRAM/model fit.
+            `rpc_backend_legacy_directory_unverified` means a selected managed
+            Worker directory entry still declares backend=unknown, so the
+            explicit rpc_backend was recorded as a deployment assertion without
+            live drift verification. Clients should localize known codes and
+            display unknown codes for forward compatibility.
           items:
             type: string
-            enum: [vllm_vram_fit_not_verified]
+            enum: [vllm_vram_fit_not_verified, rpc_backend_legacy_directory_unverified]
         message: { type: string, example: deployment started }
 
     VersionUndeployResponse:
@@ -3064,6 +3090,28 @@ components:
           default: ''
           description: Optional descriptive node name; NF does not infer endpoint topology
           example: amd-9060xt
+        vendor:
+          type: string
+          enum: [nvidia, amd, intel, cpu, unknown]
+          default: unknown
+          description: Administrator-declared silicon family behind this endpoint
+          example: amd
+        backend:
+          type: string
+          enum: [vulkan, cuda, hip, sycl, cpu, unknown]
+          default: unknown
+          description: Administrator-declared ggml RPC userspace backend baked into this Worker image
+          example: vulkan
+        device_group:
+          type: string
+          maxLength: 128
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$'
+          description: >-
+            Stable physical-GPU identity shared by alternative backend Profiles
+            for the same card. Leases are exclusive per device_group, preventing
+            Vulkan and native Profiles for one GPU from running concurrently.
+            Defaults to the endpoint when omitted, preserving legacy behavior.
+          example: amd-rx9060xt-0
         deployment_namespace:
           type: string
           maxLength: 63
@@ -3119,10 +3167,25 @@ components:
         Administrator RPC directory entry enriched with live deploy-selector
         availability. managed/enabled/in_use/available are computed by the
         compute-resources response and are never accepted by settings writes.
+        backend_state and the live_* fields come from a best-effort read-only
+        probe of the bound Deployment and must not be treated as authoritative;
+        NF re-verifies drift fail-closed before scaling a Profile.
       allOf:
         - $ref: '#/components/schemas/RpcWorkerDirectoryEntry'
         - type: object
-          required: [managed, enabled, in_use, available]
+          required:
+            - managed
+            - enabled
+            - in_use
+            - device_group_in_use
+            - device_group_leased_by
+            - available
+            - backend_state
+            - live_backend
+            - live_backend_label
+            - live_backend_image
+            - backend_drift
+            - drift_message
           properties:
             managed:
               type: boolean
@@ -3132,10 +3195,49 @@ components:
               description: True when the managed Deployment namespace is allowed by serving.rpc_worker_namespaces
             in_use:
               type: boolean
-              description: True when an exclusive rpc_worker_leases row exists for this endpoint
+              description: True when an exclusive rpc_worker_leases row exists for this exact endpoint
+            device_group_in_use:
+              type: boolean
+              description: True when any leased Profile shares this entry's physical device_group
+            device_group_leased_by:
+              type: string
+              description: Endpoint owning the conflicting device-group lease; empty when the group is free or leased by this same endpoint
             available:
               type: boolean
-              description: True when the Worker is managed, enabled, and not currently leased
+              description: True when the Worker is managed, enabled, and neither its endpoint nor device group is currently leased
+            backend_state:
+              type: string
+              enum: [unmanaged, not_checked, legacy, matched, drifted, unknown]
+              description: >-
+                Best-effort live Deployment backend verification state. Drift
+                visibility does not replace the authoritative fail-closed check
+                performed immediately before NF scales a selected Profile.
+            live_backend:
+              type: string
+              description: >-
+                Effective live backend reported by the probe: the Deployment
+                backend label when present, otherwise the image marker.
+                Empty when neither signal is available.
+            live_backend_label:
+              type: string
+              description: >-
+                Value of the live Deployment metadata.labels.backend label;
+                empty when absent.
+            live_backend_image:
+              type: string
+              description: Backend inferred from the live inference-rpc-<backend> image coordinate; empty when unrecognized
+            backend_drift:
+              type: boolean
+              description: True when the live Deployment label/image contradicts the directory backend
+            drift_message:
+              type: string
+              description: >-
+                Human-readable English explanation of the drift or of why the
+                live state could not be verified. Non-empty for drifted and
+                unknown states (including a disabled serving.rpc_worker_namespaces
+                entry, a failed probe, and a deadline-exceeded probe); empty for
+                compatible matches, unmanaged entries, and legacy entries whose
+                directory backend is undeclared.
 
     ModelNfsRootAdmin:
       type: object

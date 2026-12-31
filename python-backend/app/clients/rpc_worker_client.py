@@ -12,6 +12,7 @@ readiness, not GPU health, protocol compatibility, VRAM capacity, or model fit.
 """
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from typing import Any, Optional
@@ -23,6 +24,63 @@ from app.clients.k8s import _load_kube_config_once
 from app.services.rpc_workers import RpcWorkerLease
 
 _K8S_REQUEST_TIMEOUT_SECONDS = 30
+_RPC_BACKEND_MARKERS = ("vulkan", "cuda", "hip", "sycl", "cpu")
+
+
+def deployment_profile_backend(deployment: Any) -> tuple[str, str]:
+    """Return the live Deployment's declared label and image backend.
+
+    The first value is the Deployment-level ``metadata.labels.backend`` token
+    (the profile manifests set the same label on the Pod template too); the
+    second is inferred from the public ``inference-rpc-<backend>`` image
+    coordinate. Empty strings mean that signal is absent or uses an unexpected
+    coordinate.
+    """
+    metadata = getattr(deployment, "metadata", None)
+    labels = getattr(metadata, "labels", None) or {}
+    label_backend = str(labels.get("backend", "") or "").strip().lower()
+    image_backend = ""
+    pod_spec = getattr(getattr(deployment, "spec", None), "template", None)
+    pod_spec = getattr(pod_spec, "spec", None)
+    for container in getattr(pod_spec, "containers", None) or []:
+        image = str(getattr(container, "image", "") or "").lower()
+        for candidate in _RPC_BACKEND_MARKERS:
+            if f"inference-rpc-{candidate}" in image:
+                image_backend = candidate
+                break
+        if image_backend:
+            break
+    return label_backend, image_backend
+
+
+def profile_backend_drift_reason(expected: str, deployment: Any) -> str:
+    """Return a fail-closed drift explanation, or an empty string when compatible.
+
+    A known lease backend must agree with every present live signal. A missing
+    label is tolerated when the image coordinate proves the backend; a missing
+    image marker is tolerated when the template label proves it. Contradictory
+    label/image values are drift because NF must never silently scale a mutated
+    Worker flavor. Leases carrying ``unknown`` retain legacy behavior.
+    """
+    wanted = str(expected or "unknown").strip().lower()
+    if wanted == "unknown":
+        return ""
+    label_backend, image_backend = deployment_profile_backend(deployment)
+    contradictions: list[str] = []
+    if label_backend and label_backend != wanted:
+        contradictions.append(f"label={label_backend!r}")
+    if image_backend and image_backend != wanted:
+        contradictions.append(f"image backend={image_backend!r}")
+    if contradictions:
+        return (
+            f"lease declares {wanted!r}, live " + ", ".join(contradictions)
+        )
+    if label_backend == wanted or image_backend == wanted:
+        return ""
+    return (
+        f"lease declares {wanted!r}, live label={label_backend or '<missing>'!r}, "
+        f"image backend={image_backend or '<unknown>'!r}"
+    )
 
 
 class RpcWorkerClusterError(RuntimeError):
@@ -36,17 +94,19 @@ class RpcWorkerClient:
         """Initialize an unloaded client so non-cluster tests need no config."""
         self._loaded = False
         self._available = False
+        self._load_lock = threading.Lock()
         self._apps: Any = None
         self._core: Any = None
 
     @property
     def available(self) -> bool:
         """Load Kubernetes credentials and the Apps API on first use."""
-        if not _load_kube_config_once(self):
-            return False
-        if self._apps is None:
-            self._apps = k8s_client.AppsV1Api()
-        return True
+        with self._load_lock:
+            if not _load_kube_config_once(self):
+                return False
+            if self._apps is None:
+                self._apps = k8s_client.AppsV1Api()
+            return True
 
     def scale_up(
         self,
@@ -80,6 +140,7 @@ class RpcWorkerClient:
                 f"RPC Worker Deployment {namespace}/{name} still has {running} "
                 "current replicas; NF waits for an existing Worker to terminate"
             )
+        self._verify_profile_backend(lease, deployment)
         if cancel_check is not None:
             cancel_check()
         scale.spec.replicas = 1
@@ -184,6 +245,76 @@ class RpcWorkerClient:
                 f"and has {desired} desired replicas; leaving it untouched"
             )
         self._wait_for_zero_replicas(lease, timeout=timeout, interval=interval)
+
+    def inspect_profile_backend(
+        self,
+        namespace: str,
+        name: str,
+        expected: str,
+    ) -> dict[str, Any]:
+        """Read live profile identity for compute-resource drift visibility.
+
+        This read-only probe never mutates the Deployment. Cluster/API failures
+        are normalized to ``unknown`` so the selector can show a warning while
+        the authoritative pre-scale check still fails closed.
+        """
+        wanted = str(expected or "unknown").strip().lower()
+        result: dict[str, Any] = {
+            "backend_state": "not_checked",
+            "live_backend": "",
+            "live_backend_label": "",
+            "live_backend_image": "",
+            "backend_drift": False,
+            "drift_message": "",
+        }
+        if wanted == "unknown":
+            result["backend_state"] = "legacy"
+            return result
+        if not self.available or self._apps is None:
+            result.update({
+                "backend_state": "unknown",
+                "drift_message": "Kubernetes API is unavailable for live backend verification",
+            })
+            return result
+        try:
+            deployment = self._read_deployment(namespace, name)
+        except RpcWorkerClusterError as exc:
+            result.update({
+                "backend_state": "unknown",
+                "drift_message": str(exc),
+            })
+            return result
+        label_backend, image_backend = deployment_profile_backend(deployment)
+        live_backend = label_backend or image_backend
+        reason = profile_backend_drift_reason(wanted, deployment)
+        result.update({
+            "live_backend": live_backend,
+            "live_backend_label": label_backend,
+            "live_backend_image": image_backend,
+            "backend_drift": bool(reason),
+            "drift_message": reason,
+            "backend_state": "drifted" if reason else "matched",
+        })
+        return result
+
+    def _verify_profile_backend(self, lease: RpcWorkerLease, deployment: Any) -> None:
+        """Fail closed when the live Worker template is not the leased backend.
+
+        NF never patches the template, so a manual flavor switch on the same
+        Deployment must not be silently adopted under a user's explicit backend
+        choice. The Deployment label and public image coordinate are both
+        checked. Legacy leases with backend ``unknown`` retain scale-only
+        behavior.
+        """
+        expected = str(getattr(lease, "backend", "") or "unknown").strip().lower()
+        reason = profile_backend_drift_reason(expected, deployment)
+        if not reason:
+            return
+        raise RpcWorkerClusterError(
+            f"RPC Worker backend drift for {lease.deployment_namespace}/"
+            f"{lease.deployment_name}: {reason}; refusing to scale an unexpected "
+            "Worker profile"
+        )
 
     def _wait_for_zero_replicas(
         self, lease: RpcWorkerLease, *, timeout: float, interval: float,

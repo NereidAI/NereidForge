@@ -2,7 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import apiClient from './client';
-import type { LlamaCppDeployValues } from '../utils/serving';
+import type {
+  LlamaCppDeployValues,
+  RpcBackendSelection,
+  RpcWorkerBackend,
+  RpcWorkerBackendState,
+  RpcWorkerVendor,
+} from '../utils/serving';
+
+// RPC backend-profile token unions are owned by the pure serving helper module;
+// re-export them from the API surface so pages and components import the full
+// RPC contract (directory entries, deploy filter, admin form) from one place.
+export type {
+  RpcBackendSelection,
+  RpcWorkerBackend,
+  RpcWorkerBackendState,
+  RpcWorkerVendor,
+};
 import type {
   User,
   Tenant,
@@ -447,6 +463,8 @@ export const modelApi = {
     rpc_servers?: string[];
     rpc_selection?: 'auto' | 'manual' | 'selected';
     rpc_worker_nodes?: string[];
+    /** Optional GGUF/llama-rpc backend-profile filter (vulkan|cuda|hip|sycl|cpu). */
+    rpc_backend?: RpcBackendSelection;
     domain?: string;
     model_uri?: string;
   }) => {
@@ -467,6 +485,9 @@ export const modelApi = {
       ...(opts?.rpc_worker_nodes?.length
         ? { rpc_worker_nodes: opts.rpc_worker_nodes }
         : {}),
+      // Omit the backend filter unless the caller supplied a real profile;
+      // empty/'unknown' values never reach the wire.
+      ...(opts?.rpc_backend ? { rpc_backend: opts.rpc_backend } : {}),
       ...(opts?.cpu_request ? { cpu_request: opts.cpu_request } : {}),
       ...(opts?.memory_request ? { memory_request: opts.memory_request } : {}),
       ...(opts?.tensor_parallel_size !== undefined
@@ -562,10 +583,35 @@ export interface RpcWorkerDirectoryEntry {
   deployment_namespace?: string;
   deployment_name?: string;
   service?: string;
+  /** Administrator-declared accelerator vendor (nvidia|amd|intel|cpu|unknown). */
+  vendor?: RpcWorkerVendor | string;
+  /** Administrator-declared RPC backend profile (vulkan|cuda|hip|sycl|cpu|unknown). */
+  backend?: RpcWorkerBackend | string;
+  /**
+   * Stable group shared by alternative backend profiles of the SAME physical
+   * GPU, allowing NF to enforce exclusive use across those profiles.
+   */
+  device_group?: string;
   /** Computed by GET /system/compute-resources; never persisted by settings. */
   managed?: boolean;
   enabled?: boolean;
   in_use?: boolean;
+  /** True when any lease shares this entry's physical device group. */
+  device_group_in_use?: boolean;
+  /** Endpoint owning a conflicting group lease; empty for self/group-free. */
+  device_group_leased_by?: string;
+  /** Best-effort live Deployment backend verification state. */
+  backend_state?: RpcWorkerBackendState | string;
+  /** Effective live backend from the template label or image marker. */
+  live_backend?: string;
+  /** Value of the live template `backend` label. */
+  live_backend_label?: string;
+  /** Backend inferred from the live `inference-rpc-<backend>` image. */
+  live_backend_image?: string;
+  /** True when live label/image identity contradicts the declared backend. */
+  backend_drift?: boolean;
+  /** English drift/probe explanation from the backend; empty when healthy. */
+  drift_message?: string;
   available?: boolean;
 }
 
