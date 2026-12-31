@@ -153,6 +153,15 @@ class ModelImportCreateRequest(ModelImportPreviewRequest):
     version: str = Field(min_length=1, max_length=128)
     description: Optional[str] = ""
     metadata: dict[str, Any] = Field(default_factory=dict)
+    selected_files: Optional[list[str]] = Field(
+        default=None,
+        description=(
+            "Optional explicit subset of preview file paths to download and "
+            "register. Omit or pass null to import every listed file. An "
+            "empty list is rejected, and every path must exactly match a "
+            "preview file in the resolved revision."
+        ),
+    )
 
 
 class ModelImportFileResponse(BaseModel):
@@ -1395,6 +1404,10 @@ async def preview_model_version_import(
             configured_nfs_roots(svc.admin.get_system_config())
             if req.source == SOURCE_NFS else None
         )
+        # Preview inventories the whole repository even when its total size
+        # exceeds storage.model_import_max_bytes: the UI lets the operator
+        # choose a subset, and the create call enforces the byte budget on
+        # that subset. File-count and artifact validation still apply here.
         snapshot = list_import_snapshot(
             source=req.source,
             repo_id=req.repo_id,
@@ -1405,6 +1418,7 @@ async def preview_model_version_import(
             tenant=tenant,
             nfs_roots=nfs_roots,
             max_files=int(config.storage.model_upload_max_files),
+            enforce_byte_limit=False,
         )
         prepared = prepare_artifact_manifest(
             ((item.path, item.size) for item in snapshot.files),
@@ -1504,6 +1518,11 @@ async def create_model_version_import(
             configured_nfs_roots(svc.admin.get_system_config())
             if req.source == SOURCE_NFS else None
         )
+        # When the operator selected a subset in the preview UI, list the full
+        # revision here (to re-resolve and authorize it) and then restrict to
+        # the exact chosen paths. The byte budget is enforced on that subset
+        # inside list_import_snapshot, so an oversized whole repository is
+        # importable as long as the selected files fit the storage budget.
         snapshot = list_import_snapshot(
             source=req.source,
             repo_id=req.repo_id,
@@ -1514,6 +1533,7 @@ async def create_model_version_import(
             tenant=tenant,
             nfs_roots=nfs_roots,
             max_files=maximum,
+            selected_files=req.selected_files,
         )
         prepared = prepare_artifact_manifest(
             ((item.path, item.size) for item in snapshot.files),
@@ -1578,6 +1598,12 @@ async def create_model_version_import(
         "layout": prepared.layout,
         "file_count": len(prepared.files),
         "total_bytes": prepared.size_bytes,
+        # None means "import the whole revision" for older callers; an explicit
+        # list is the normalized, re-validated subset the Worker must restrict to.
+        "selected_files": (
+            [item.path for item in snapshot.files]
+            if req.selected_files is not None else None
+        ),
         "metadata": metadata,
     }
     task = AsyncTask(

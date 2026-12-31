@@ -1229,12 +1229,16 @@ paths:
         bucket, not arbitrary external endpoints or credentials. NFS imports
         accept only nfs://<configured-root-id>/<relative-model-directory> and
         register the existing files in place without copying them to S3.
-        Model imports
-        allow at most 1000 files and default to a 256 GiB total source-byte budget
-        controlled by storage.model_import_max_bytes. HuggingFace requires root
-        config.json and at least one .safetensors or .bin weight; GGUF requires
-        one selected .gguf primary and multiple quantizations require an explicit
-        primary_file. The token is write-only and is never returned.
+        Preview inventories the complete revision and does NOT enforce the
+        256 GiB source-byte budget (storage.model_import_max_bytes), so a
+        larger repository can still be listed for per-file selection; the
+        file-count cap (at most 1000 files) and artifact validation still
+        apply. The create call enforces the byte budget on the chosen
+        selected_files subset (or the whole tree when selected_files is
+        omitted). HuggingFace requires root config.json and at least one
+        .safetensors or .bin weight; GGUF requires one selected .gguf primary
+        and multiple quantizations require an explicit primary_file. The token
+        is write-only and is never returned.
       operationId: previewModelVersionImport
       parameters:
         - $ref: '#/components/parameters/TenantId'
@@ -1275,7 +1279,11 @@ paths:
       summary: Create an asynchronous model-version import
       description: >-
         Performs the same listing and artifact validation as preview, then enqueues
-        a model_import task. Hub/S3 tasks download each selected file, enforce the
+        a model_import task. The optional selected_files array restricts the import
+        to the exact preview paths chosen in the UI; omit it (or pass null) to
+        import the whole revision. An empty array or any path absent from the
+        resolved revision is rejected with 400, and the byte budget is enforced on
+        the selected subset. Hub/S3 tasks download each selected file, enforce the
         remaining byte budget and advertised size, verify available SHA-256
         metadata, and upload into a unique task-owned NF S3 prefix. The version is
         created or replaced only after every upload succeeds. Existing version
@@ -3240,6 +3248,15 @@ components:
               type: object
               additionalProperties: true
               description: Optional non-reserved version metadata merged by the existing registration flow
+            selected_files:
+              type: array
+              nullable: true
+              items: { type: string }
+              description: >-
+                Exact subset of preview file paths to download and register.
+                Omit or pass null to import every listed file; an empty array
+                is rejected and every path must exist in the resolved revision.
+              example: ['config.json', 'model-Q4_K_M.gguf']
 
     ModelImportFile:
       type: object

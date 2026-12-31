@@ -931,6 +931,47 @@ def _s3_snapshot(source_uri: str, s3: Any, max_files: int) -> ImportSnapshot:
     )
 
 
+def restrict_snapshot_to_selection(
+    snapshot: ImportSnapshot, selected_files: list[str] | None,
+) -> ImportSnapshot:
+    """Restrict a normalized snapshot to the caller's explicit file subset.
+
+    ``None`` keeps every listed file so older clients and full imports behave
+    unchanged. An explicit empty list is rejected because a model version must
+    contain at least one file. Every requested path must exactly match one
+    normalized listing entry in the resolved revision; a stale or mistyped
+    path fails closed instead of silently importing a smaller subset.
+    """
+    if selected_files is None:
+        return snapshot
+    try:
+        selected = {
+            normalize_artifact_relative_path(str(path))
+            for path in selected_files
+            if str(path or "").strip()
+        }
+    except ValueError as exc:
+        raise ModelImportError(f"invalid selected file path: {exc}") from exc
+    if not selected:
+        raise ModelImportError("select at least one file to import")
+    by_path = {item.path: item for item in snapshot.files}
+    missing = sorted(selected.difference(by_path))
+    if missing:
+        shown = ", ".join(missing[:5])
+        if len(missing) > 5:
+            shown += f" (+{len(missing) - 5} more)"
+        raise ModelImportError(
+            "selected file(s) are not present in the resolved revision: " + shown
+        )
+    return ImportSnapshot(
+        source=snapshot.source,
+        repo_id=snapshot.repo_id,
+        requested_revision=snapshot.requested_revision,
+        resolved_revision=snapshot.resolved_revision,
+        files=[item for item in snapshot.files if item.path in selected],
+    )
+
+
 def list_import_snapshot(
     *,
     source: str,
@@ -943,8 +984,18 @@ def list_import_snapshot(
     nfs_roots: list[ModelNfsRootConfig] | None = None,
     max_files: int | None = None,
     max_bytes: int | None = None,
+    selected_files: list[str] | None = None,
+    enforce_byte_limit: bool = True,
 ) -> ImportSnapshot:
-    """List and bound one Hub, S3, or administrator-approved NFS source."""
+    """List one Hub/S3/NFS source, optionally selecting files and bounding bytes.
+
+    Preview calls pass ``enforce_byte_limit=False`` so a repository whose full
+    tree exceeds the import storage budget can still be inventoried for
+    per-file selection. Create and Worker calls pass the chosen
+    ``selected_files`` subset; the byte budget is then enforced on that subset
+    rather than on the whole remote tree. Path normalization runs before
+    selection so callers can name paths exactly as the preview returned them.
+    """
     maximum = int(max_files or config.storage.model_upload_max_files)
     if maximum < 1:
         raise ModelImportError("model_upload_max_files must be at least one")
@@ -968,12 +1019,14 @@ def list_import_snapshot(
             snapshot = _modelscope_snapshot(repo, revision, token, maximum)
         else:
             raise ModelImportError(f"unsupported import source: {source}")
-    _check_byte_limit(snapshot.total_bytes, byte_maximum)
     try:
         for item in snapshot.files:
             item.path = normalize_artifact_relative_path(item.path)
     except ValueError as exc:
         raise ModelImportError(f"unsafe path in {source} repository: {exc}") from exc
+    snapshot = restrict_snapshot_to_selection(snapshot, selected_files)
+    if enforce_byte_limit:
+        _check_byte_limit(snapshot.total_bytes, byte_maximum)
     return snapshot
 
 

@@ -1083,6 +1083,98 @@ def test_model_import_create_enqueues_with_encrypted_one_time_token(monkeypatch)
     assert public["params"]["source_token_encrypted"] == "***"
 
 
+def test_model_import_preview_skips_the_whole_tree_byte_budget(monkeypatch) -> None:
+    """Preview must inventory oversized repos so the UI can offer file checkboxes."""
+    captured: dict = {}
+
+    def fake_list(**kwargs):
+        """Record preview service flags and return the standard inventory."""
+        captured.update(kwargs)
+        return _hf_import_snapshot()
+
+    monkeypatch.setattr(
+        "app.services.model_import.list_import_snapshot", fake_list,
+    )
+    client = _client(_RouteModel(), _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/version-imports/preview",
+        json={"source": "huggingface", "repo_id": "owner/demo"},
+    )
+    assert response.status_code == 200, response.text
+    assert captured["enforce_byte_limit"] is False
+
+
+def test_model_import_create_persists_the_selected_file_subset(monkeypatch) -> None:
+    """Create forwards selection and stores the normalized, re-validated subset."""
+    from app.services.model_import import (
+        ImportFile,
+        ImportSnapshot,
+        restrict_snapshot_to_selection,
+    )
+
+    full = ImportSnapshot(
+        source="huggingface",
+        repo_id="owner/demo",
+        requested_revision="main",
+        resolved_revision="abc123",
+        files=[
+            ImportFile(path="config.json", size=100),
+            ImportFile(path="model.safetensors", size=200),
+            ImportFile(path="extra/unused-quant.gguf", size=999),
+        ],
+    )
+    captured: dict = {}
+
+    def fake_list(**kwargs):
+        """Emulate the real service filtering against the fresh full listing."""
+        captured.update(kwargs)
+        return restrict_snapshot_to_selection(full, kwargs.get("selected_files"))
+
+    monkeypatch.setattr(
+        "app.services.model_import.list_import_snapshot", fake_list,
+    )
+    client = _client(_RouteModel(), _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/version-imports",
+        json={
+            "source": "huggingface",
+            "repo_id": "owner/demo",
+            "revision": "abc123",
+            "version": "selected-v1",
+            "selected_files": ["config.json", "model.safetensors"],
+        },
+    )
+    assert response.status_code == 202, response.text
+    assert captured["selected_files"] == ["config.json", "model.safetensors"]
+    task = client.app.state.route_db.tasks[0]
+    assert task.params["selected_files"] == ["config.json", "model.safetensors"]
+    assert task.params["file_count"] == 2
+    assert task.params["total_bytes"] == 300
+    assert task.params["primary_file"] == "config.json"
+
+
+def test_model_import_create_rejects_a_path_absent_from_the_revision(monkeypatch) -> None:
+    """A stale/typo selected path yields 400 instead of a partial import."""
+    from app.services import model_import
+
+    monkeypatch.setattr(
+        model_import, "_huggingface_snapshot", lambda *_a, **_k: _hf_import_snapshot(),
+    )
+    client = _client(_RouteModel(), _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/version-imports",
+        json={
+            "source": "huggingface",
+            "repo_id": "owner/demo",
+            "revision": "abc123",
+            "version": "v1",
+            "selected_files": ["weights/deleted-last-release.gguf"],
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "not present in the resolved revision" in response.json()["detail"]
+
+
 def test_model_import_routes_have_typed_openapi_contract() -> None:
     """Both import operations and their write-only token are present in OpenAPI."""
     app = FastAPI()
