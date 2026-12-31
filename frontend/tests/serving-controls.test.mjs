@@ -590,6 +590,47 @@ test('RPC backend profiles filter workers and fail closed on managed mismatch', 
   );
 });
 
+test('rpcWorkerSearchHaystack indexes directory tokens and stays lowercase', () => {
+  const { rpcWorkerSearchHaystack } = loadServingUtils();
+
+  const profile = {
+    endpoint: 'Intel-SYCL.LLM-SERVING.SVC.CLUSTER.LOCAL:50052',
+    label: 'intel sycl worker',
+    node: 'ultra9',
+    deployment_namespace: 'llm-serving',
+    deployment_name: 'rpc-xpu-sycl',
+    vendor: 'Intel',
+    backend: 'SYCL',
+    device_group: 'igpu0',
+  };
+  const haystack = rpcWorkerSearchHaystack(profile);
+
+  // Everything is lowercased so an operator query needs no case handling.
+  assert.equal(haystack, haystack.toLowerCase());
+  // A node, a vendor, a backend profile and the address all remain reachable.
+  assert.match(haystack, /ultra9/);
+  assert.match(haystack, /intel/);
+  assert.match(haystack, /sycl/);
+  assert.match(haystack, /rpc-xpu-sycl/);
+  assert.match(haystack, /llm-serving/);
+  assert.match(haystack, /50052/);
+  // A device group shared by sibling profiles is searchable, so typing the
+  // group finds both the Vulkan and the SYCL entry on the same physical GPU.
+  assert.match(haystack, /igpu0/);
+
+  // Missing metadata contributes nothing instead of empty segments, and a
+  // groupless entry falls back to its endpoint.
+  const bare = rpcWorkerSearchHaystack({ endpoint: 'Worker:50052' });
+  assert.equal(bare, 'worker:50052');
+
+  // Blanks are dropped, so no stray double spaces survive.
+  const sparse = rpcWorkerSearchHaystack({
+    endpoint: 'w:50052', label: '   ', node: '', vendor: null, backend: undefined,
+  });
+  assert.equal(sparse.includes('  '), false);
+  assert.equal(sparse, 'w:50052');
+});
+
 test('RPC selection enforces device-group occupancy and live backend drift', () => {
   const {
     rpcWorkerDeviceGroup,
