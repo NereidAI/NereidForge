@@ -289,16 +289,26 @@ each `node` placeholder with the real Kubernetes node name from
 ]
 ```
 
-The backend stores `vendor`, `backend`, and `device_group`; the deploy dialog
-can then filter auto selection or validate an explicit selection by the
-user's chosen `rpc_backend`. The unique device-group lease prevents NF from
-leasing the Vulkan and native alternative for the same physical GPU at the
-same time.
+The backend stores `vendor`, `backend`, and `device_group`, and `vendor` +
+`backend` are both mandatory. The vendor decides what is legal: `amd` may only
+declare `vulkan` or `hip`, `nvidia` only `vulkan` or `cuda`, `intel` only
+`vulkan` or `sycl`, and `cpu` only `cpu`; `vulkan` is always legal across
+vendors. That pairing is validated in the settings UI *and* in the API, so a
+direct API caller cannot store an impossible Worker.
+
+There is no deploy-time backend selector. The Worker **is** the backend: each
+directory entry declares the stack its Deployment actually runs, NF verifies
+that declaration against the live Deployment before scaling, and auto mode
+narrows the candidate set by node (`rpc_worker_nodes`) only. The unique
+device-group lease prevents NF from leasing the Vulkan and native alternative
+for the same physical GPU at the same time.
 
 If the legacy `rpc-rx9060xt`, `rpc-rtx3060`, or `rpc-xpu` directory records
-remain during migration, update each legacy record with the same stable
-`device_group` as its replacement Profiles (and set `vendor`/`backend` to the
-legacy Deployment's current live labels/image when known). The device group is
+remain during migration, backfill `vendor`/`backend` on each legacy record from
+that Deployment's live labels/image **before** saving the directory: entries
+without a legal pairing are rejected with 400, so a legacy record left on
+`unknown` cannot be saved at all. Give each one the same stable `device_group`
+as its replacement Profiles. The device group is
 the exclusion key for **new or renewed leases**; without it, NF preserves the
 historical endpoint-only behavior and cannot infer that two differently named
 records occupy one card. An already-active lease keeps the identity snapshotted
@@ -412,22 +422,21 @@ the CPU backend: the device gate passed but the tensors never crossed RPC.
 ## Verify through NereidForge
 
 Manual `kubectl` checks prove the Worker works. They do not prove that the
-deploy contract enforces the user's backend choice. After registering the
-profiles, run these from the UI or the API:
+directory contract rejects an illegal pairing. After registering the profiles,
+run these from the UI or the API:
 
-1. Deploy a GGUF model with `rpc_backend=vulkan` and `rpc_selection=auto`. A
-   cluster with no free matching profile must return **400**, never silently
-   pick a different backend.
+1. Deploy a GGUF model with `rpc_selection=auto`. A cluster with no enabled
+   managed profile must return **400**, never silently pick a different Worker.
 2. After a successful deploy, `GET /system/compute-resources` must report the
    bound profile as `backend_state=matched` and `in_use=true`; its paired
    sibling on the same `device_group` must be `available=false` with
    `device_group_leased_by` set to the bound endpoint.
-3. Force a mismatch (for example `rpc_backend=cuda` against
-   `rpc-xpu-sycl`) and expect **400** with a message naming both backends.
-4. Deploy in `selected` or `manual` mode against a legacy directory entry still
-   declared `backend=unknown`. Expect the deployment to succeed with warning
-   `rpc_backend_legacy_directory_unverified`, not a 400. `auto` mode excludes
-   `unknown` entries entirely, so it can never produce this warning.
+3. Try to save a directory entry with an illegal pairing (for example
+   `vendor=amd` + `backend=sycl`, or `vendor=nvidia` + `backend=hip`). Both the
+   settings form and a direct `PATCH`/`POST` of
+   `system_config.model_rpc_workers` must return **400** naming both tokens.
+4. Narrow auto mode with `rpc_worker_nodes=["<node>"]` on a node whose profile
+   is leased: expect **409** rather than a fall-through to another node.
 5. Undeploy, then confirm the profile Deployment is back at `replicas: 0` and
    its lease row is gone, so the device group is free for the next request.
 

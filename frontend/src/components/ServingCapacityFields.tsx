@@ -28,63 +28,43 @@ import {
   LLAMA_CPP_CACHE_TYPES,
   LLAMA_CPP_FLASH_ATTN_MODES,
   LLAMA_CPP_SPEC_TYPES,
-  RPC_BACKEND_SELECTIONS,
+  RPC_BACKEND_LABELS,
+  RPC_VENDOR_LABELS,
   VLLM_DISTRIBUTED_BACKEND_VALUES,
   VLLM_DTYPE_VALUES,
   VLLM_KV_CACHE_DTYPE_VALUES,
   VLLM_QUANTIZATION_VALUES,
   ServingMode,
   defaultRpcSelectionForWorkers,
-  filterRpcWorkersByBackend,
   generateLlamaApiKey,
   isEnabledManagedRpcWorker,
   isSelectableManagedRpcWorker,
-  normalizeRpcBackend,
   normalizeRpcWorkerBackend,
-  rpcWorkerBackendMatches,
   rpcWorkerDeviceGroup,
   rpcWorkerHasBackendDrift,
   rpcWorkerSearchHaystack,
   validateRpcServers,
   validateSelectedRpcWorkers,
 } from '../utils/serving';
-import type { LlamaCppSpecType, RpcWorkerLike } from '../utils/serving';
-
-/**
- * RPC_BACKEND_BADGE_LABELS maps wire backend tokens to the plain product names
- * prefixed onto Worker options. Product names are intentionally not translated.
- */
-const RPC_BACKEND_BADGE_LABELS: Record<string, string> = {
-  vulkan: 'Vulkan',
-  cuda: 'CUDA',
-  hip: 'HIP',
-  sycl: 'SYCL',
-  cpu: 'CPU',
-};
-
-/**
- * RPC_VENDOR_BADGE_LABELS maps wire vendor tokens to plain vendor names used
- * in the option prefix next to the backend badge.
- */
-const RPC_VENDOR_BADGE_LABELS: Record<string, string> = {
-  nvidia: 'NVIDIA',
-  amd: 'AMD',
-  intel: 'Intel',
-  cpu: 'CPU',
-};
+import type {
+  LlamaCppSpecType,
+  RpcWorkerBackend,
+  RpcWorkerLike,
+  RpcWorkerVendor,
+} from '../utils/serving';
 
 /**
  * rpcWorkerProfileBadges builds the plain-text `[Vendor][Backend]` prefix for
- * a Worker option. Missing/unknown tokens render no badge, and a duplicated
- * vendor/backend label (for example CPU/CPU) is printed only once.
+ * a Worker option. A token that is not in the label maps renders no badge, and
+ * a duplicated vendor/backend label (for example CPU/CPU) is printed only once.
  */
 const rpcWorkerProfileBadges = (worker: RpcWorkerLike): string => {
   const badges: string[] = [];
   const backend = String(worker.backend || '').trim().toLowerCase();
-  const backendLabel = RPC_BACKEND_BADGE_LABELS[backend];
+  const backendLabel = RPC_BACKEND_LABELS[backend as RpcWorkerBackend];
   if (backendLabel) badges.push(`[${backendLabel}]`);
   const vendor = String(worker.vendor || '').trim().toLowerCase();
-  const vendorLabel = RPC_VENDOR_BADGE_LABELS[vendor];
+  const vendorLabel = RPC_VENDOR_LABELS[vendor as RpcWorkerVendor];
   if (vendorLabel && vendorLabel !== backendLabel) badges.push(`[${vendorLabel}]`);
   return badges.join('');
 };
@@ -124,9 +104,6 @@ export const showDeployWarnings = (
   const warningText = (warning: string): string => {
     if (warning === 'vllm_vram_fit_not_verified') {
       return translate('pages.models.deployWarningVllmFit');
-    }
-    if (warning === 'rpc_backend_legacy_directory_unverified') {
-      return translate('pages.models.rpcBackendLegacyUnverifiedWarning');
     }
     // Preserve forward-compatible warnings emitted by a newer backend.
     return warning;
@@ -178,9 +155,6 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
   const hasManagedRpcWorker = selectableManagedRpcWorkers.length > 0;
   const defaultRpcSelection = defaultRpcSelectionForWorkers(rpcWorkers);
   const rpcSelection = Form.useWatch('rpc_selection', form) || defaultRpcSelection;
-  // Required GGUF backend-profile choice. undefined/''/'unknown' are invalid
-  // until the deploying user picks one concrete backend token.
-  const rpcBackend = normalizeRpcBackend(Form.useWatch('rpc_backend', form));
   const llamaSpecType = Form.useWatch(
     ['llama_cpp_options', 'spec_type'], form,
   ) as LlamaCppSpecType | undefined;
@@ -315,26 +289,11 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
       .filter((node): node is string => Boolean(node)),
   );
   const managedWorkerOptions = enabledManagedRpcWorkers
-    // An active backend filter hides non-matching profiles from the dropdown.
-    // Endpoints already selected stay in the option list so their tags and
-    // labels remain visible; the field validator then reports backend_mismatch
-    // and the operator removes or corrects them instead of the UI silently
-    // rewriting the selection or switching the Worker flavor.
-    .filter(worker => (
-      !rpcBackend
-      || rpcWorkerBackendMatches(worker, rpcBackend)
-      || normalizeRpcWorkerBackend(worker.backend) === 'unknown'
-      || selectedRpcServers.includes(worker.endpoint)
-    ))
     .map(worker => {
       const node = String(worker.node || '').trim();
       const unavailable = Boolean(worker.in_use) || worker.available === false;
       const selected = selectedRpcServers.includes(worker.endpoint);
       const nodeTaken = Boolean(node) && selectedWorkerNodes.has(node) && !selected;
-      const declaredBackend = normalizeRpcWorkerBackend(worker.backend);
-      const backendMismatch = Boolean(rpcBackend)
-        && declaredBackend !== 'unknown'
-        && !rpcWorkerBackendMatches(worker, rpcBackend);
       const drifted = rpcWorkerHasBackendDrift(worker);
       const deviceGroup = rpcWorkerDeviceGroup(worker);
       const groupOwner = String(worker.device_group_leased_by || '').trim();
@@ -361,17 +320,14 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
           : (!node
             ? ` (${t('pages.models.rpcWorkerMissingNode')})`
             : (nodeTaken ? ` (${t('pages.models.rpcWorkerNodeTaken')})` : ''));
-      // Mismatch/drift are prepended independently so they stay visible together
-      // with the existing occupancy/missing-node/node-taken status suffixes.
-      const mismatchSuffix = backendMismatch
-        ? ` (${t('pages.models.rpcSelectionBackendMismatchBadge')})`
-        : '';
+      // Drift is appended last so it stays visible together with the existing
+      // occupancy/missing-node/node-taken status suffixes.
       const driftSuffix = drifted
         ? ` (${t('pages.models.rpcSelectionBackendDriftBadge')})`
         : '';
       return {
         value: worker.endpoint,
-        label: `${badges ? `${badges} ` : ''}${details}${mismatchSuffix}${driftSuffix}${statusSuffix}`,
+        label: `${badges ? `${badges} ` : ''}${details}${driftSuffix}${statusSuffix}`,
         disabled: !selected && (!node || unavailable || nodeTaken || drifted),
       };
     });
@@ -381,29 +337,23 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
   const rpcWorkerSearchByEndpoint = new Map(
     rpcWorkers.map(worker => [worker.endpoint, rpcWorkerSearchHaystack(worker)]),
   );
-  // Auto mode's optional node filter offers nodes of backend-compatible
-  // selectable managed Workers; without a backend filter this is every node.
+  // Auto mode's optional node filter offers nodes of selectable managed
+  // Workers; the accelerator stack is not part of that choice.
   const autoWorkerNodeOptions = Array.from(new Set(
-    filterRpcWorkersByBackend(selectableManagedRpcWorkers, rpcBackend)
+    selectableManagedRpcWorkers
       .map(worker => String(worker.node || '').trim())
       .filter(Boolean),
   )).sort().map(name => ({ value: name, label: name }));
-  // Compatibility alerts are derived from both the active filter and the
-  // actually selected Workers, so an intel+sycl selection under "All backends"
-  // still surfaces the SYCL-over-RPC quantized-GGUF limitation.
+  // The SYCL-over-RPC quantized-GGUF limitation is a property of the selected
+  // Worker's declared stack, not of any deploy-time filter: an operator who
+  // picks an intel+sycl profile still has to see the warning.
   const selectedWorkerEntries = selectedRpcServers
     .map(endpoint => rpcWorkers.find(worker => worker.endpoint === endpoint))
     .filter((worker): worker is RpcWorkerDirectoryEntry => Boolean(worker));
-  const showSyclWarning = rpcBackend === 'sycl'
-    || selectedWorkerEntries.some(worker => (
-      String(worker.vendor || '').trim().toLowerCase() === 'intel'
-      && normalizeRpcBackend(worker.backend) === 'sycl'
-    ));
-  const showVulkanInfo = rpcBackend === 'vulkan';
+  const showSyclWarning = selectedWorkerEntries.some(worker => (
+    normalizeRpcWorkerBackend(worker.backend) === 'sycl'
+  ));
   const selectedDriftWorkers = selectedWorkerEntries.filter(rpcWorkerHasBackendDrift);
-  const selectedLegacyBackendWorkers = selectedWorkerEntries.filter(
-    worker => normalizeRpcWorkerBackend(worker.backend) === 'unknown',
-  );
   const nodeOptions = isLlamaRpc ? knownNodeOptions : gpuNodeOptions;
   const placementOptions = [
     { value: 'auto', label: t('pages.models.placementAuto') },
@@ -453,7 +403,6 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
       form.setFieldValue('rpc_servers', undefined);
       form.setFieldValue('rpc_selection', undefined);
       form.setFieldValue('rpc_worker_nodes', undefined);
-      form.setFieldValue('rpc_backend', undefined);
       form.setFieldValue('llama_cpp_options', undefined);
       form.setFieldValue('colocate_predictor', false);
     }
@@ -1254,39 +1203,12 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
           }]}
         />
       )}
-      {isLlamaRpc && (
-        <Form.Item
-          name="rpc_backend"
-          label={t('pages.models.rpcBackend')}
-          extra={t('pages.models.rpcBackendHint')}
-          rules={[{
-            required: true,
-            message: t('pages.models.rpcBackendRequired'),
-          }]}
-        >
-          <Select
-            placeholder={t('pages.models.rpcBackendPlaceholder')}
-            options={RPC_BACKEND_SELECTIONS.map(value => ({
-              value,
-              label: RPC_BACKEND_BADGE_LABELS[value] || value,
-            }))}
-          />
-        </Form.Item>
-      )}
       {isLlamaRpc && showSyclWarning && (
         <Alert
           type="warning"
           showIcon
           style={{ marginBottom: 16 }}
           message={t('pages.models.rpcBackendSyclWarning')}
-        />
-      )}
-      {isLlamaRpc && showVulkanInfo && (
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginBottom: 16 }}
-          message={t('pages.models.rpcBackendVulkanInfo')}
         />
       )}
       {isLlamaRpc && selectedDriftWorkers.length > 0 && (
@@ -1304,21 +1226,6 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                     ? `: ${worker.drift_message}`
                     : `: ${t('pages.models.rpcSelectionBackendDrift')}`}
                 </li>
-              ))}
-            </ul>
-          )}
-        />
-      )}
-      {isLlamaRpc && selectedLegacyBackendWorkers.length > 0 && (
-        <Alert
-          type="warning"
-          showIcon
-          style={{ marginBottom: 16 }}
-          message={t('pages.models.rpcBackendLegacyUnverifiedAlert')}
-          description={(
-            <ul style={{ paddingLeft: 20, marginBottom: 0 }}>
-              {selectedLegacyBackendWorkers.map(worker => (
-                <li key={worker.endpoint}>{worker.endpoint}</li>
               ))}
             </ul>
           )}
@@ -1396,13 +1303,10 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
           name="rpc_servers"
           label={t('pages.models.rpcSelectionManagedWorkers')}
           extra={t('pages.models.rpcSelectionManagedWorkersHint')}
-          // Re-run managed-selection validation when the backend filter changes
-          // so already-selected incompatible endpoints surface immediately.
-          dependencies={['rpc_backend']}
           rules={[
             {
               validator(_rule, value) {
-                const result = validateSelectedRpcWorkers(value, rpcWorkers, rpcBackend);
+                const result = validateSelectedRpcWorkers(value, rpcWorkers);
                 if (!result) return Promise.resolve();
                 if (result.code === 'too_many') {
                   return Promise.reject(new Error(t('pages.models.rpcServersTooMany')));
@@ -1410,15 +1314,6 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                 if (result.code === 'not_managed') {
                   return Promise.reject(new Error(t('pages.models.rpcSelectionNotManaged', {
                     endpoint: result.endpoint || '',
-                  })));
-                }
-                if (result.code === 'backend_mismatch') {
-                  return Promise.reject(new Error(t('pages.models.rpcSelectionBackendMismatch', {
-                    endpoint: result.endpoint || '',
-                    expected: result.expectedBackend || '',
-                    actual: result.backend && result.backend !== 'unknown'
-                      ? result.backend
-                      : t('pages.models.rpcBackendUnknown'),
                   })));
                 }
                 if (result.code === 'backend_drift') {

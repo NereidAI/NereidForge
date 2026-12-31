@@ -2795,7 +2795,10 @@ components:
             binding present and namespace in serving.rpc_worker_namespaces),
             requires rpc_servers to be empty, and returns 409 when no managed Worker
             is free. Ignored for non-GGUF runtimes unless set to a non-manual value,
-            which returns 400.
+            which returns 400. In every mode the accelerator stack is whatever the
+            selected Worker's directory entry declares: there is no request field
+            for it, and NF rejects an entry whose vendor cannot drive its declared
+            backend with 400.
         rpc_worker_nodes:
           type: array
           maxItems: 16
@@ -2805,24 +2808,6 @@ components:
             in manual/selected modes and for non-GGUF runtimes. Empty considers
             every enabled managed Worker.
           items: { type: string, example: amd-9060xt }
-        rpc_backend:
-          type: string
-          enum: [vulkan, cuda, hip, sycl, cpu]
-          description: >-
-            Explicit GGUF RPC userspace backend chosen by the deploying user and
-            REQUIRED for GGUF/llama.cpp RPC deployments (400 when missing or
-            'unknown'): NF never infers or silently falls back to another
-            backend. In auto mode NF selects only an enabled managed Profile
-            whose administrator-declared backend matches, returning 400 when no
-            such Profile is free. In selected and manual modes every managed
-            endpoint whose declared backend is known must match, otherwise 400.
-            Legacy managed directory entries declared as backend=unknown accept
-            the explicit token as a per-deployment assertion, are not rejected,
-            and return warning `rpc_backend_legacy_directory_unverified`; they
-            stay outside live drift verification until an administrator declares
-            their backend. Unmanaged manual endpoints record the value as a user
-            declaration only. Rejected with 400 for non-GGUF runtimes.
-          example: vulkan
         domain:
           type: string
           description: >-
@@ -2852,15 +2837,15 @@ components:
           type: array
           description: >-
             Stable non-fatal warning codes. `vllm_vram_fit_not_verified` means
-            acceptance does not prove VRAM/model fit.
-            `rpc_backend_legacy_directory_unverified` means a selected managed
-            Worker directory entry still declares backend=unknown, so the
-            explicit rpc_backend was recorded as a deployment assertion without
-            live drift verification. Clients should localize known codes and
-            display unknown codes for forward compatibility.
+            acceptance does not prove VRAM/model fit. Clients should localize
+            known codes and display unknown codes for forward compatibility.
+            There is deliberately no deploy-time RPC backend warning any more:
+            the accelerator stack is an attribute of the Worker the caller
+            selected, and NF verifies the directory declaration against the live
+            Deployment before scaling instead of asking the caller to assert it.
           items:
             type: string
-            enum: [vllm_vram_fit_not_verified, rpc_backend_legacy_directory_unverified]
+            enum: [vllm_vram_fit_not_verified]
         message: { type: string, example: deployment started }
 
     VersionUndeployResponse:
@@ -3073,7 +3058,7 @@ components:
 
     RpcWorkerDirectoryEntry:
       type: object
-      required: [endpoint]
+      required: [endpoint, vendor, backend]
       properties:
         endpoint:
           type: string
@@ -3092,15 +3077,23 @@ components:
           example: amd-9060xt
         vendor:
           type: string
-          enum: [nvidia, amd, intel, cpu, unknown]
-          default: unknown
-          description: Administrator-declared silicon family behind this endpoint
+          enum: [nvidia, amd, intel, cpu]
+          description: >-
+            Administrator-declared silicon family behind this endpoint. Required
+            with no 'unknown' placeholder: the vendor decides which userspace
+            backends the entry may declare, so an entry without one carries no
+            usable information.
           example: amd
         backend:
           type: string
-          enum: [vulkan, cuda, hip, sycl, cpu, unknown]
-          default: unknown
-          description: Administrator-declared ggml RPC userspace backend baked into this Worker image
+          enum: [vulkan, cuda, hip, sycl, cpu]
+          description: >-
+            Administrator-declared ggml RPC userspace backend baked into this
+            Worker image. Required, and must be a backend the declared vendor can
+            drive: vulkan runs on every vendor, cuda is NVIDIA-only, hip/ROCm is
+            AMD-only, sycl is Intel-only, and cpu runs on the CPU backend only.
+            An illegal pairing is rejected with 400 and is enforced here as well
+            as in the settings UI, so direct API callers cannot bypass it.
           example: vulkan
         device_group:
           type: string
@@ -3207,11 +3200,14 @@ components:
               description: True when the Worker is managed, enabled, and neither its endpoint nor device group is currently leased
             backend_state:
               type: string
-              enum: [unmanaged, not_checked, legacy, matched, drifted, unknown]
+              enum: [unmanaged, not_checked, matched, drifted, unknown]
               description: >-
                 Best-effort live Deployment backend verification state. Drift
                 visibility does not replace the authoritative fail-closed check
-                performed immediately before NF scales a selected Profile.
+                performed immediately before NF scales a selected Profile. Every
+                directory entry now declares a backend, so verification always
+                runs for managed entries; 'legacy' (a directory entry with no
+                declared backend) is no longer reachable.
             live_backend:
               type: string
               description: >-

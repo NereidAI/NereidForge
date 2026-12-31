@@ -536,8 +536,11 @@ class ComputeRpcWorkerResponse(BaseModel):
     endpoint: str
     label: str = ""
     node: str = ""
-    vendor: Literal["nvidia", "amd", "intel", "cpu", "unknown"] = "unknown"
-    backend: Literal["vulkan", "cuda", "hip", "sycl", "cpu", "unknown"] = "unknown"
+    # Both are always present: the directory requires a vendor/backend pair, so
+    # there is no 'unknown' member to default to and no way to render an
+    # entry without a declared accelerator stack.
+    vendor: Literal["nvidia", "amd", "intel", "cpu"]
+    backend: Literal["vulkan", "cuda", "hip", "sycl", "cpu"]
     device_group: str = ""
     deployment_namespace: str = ""
     deployment_name: str = ""
@@ -551,7 +554,7 @@ class ComputeRpcWorkerResponse(BaseModel):
     device_group_leased_by: str
     available: bool
     backend_state: Literal[
-        "unmanaged", "not_checked", "legacy", "matched", "drifted", "unknown"
+        "unmanaged", "not_checked", "matched", "drifted", "unknown"
     ]
     live_backend: str
     live_backend_label: str
@@ -669,7 +672,7 @@ async def list_compute_resources(svc: Services = Depends(get_svc)):
         return _read_rpc_worker_backend_status(
             entry["deployment_namespace"],
             entry["deployment_name"],
-            entry.get("backend") or "unknown",
+            entry["backend"],
         )
 
     rpc_workers: list[dict[str, Any]] = []

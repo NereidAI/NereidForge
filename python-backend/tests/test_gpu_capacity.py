@@ -154,6 +154,8 @@ def test_compute_resources_exposes_node_details_and_rpc_directory(monkeypatch):
                 "endpoint": "Worker-A.LAN:50052",
                 "label": "RTX worker",
                 "node": "gpu-a",
+                "vendor": "nvidia",
+                "backend": "cuda",
             }]}
 
     result = asyncio.run(list_compute_resources(
@@ -169,8 +171,10 @@ def test_compute_resources_exposes_node_details_and_rpc_directory(monkeypatch):
         "endpoint": "worker-a.lan:50052",
         "label": "RTX worker",
         "node": "gpu-a",
-        "vendor": "unknown",
-        "backend": "unknown",
+        # Every response entry always carries a concrete vendor/backend pair:
+        # there is no 'unknown' member left to default to.
+        "vendor": "nvidia",
+        "backend": "cuda",
         "device_group": "worker-a.lan:50052",
         "managed": False,
         "enabled": False,
@@ -201,7 +205,7 @@ def test_compute_resources_marks_enabled_managed_worker_available(monkeypatch):
         system_router,
         "_read_rpc_worker_backend_status",
         lambda *_args, **_kwargs: {
-            "backend_state": "legacy",
+            "backend_state": "not_checked",
             "live_backend": "",
             "live_backend_label": "",
             "live_backend_image": "",
@@ -219,6 +223,8 @@ def test_compute_resources_marks_enabled_managed_worker_available(monkeypatch):
                 "endpoint": "rpc-a.llm-serving.svc.cluster.local:50052",
                 "label": "RX 9060 XT",
                 "node": "amd-9060xt",
+                "vendor": "amd",
+                "backend": "vulkan",
                 "deployment_namespace": "llm-serving",
                 "deployment_name": "rpc-a",
                 "service": "rpc-a",
@@ -231,8 +237,8 @@ def test_compute_resources_marks_enabled_managed_worker_available(monkeypatch):
         "endpoint": "rpc-a.llm-serving.svc.cluster.local:50052",
         "label": "RX 9060 XT",
         "node": "amd-9060xt",
-        "vendor": "unknown",
-        "backend": "unknown",
+        "vendor": "amd",
+        "backend": "vulkan",
         "device_group": "rpc-a.llm-serving.svc.cluster.local:50052",
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-a",
@@ -243,7 +249,7 @@ def test_compute_resources_marks_enabled_managed_worker_available(monkeypatch):
         "device_group_in_use": False,
         "device_group_leased_by": "",
         "available": True,
-        "backend_state": "legacy",
+        "backend_state": "not_checked",
         "live_backend": "",
         "live_backend_label": "",
         "live_backend_image": "",
@@ -391,12 +397,16 @@ def test_compute_resources_degrades_one_failing_probe(monkeypatch):
             return {"model_rpc_workers": [
                 {
                     "endpoint": "rpc-ok.llm-serving.svc:50052",
+                    "vendor": "amd",
+                    "backend": "vulkan",
                     "deployment_namespace": "llm-serving",
                     "deployment_name": "rpc-ok",
                     "service": "rpc-ok",
                 },
                 {
                     "endpoint": "rpc-broken.llm-serving.svc:50052",
+                    "vendor": "amd",
+                    "backend": "vulkan",
                     "deployment_namespace": "llm-serving",
                     "deployment_name": "rpc-broken",
                     "service": "rpc-broken",
@@ -455,12 +465,16 @@ def test_compute_resources_probe_deadline_degrades_every_entry(monkeypatch):
             return {"model_rpc_workers": [
                 {
                     "endpoint": "rpc-slow-a.llm-serving.svc:50052",
+                    "vendor": "amd",
+                    "backend": "vulkan",
                     "deployment_namespace": "llm-serving",
                     "deployment_name": "rpc-slow-a",
                     "service": "rpc-slow-a",
                 },
                 {
                     "endpoint": "rpc-slow-b.llm-serving.svc:50052",
+                    "vendor": "amd",
+                    "backend": "vulkan",
                     "deployment_namespace": "llm-serving",
                     "deployment_name": "rpc-slow-b",
                     "service": "rpc-slow-b",

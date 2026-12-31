@@ -717,7 +717,6 @@ def test_gguf_deploy_enqueues_external_rpc_topology() -> None:
         "/api/v1/models/demo/versions/gguf-v1/deploy",
         json={
             "gpu": "cpu",
-            "rpc_backend": "cpu",
             "cpu_request": "12",
             "memory_request": "48Gi",
             "max_model_len": 16384,
@@ -767,7 +766,6 @@ def test_gguf_deploy_rejects_irrelevant_mtp_draft_length() -> None:
         "/api/v1/models/demo/versions/gguf-v1/deploy",
         json={
             "gpu": "cpu",
-            "rpc_backend": "vulkan",
             "rpc_servers": ["worker-a.lan:50052"],
             "llama_cpp_options": {
                 "spec_type": "ngram-simple",
@@ -788,7 +786,6 @@ def test_gguf_deploy_rejects_irrelevant_mtp_draft_length() -> None:
             "/api/v1/models/demo/versions/gguf-v1/deploy",
             json={
                 "gpu": "cpu",
-                "rpc_backend": "vulkan",
                 "rpc_servers": ["worker-a.lan:50052"],
                 "llama_cpp_options": invalid_options,
             },
@@ -805,7 +802,6 @@ def test_gguf_deploy_accepts_external_drafter_spec() -> None:
         "/api/v1/models/demo/versions/gguf-v1/deploy",
         json={
             "gpu": "cpu",
-            "rpc_backend": "vulkan",
             "rpc_servers": ["worker-a.lan:50052"],
             "llama_cpp_options": {
                 "spec_type": "draft-dflash2",
@@ -871,7 +867,6 @@ def test_gguf_deploy_rejects_spec_contract_violations() -> None:
             "/api/v1/models/demo/versions/gguf-v1/deploy",
             json={
                 "gpu": "cpu",
-                "rpc_backend": "vulkan",
                 "rpc_servers": ["worker-a.lan:50052"],
                 "llama_cpp_options": options,
             },
@@ -890,7 +885,6 @@ def test_gguf_deploy_rejects_spec_contract_violations() -> None:
             "/api/v1/models/demo/versions/gguf-v1/deploy",
             json={
                 "gpu": "cpu",
-                "rpc_backend": "vulkan",
                 "rpc_servers": ["worker-a.lan:50052"],
                 "llama_cpp_options": options,
             },
@@ -911,7 +905,6 @@ def test_gguf_deploy_carries_candidate_nodes(monkeypatch) -> None:
         "/api/v1/models/demo/versions/gguf-v1/deploy",
         json={
             "gpu": "cpu",
-            "rpc_backend": "vulkan",
             "rpc_servers": ["worker-a.lan:50052"],
             "nodes": ["nuc", "amd-9060xt"],
         },
@@ -947,7 +940,6 @@ def test_gguf_deploy_rejects_invalid_runtime_and_rpc_before_enqueue(
     client = _client(model, _MemS3())
     payload = {
         "gpu": "cpu",
-        "rpc_backend": "vulkan",
         "rpc_servers": ["worker:50052"],
         **changes,
     }
