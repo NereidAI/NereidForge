@@ -731,6 +731,8 @@ export interface ModelImportCreateRequest extends ModelImportRequest {
   version: string;
   description?: string;
   metadata: ModelVersion['metadata'];
+  /** Exact preview file paths to download; omitted/null imports every file. */
+  selected_files?: string[] | null;
 }
 
 /** ModelImportFile describes one validated file in an import preview. */

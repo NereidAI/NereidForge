@@ -350,6 +350,103 @@ def test_remote_import_byte_budget_covers_advertised_and_unknown_sizes(
         )
 
 
+def test_preview_bypasses_total_byte_limit_but_create_checks_selected_subset(
+    monkeypatch,
+) -> None:
+    """Oversized whole repos are listable; only the chosen subset is budgeted."""
+    snapshot = ImportSnapshot(
+        source="huggingface",
+        repo_id="owner/demo",
+        resolved_revision="abc",
+        files=[
+            ImportFile(path="config.json", size=100),
+            ImportFile(path="weights/big-a.gguf", size=20 * 1024**3),
+            ImportFile(path="weights/big-b.gguf", size=20 * 1024**3),
+        ],
+    )
+    monkeypatch.setattr(model_import, "_huggingface_snapshot", lambda *_args: snapshot)
+
+    # Preview-style listing ignores the whole-tree byte ceiling so the UI can
+    # render checkboxes for a repository larger than model_import_max_bytes.
+    preview = list_import_snapshot(
+        source="huggingface", repo_id="owner/demo",
+        enforce_byte_limit=False, max_bytes=10,
+    )
+    assert [item.path for item in preview.files] == [
+        "config.json", "weights/big-a.gguf", "weights/big-b.gguf",
+    ]
+
+    # A small explicit subset fits a tight budget and is returned unchanged.
+    selected = list_import_snapshot(
+        source="huggingface", repo_id="owner/demo",
+        selected_files=["config.json"], max_bytes=1000,
+    )
+    assert [item.path for item in selected.files] == ["config.json"]
+
+    # Selecting an oversized weight still trips the subset byte check.
+    with pytest.raises(ModelImportError, match="1000-byte import limit"):
+        list_import_snapshot(
+            source="huggingface", repo_id="owner/demo",
+            selected_files=["weights/big-a.gguf"], max_bytes=1000,
+        )
+
+
+def test_selected_files_must_be_non_empty_and_match_the_resolved_listing(
+    monkeypatch,
+) -> None:
+    """An empty selection or stale/unknown path fails closed with a clear error."""
+    snapshot = ImportSnapshot(
+        source="huggingface",
+        repo_id="owner/demo",
+        resolved_revision="abc",
+        files=[ImportFile(path="config.json", size=1)],
+    )
+    monkeypatch.setattr(model_import, "_huggingface_snapshot", lambda *_args: snapshot)
+
+    with pytest.raises(ModelImportError, match="at least one file"):
+        list_import_snapshot(
+            source="huggingface", repo_id="owner/demo", selected_files=[],
+        )
+    with pytest.raises(ModelImportError, match="not present in the resolved revision"):
+        list_import_snapshot(
+            source="huggingface", repo_id="owner/demo",
+            selected_files=["weights/deleted-last-release.gguf"],
+        )
+
+
+def test_worker_import_forwards_selected_files_to_the_fresh_listing(
+    monkeypatch,
+) -> None:
+    """The persisted selection is re-validated against the re-listed revision."""
+    captured: dict = {}
+
+    def fake_list(**kwargs):
+        """Capture worker list arguments and stop before any download."""
+        captured.update(kwargs)
+        raise RuntimeError("stop-after-list")
+
+    monkeypatch.setattr(model_import, "list_import_snapshot", fake_list)
+    worker = types.SimpleNamespace(
+        dataset=types.SimpleNamespace(set_async_task_progress=lambda *_a: None),
+        s3=object(),
+    )
+    params = {
+        "tenant": "default",
+        "model_id": "model-id",
+        "version": "v1",
+        "source": "huggingface",
+        "repo_id": "owner/demo",
+        "resolved_revision": "abc123",
+        "bundle_uri": "s3://nereidforge/models/model-id/imports/task-1/",
+        "selected_files": ["config.json", "model.gguf"],
+    }
+    with pytest.raises(RuntimeError, match="stop-after-list"):
+        Worker._import_model(
+            worker, types.SimpleNamespace(id="task-1", created_by="tester"), params,
+        )
+    assert captured["selected_files"] == ["config.json", "model.gguf"]
+
+
 def test_modelscope_rejects_unresolved_non_sha_revision(monkeypatch) -> None:
     """An unknown branch name is not recorded as an immutable resolved revision."""
     def fake_json(url, **_kwargs):

@@ -1522,6 +1522,13 @@ class Worker:
         metadata["primary_file"] = str(params.get("primary_file", ""))
         metadata["artifact_format"] = str(params.get("artifact_format", ""))
 
+        # Operator-selected subset from the preview UI; None means the whole
+        # resolved revision (legacy tasks). The fresh listing re-validates
+        # every path and enforces the byte budget on the selected subset.
+        selected_files = params.get("selected_files")
+        if selected_files is not None and not isinstance(selected_files, list):
+            raise ValueError("model import selected_files must be a list")
+
         # The encrypted handoff exists only for this worker invocation. Task
         # APIs mask it while active, and every terminal transition removes it.
         encrypted_token = str(params.get("source_token_encrypted", "") or "")
@@ -1538,6 +1545,7 @@ class Worker:
             s3=self.s3,
             tenant=tenant,
             nfs_roots=nfs_roots,
+            selected_files=selected_files,
         )
         prepared = prepare_artifact_manifest(
             ((item.path, item.size) for item in snapshot.files),

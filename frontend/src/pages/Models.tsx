@@ -1,7 +1,7 @@
 // Copyright (C) 2026 NereidAI
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Table, Button, Space, Modal, Form, Input, Select, AutoComplete, Card, Upload, Tag, Tooltip, Typography, Progress, Spin, Empty, Alert, Popconfirm } from 'antd';
 import { DownOutlined, CloudServerOutlined, CloudUploadOutlined, UploadOutlined, StopOutlined, EyeOutlined, ExperimentOutlined, InboxOutlined, DeleteOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
@@ -141,6 +141,9 @@ const Models: React.FC = () => {
   const [importPreview, setImportPreview] = useState<ModelImportPreview | null>(null);
   const [importPreviewError, setImportPreviewError] = useState<string | null>(null);
   const [importPrimaryCandidates, setImportPrimaryCandidates] = useState<string[]>([]);
+  // Checked subset of preview file paths. Empty means "none chosen" while a
+  // preview is shown; a fresh successful preview defaults to every file.
+  const [selectedImportFiles, setSelectedImportFiles] = useState<string[]>([]);
   const [deployTarget, setDeployTarget] = useState<{ modelId: string; version: string } | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [artifactCatalog, setArtifactCatalog] = useState<ArtifactFormatCatalog | null>(null);
@@ -216,6 +219,17 @@ const Models: React.FC = () => {
       .concat(importPreview?.primary_file ? [importPreview.primary_file] : [])
       .concat(importPrimaryCandidates),
   )).map(path => ({ value: path }));
+
+  // Sum the checked subset so the operator sees the exact download footprint
+  // before submitting; the backend re-enforces storage.model_import_max_bytes.
+  const selectedImportSize = useMemo(() => {
+    if (!importPreview) return 0;
+    const chosen = new Set(selectedImportFiles);
+    return importPreview.files.reduce(
+      (sum, file) => (chosen.has(file.path) ? sum + Number(file.size || 0) : sum),
+      0,
+    );
+  }, [importPreview, selectedImportFiles]);
 
   useEffect(() => {
     modelApi.getServingRuntimes().then((res) => setRuntimes(res.data.items ?? [])).catch(() => {});
@@ -316,6 +330,7 @@ const Models: React.FC = () => {
     setImportPreview(null);
     setImportPreviewError(null);
     setImportPrimaryCandidates([]);
+    setSelectedImportFiles([]);
     setPreviewingImport(false);
     setUploading(false);
     setUploadProgress(0);
@@ -346,6 +361,7 @@ const Models: React.FC = () => {
     importPreviewSequence.current += 1;
     setImportPreview(null);
     setImportPreviewError(null);
+    setSelectedImportFiles([]);
     setPreviewingImport(false);
   };
 
@@ -394,6 +410,7 @@ const Models: React.FC = () => {
     setPreviewingImport(true);
     setImportPreview(null);
     setImportPreviewError(null);
+    setSelectedImportFiles([]);
     try {
       const response = await modelApi.previewVersionImport(
         selectedModel.id,
@@ -401,6 +418,9 @@ const Models: React.FC = () => {
       );
       if (sequence !== importPreviewSequence.current) return;
       setImportPreview(response.data);
+      // Default to the full manifest so a normal import keeps existing
+      // behavior; the operator can uncheck large unwanted quantizations.
+      setSelectedImportFiles(response.data.files.map(file => file.path));
       setImportPrimaryCandidates([]);
     } catch (e: unknown) {
       if (sequence !== importPreviewSequence.current) return;
@@ -485,6 +505,13 @@ const Models: React.FC = () => {
       message.warning(t('pages.models.importPreviewRequired'));
       return;
     }
+    // NFS registers the whole approved directory in place and has no copy
+    // subset, so selection applies only to HuggingFace/ModelScope/S3 imports.
+    const supportsFileSelection = values.import_source !== 'nfs';
+    if (supportsFileSelection && selectedImportFiles.length === 0) {
+      message.warning(t('pages.models.importSelectAtLeastOne'));
+      return;
+    }
     const modelId = selectedModel.id;
     const session = uploadSession.current;
     const isCurrentSession = () => (
@@ -494,6 +521,10 @@ const Models: React.FC = () => {
     try {
       const response = await modelApi.createVersionImport(modelId, {
         ...buildImportRequest(values, importPreview.resolved_revision),
+        // Send the explicit checked subset for copy-based sources; omit for
+        // NFS, whose approved directory is registered as a whole. The backend
+        // normalizes and re-validates every path against the fresh listing.
+        selected_files: supportsFileSelection ? selectedImportFiles : undefined,
         version: String(values.version || '').trim(),
         description: values.description || '',
         metadata: {
@@ -1577,6 +1608,45 @@ const Models: React.FC = () => {
                     format: importPreview.artifact_format,
                   })}
                 </Typography.Text>
+                {uploadImportSource !== 'nfs' && (
+                  <>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {t('pages.models.importFileSelectionHint')}
+                    </Typography.Text>
+                    <Space
+                      size={8}
+                      wrap
+                      style={{ width: '100%', justifyContent: 'space-between' }}
+                    >
+                      <Typography.Text strong>
+                        {t('pages.models.importSelectedSummary', {
+                          count: selectedImportFiles.length,
+                          total: importPreview.files.length,
+                          size: formatBytes(selectedImportSize),
+                        })}
+                      </Typography.Text>
+                      <Space size={0}>
+                        <Button
+                          size="small"
+                          type="link"
+                          onClick={() => setSelectedImportFiles(
+                            importPreview.files.map(file => file.path),
+                          )}
+                        >
+                          {t('pages.models.importSelectAll')}
+                        </Button>
+                        <Button
+                          size="small"
+                          type="link"
+                          disabled={selectedImportFiles.length === 0}
+                          onClick={() => setSelectedImportFiles([])}
+                        >
+                          {t('pages.models.importClearSelection')}
+                        </Button>
+                      </Space>
+                    </Space>
+                  </>
+                )}
                 {importPreview.resolved_revision && (
                   <Typography.Text
                     copyable={{ text: importPreview.resolved_revision }}
@@ -1594,6 +1664,10 @@ const Models: React.FC = () => {
                   rowKey="path"
                   size="small"
                   dataSource={importPreview.files}
+                  rowSelection={uploadImportSource === 'nfs' ? undefined : {
+                    selectedRowKeys: selectedImportFiles,
+                    onChange: keys => setSelectedImportFiles(keys.map(String)),
+                  }}
                   pagination={{ pageSize: 5, showSizeChanger: false, size: 'small' }}
                   scroll={{ x: 'max-content' }}
                   columns={[
@@ -1630,7 +1704,15 @@ const Models: React.FC = () => {
                 type="primary"
                 htmlType="submit"
                 loading={uploading}
-                disabled={isRemoteImport && previewingImport}
+                disabled={
+                  (isRemoteImport && previewingImport)
+                  || (
+                    isRemoteImport
+                    && uploadImportSource !== 'nfs'
+                    && !!importPreview
+                    && selectedImportFiles.length === 0
+                  )
+                }
               >
                 {isRemoteImport
                   ? t('pages.models.startImport')
