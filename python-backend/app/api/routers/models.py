@@ -7,11 +7,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Annotated, Any, Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.helpers import (
     error,
@@ -61,7 +61,6 @@ from app.services.serving import (
     LlamaCppSpecType,
     RUNTIME_LLAMA_CPP_RPC,
     RUNTIME_VLLM,
-    RpcDeployBackend,
     VllmDistributedBackend,
     VllmDtype,
     VllmKvCacheDtype,
@@ -70,7 +69,6 @@ from app.services.serving import (
     is_vllm_runtime,
     normalize_llama_cpp_options,
     normalize_node_name,
-    normalize_rpc_deploy_backend,
     normalize_rpc_endpoints,
     normalize_vllm_options,
     redact_llama_cpp_options_for_metadata,
@@ -659,12 +657,6 @@ class VllmDeployOptions(BaseModel):
     )
 
 
-RpcBackendInput = Annotated[
-    Optional[RpcDeployBackend],
-    BeforeValidator(normalize_rpc_deploy_backend),
-]
-
-
 class DeployRequest(BaseModel):
     """Deploy model version request body."""
     target: Optional[str] = "cpu"
@@ -762,7 +754,11 @@ class DeployRequest(BaseModel):
             "to list one or more currently unleased enabled NF-managed Workers "
             "with node metadata and at most one Worker per node. 'auto' selects "
             "one currently unleased enabled NF-managed Worker and requires "
-            "rpc_servers to be empty."
+            "rpc_servers to be empty. The accelerator stack is an attribute of "
+            "the chosen Worker, so callers never declare it: each managed "
+            "Worker directory entry declares the vendor and userspace backend "
+            "its Deployment actually runs, and NF verifies that pairing against "
+            "the live Deployment before scaling."
         ),
     )
     rpc_worker_nodes: list[str] = Field(
@@ -772,21 +768,6 @@ class DeployRequest(BaseModel):
             "Optional node filter for rpc_selection=auto: only enabled managed "
             "RPC Workers whose directory node is listed are eligible. Requires "
             "auto mode; empty considers every enabled managed Worker."
-        ),
-    )
-    rpc_backend: RpcBackendInput = Field(
-        default=None,
-        description=(
-            "Required for GGUF/llama.cpp RPC deployments: the deploying user "
-            "must explicitly choose vulkan, cuda, hip, sycl, or cpu. Auto mode "
-            "selects only an enabled managed Profile whose declared backend "
-            "matches; known managed endpoints in selected/manual mode are "
-            "checked too. Legacy managed entries whose directory backend is "
-            "unknown accept the explicit token as a deployment assertion but "
-            "remain outside live drift verification until an administrator "
-            "declares their backend. NF never silently falls back to another "
-            "backend. Unmanaged manual endpoints record the value as a user "
-            "declaration only. Rejected for non-GGUF runtimes."
         ),
     )
     domain: Optional[str] = Field(
@@ -2232,11 +2213,6 @@ async def deploy_model_version(
                 seen_worker_nodes.add(candidate)
                 rpc_worker_nodes.append(candidate)
         rpc_worker_nodes.sort()
-        rpc_backend = normalize_rpc_deploy_backend(req.rpc_backend)
-        if artifact_fmt != FORMAT_GGUF and rpc_backend is not None:
-            raise ValueError(
-                "rpc_backend applies only to the GGUF/llama.cpp RPC runtime"
-            )
         if model_uri.startswith("nfs://"):
             from app.services.model_import import configured_nfs_roots, parse_nfs_uri
 
@@ -2317,11 +2293,6 @@ async def deploy_model_version(
                 raise ValueError(
                     "rpc_worker_nodes applies only when rpc_selection is auto"
                 )
-            if not rpc_backend:
-                raise ValueError(
-                    "rpc_backend is required for GGUF/llama.cpp RPC deployments; "
-                    "explicitly choose vulkan, cuda, hip, sycl, or cpu"
-                )
             from app.services.rpc_workers import managed_bindings
 
             bindings = managed_bindings(syscfg)
@@ -2344,18 +2315,8 @@ async def deploy_model_version(
                         not rpc_worker_nodes
                         or binding.get("node") in set(rpc_worker_nodes)
                     )
-                    and (
-                        not rpc_backend
-                        or binding.get("backend") == rpc_backend
-                    )
                 }
                 if not enabled:
-                    if rpc_backend:
-                        raise ValueError(
-                            f"automatic RPC selection found no enabled NF-managed "
-                            f"RPC Worker Profile with rpc_backend={rpc_backend!r}; "
-                            "NF does not silently select another backend"
-                        )
                     if rpc_worker_nodes:
                         raise ValueError(
                             "automatic RPC selection found no enabled NF-managed "
@@ -2425,27 +2386,10 @@ async def deploy_model_version(
                     selected_by_node[endpoint_node] = endpoint
             else:
                 rpc_servers = normalize_rpc_endpoints(req.rpc_servers, required=True)
-            mismatched_backends = sorted({
-                endpoint
-                for endpoint in rpc_servers
-                if endpoint in bindings
-                and bindings[endpoint].get("backend", "unknown") != "unknown"
-                and bindings[endpoint].get("backend") != rpc_backend
-            })
-            if mismatched_backends:
-                raise ValueError(
-                    f"rpc_backend={rpc_backend!r} requires matching managed "
-                    "RPC Worker Profiles; mismatched endpoints: "
-                    + ", ".join(mismatched_backends)
-                )
-            legacy_unverified_backends = sorted({
-                endpoint
-                for endpoint in rpc_servers
-                if endpoint in bindings
-                and bindings[endpoint].get("backend", "unknown") == "unknown"
-            })
-            if legacy_unverified_backends:
-                warnings.append("rpc_backend_legacy_directory_unverified")
+            # No deploy-time backend cross-check: the selected Worker's own
+            # directory entry is the single source of truth for its userspace
+            # stack, and rpc_worker_client verifies that declaration against the
+            # live Deployment before NF scales anything.
             selected_device_groups: dict[str, str] = {}
             for endpoint in rpc_servers:
                 binding = bindings.get(endpoint)
@@ -2494,10 +2438,6 @@ async def deploy_model_version(
             if req.rpc_worker_nodes:
                 raise ValueError(
                     "rpc_worker_nodes applies only to the llama.cpp RPC runtime"
-                )
-            if rpc_backend is not None:
-                raise ValueError(
-                    "rpc_backend applies only to the llama.cpp RPC runtime"
                 )
             if req.rpc_servers:
                 raise ValueError("rpc_servers apply only to the llama.cpp RPC runtime")
@@ -2648,7 +2588,6 @@ async def deploy_model_version(
         "nodes": nodes,
         "colocate_predictor": bool(req.colocate_predictor),
         "rpc_worker_nodes": rpc_worker_nodes,
-        "rpc_backend": rpc_backend or "",
         "gpu_count": req.gpu_count,
         "cpu_request": (req.cpu_request or "").strip(),
         "memory_request": (req.memory_request or "").strip(),

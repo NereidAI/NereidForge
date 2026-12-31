@@ -58,10 +58,11 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
     memory_request: '32Gi',
     tensor_parallel_size: 4,
     max_model_len: 8192,
-    rpc_backend: 'vulkan',
     rpc_servers: ['worker:50052'],
   }, 'llama-rpc');
   // The GGUF main predictor is CPU-only but accepts explicit node placement.
+  // There is no rpc_backend key: the Worker the operator picks carries its own
+  // stack, so the deploy request never names one.
   assert.deepEqual(gguf, {
     gpu: 'cpu',
     gpu_count: 1,
@@ -69,14 +70,21 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
     cpu_request: '8',
     memory_request: '32Gi',
     max_model_len: 8192,
-    rpc_backend: 'vulkan',
     rpc_selection: 'manual',
     rpc_servers: ['worker:50052'],
   });
   assert.equal(Object.hasOwn(gguf, 'tensor_parallel_size'), false);
 
-  const ggufAuto = buildServingDeployOptions({
+  // A stale or hand-written rpc_backend on the form values is dropped rather
+  // than forwarded, so an old persisted draft cannot resurrect the selector.
+  const staleBackend = buildServingDeployOptions({
+    gpu: 'nvidia',
     rpc_backend: 'cuda',
+    rpc_servers: ['worker:50052'],
+  }, 'llama-rpc');
+  assert.equal(Object.hasOwn(staleBackend, 'rpc_backend'), false);
+
+  const ggufAuto = buildServingDeployOptions({
     rpc_selection: 'auto',
     rpc_servers: ['stale:50052'],
     rpc_worker_nodes: [' nuc ', 'amd-9060xt', 'nuc', ''],
@@ -84,10 +92,8 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
   assert.deepEqual(ggufAuto.rpc_servers, []);
   assert.equal(ggufAuto.rpc_selection, 'auto');
   assert.deepEqual(ggufAuto.rpc_worker_nodes, ['amd-9060xt', 'nuc']);
-  assert.equal(ggufAuto.rpc_backend, 'cuda');
 
   const ggufSelected = buildServingDeployOptions({
-    rpc_backend: 'sycl',
     rpc_selection: 'selected',
     rpc_servers: [' worker:50052 ', 'worker:50052', 'other:50052'],
     rpc_worker_nodes: ['ignored-node'],
@@ -95,11 +101,9 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
   assert.equal(ggufSelected.rpc_selection, 'selected');
   assert.deepEqual(ggufSelected.rpc_servers, ['worker:50052', 'other:50052']);
   assert.equal(Object.hasOwn(ggufSelected, 'rpc_worker_nodes'), false);
-  assert.equal(ggufSelected.rpc_backend, 'sycl');
 
   const ggufCandidates = buildServingDeployOptions({
     nodes: [' nuc ', 'amd-9060xt', 'nuc'],
-    rpc_backend: 'hip',
     rpc_selection: 'manual',
     rpc_servers: ['worker:50052'],
   }, 'llama-rpc');
@@ -110,7 +114,6 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
     node: 'ignored-node',
     nodes: ['ignored-node'],
     colocate_predictor: true,
-    rpc_backend: 'cpu',
     rpc_selection: 'auto',
     rpc_worker_nodes: ['ignored-node'],
   }, 'llama-rpc');
@@ -121,24 +124,19 @@ test('deploy payload options enforce vLLM, llama.cpp, and vision invariants', ()
 
   const ggufNodeWins = buildServingDeployOptions({
     node: 'nuc', nodes: ['amd-9060xt'], colocate_predictor: false,
-    rpc_backend: 'vulkan',
   }, 'llama-rpc');
   assert.equal(ggufNodeWins.node, 'nuc');
   assert.equal(Object.hasOwn(ggufNodeWins, 'nodes'), false);
 
-  // A GGUF deploy without an explicit profile cannot be submitted at all.
-  assert.throws(
-    () => buildServingDeployOptions({ rpc_servers: ['worker:50052'] }, 'llama-rpc'),
-    /rpc_backend is required for GGUF\/llama\.cpp RPC deployments/,
-  );
-  // 'unknown' is directory metadata only, never a deployable filter token.
-  assert.throws(
-    () => buildServingDeployOptions({ rpc_backend: 'unknown' }, 'llama-rpc'),
-    /rpc_backend is required for GGUF\/llama\.cpp RPC deployments/,
-  );
-  // vLLM and vision modes never require (nor carry) an RPC backend.
-  assert.equal(Object.hasOwn(buildServingDeployOptions({}, 'vllm'), 'rpc_backend'), false);
-  assert.equal(Object.hasOwn(buildServingDeployOptions({}, 'vision'), 'rpc_backend'), false);
+  // No mode ever carries a deploy-time backend selector, whether or not a
+  // caller tried to provide one.
+  for (const mode of ['llama-rpc', 'vllm', 'vision']) {
+    assert.equal(
+      Object.hasOwn(buildServingDeployOptions({ rpc_backend: 'sycl' }, mode), 'rpc_backend'),
+      false,
+      `${mode} deploy must not carry rpc_backend`,
+    );
+  }
 
   const vllm = buildServingDeployOptions({
     gpu: 'cpu', node: 'gpu-a', gpu_count: 2, tensor_parallel_size: 2,
@@ -494,11 +492,55 @@ test('managed Worker selection defaults and enforces availability and one per no
   );
 });
 
-test('RPC backend profiles filter workers and fail closed on managed mismatch', () => {
+test('vendor decides the backend list and selection ignores backend filters', () => {
   const {
-    filterRpcWorkersByBackend,
+    RPC_BACKEND_BY_VENDOR,
+    RPC_VENDOR_LABELS,
+    RPC_BACKEND_LABELS,
+    rpcBackendOptionsForVendor,
+    normalizeRpcWorkerVendor,
+    normalizeRpcWorkerBackend,
     validateSelectedRpcWorkers,
   } = loadServingUtils();
+
+  // The pairing table is the contract: Vulkan runs everywhere, the native stack
+  // is vendor-private, and a CPU Worker runs on the CPU backend only.
+  assert.deepEqual(Object.keys(RPC_BACKEND_BY_VENDOR).sort(), Object.keys(RPC_VENDOR_LABELS).sort());
+  assert.deepEqual(RPC_BACKEND_BY_VENDOR.amd, ['vulkan', 'hip']);
+  assert.deepEqual(RPC_BACKEND_BY_VENDOR.nvidia, ['vulkan', 'cuda']);
+  assert.deepEqual(RPC_BACKEND_BY_VENDOR.intel, ['vulkan', 'sycl']);
+  assert.deepEqual(RPC_BACKEND_BY_VENDOR.cpu, ['cpu']);
+  for (const vendor of Object.keys(RPC_BACKEND_BY_VENDOR)) {
+    assert.equal(
+      RPC_BACKEND_BY_VENDOR[vendor].includes('vulkan') || vendor === 'cpu',
+      true,
+      `${vendor} must be able to run Vulkan (or be CPU-only)`,
+    );
+  }
+
+  // The Settings form derives its backend select from the chosen vendor: no
+  // vendor yields no options, and Vulkan is always the first entry so it is
+  // the default an operator keeps.
+  assert.deepEqual(rpcBackendOptionsForVendor(undefined), []);
+  assert.deepEqual(rpcBackendOptionsForVendor(''), []);
+  assert.equal(rpcBackendOptionsForVendor('amd')[0], 'vulkan');
+  assert.deepEqual(rpcBackendOptionsForVendor('AMD'), ['vulkan', 'hip']);
+  assert.deepEqual(rpcBackendOptionsForVendor('intel'), ['vulkan', 'sycl']);
+  assert.deepEqual(rpcBackendOptionsForVendor('nvidia'), ['vulkan', 'cuda']);
+
+  // Product names are shared with the deploy dialog through one label map.
+  assert.equal(RPC_BACKEND_LABELS.hip, 'HIP');
+  assert.equal(RPC_VENDOR_LABELS.intel, 'Intel');
+
+  // Persisted metadata canonicalizes to a legal token or '' (not yet chosen);
+  // the old 'unknown' token collapses instead of being re-introduced.
+  assert.equal(normalizeRpcWorkerVendor(' AMD '), 'amd');
+  assert.equal(normalizeRpcWorkerVendor('unknown'), '');
+  assert.equal(normalizeRpcWorkerVendor(undefined), '');
+  assert.equal(normalizeRpcWorkerBackend('CUDA'), 'cuda');
+  assert.equal(normalizeRpcWorkerBackend('unknown'), '');
+  assert.equal(normalizeRpcWorkerBackend(42), '');
+
   const workers = [
     {
       endpoint: 'nv:50052', node: 'node-n', deployment_name: 'rpc-nv',
@@ -518,74 +560,28 @@ test('RPC backend profiles filter workers and fail closed on managed mismatch', 
       enabled: true, available: true, vendor: 'intel', backend: 'sycl',
       device_group: 'igpu0',
     },
-    {
-      // Legacy entry without any backend metadata.
-      endpoint: 'legacy:50052', node: 'node-l', deployment_name: 'rpc-legacy',
-      enabled: true, available: true,
-    },
-    {
-      endpoint: 'unknown:50052', node: 'node-u', deployment_name: 'rpc-unknown',
-      enabled: true, available: true, backend: 'unknown',
-    },
   ];
 
-  // Missing, empty, and explicit-unknown filters return every entry (a copy).
-  assert.equal(filterRpcWorkersByBackend(workers, undefined).length, 6);
-  assert.equal(filterRpcWorkersByBackend(workers, '').length, 6);
-  assert.equal(filterRpcWorkersByBackend(workers, 'unknown').length, 6);
-
-  // An active filter keeps only exact (case-insensitive) backend matches.
+  // Every declared Worker is selectable regardless of its stack, and the
+  // validator no longer takes a backend argument: a deploy-time filter would
+  // be a second source of truth next to the Worker's own declaration.
+  assert.equal(validateSelectedRpcWorkers(['amd:50052'], workers), null);
+  assert.equal(validateSelectedRpcWorkers(['nv:50052'], workers), null);
+  assert.equal(validateSelectedRpcWorkers(['intel-sycl:50052'], workers), null);
+  assert.equal(validateSelectedRpcWorkers(['intel-vk:50052'], workers), null);
+  // The shared device group across two stacks on one card is still exclusive.
   assert.deepEqual(
-    filterRpcWorkersByBackend(workers, 'cuda').map(w => w.endpoint),
-    ['nv:50052'],
-  );
-  assert.deepEqual(
-    filterRpcWorkersByBackend(workers, 'VULKAN').map(w => w.endpoint),
-    ['intel-vk:50052'],
-  );
-  assert.deepEqual(
-    filterRpcWorkersByBackend(workers, 'sycl').map(w => w.endpoint),
-    ['intel-sycl:50052'],
-  );
-  // Missing and explicit-unknown profiles are excluded under an active filter.
-  assert.deepEqual(
-    filterRpcWorkersByBackend(workers, 'cpu').map(w => w.endpoint),
-    [],
-  );
-
-  // Without the third argument the legacy validation behavior is unchanged:
-  // missing/unknown backend metadata is accepted.
-  assert.equal(validateSelectedRpcWorkers(['legacy:50052'], workers), null);
-  assert.equal(validateSelectedRpcWorkers(['unknown:50052'], workers), null);
-
-  // Legacy entries carry no verifiable backend: with an explicit filter the
-  // user's token is recorded as a per-deployment assertion instead of failing.
-  assert.equal(validateSelectedRpcWorkers(['legacy:50052'], workers, 'vulkan'), null);
-  assert.equal(validateSelectedRpcWorkers(['unknown:50052'], workers, 'cpu'), null);
-
-  // Known-different metadata still fails closed with both tokens reported.
-  assert.deepEqual(
-    validateSelectedRpcWorkers(['amd:50052'], workers, 'cuda'),
+    validateSelectedRpcWorkers(['intel-vk:50052', 'intel-sycl:50052'], workers),
     {
-      code: 'backend_mismatch',
-      endpoint: 'amd:50052',
-      backend: 'hip',
-      expectedBackend: 'cuda',
+      code: 'duplicate_device_group',
+      endpoint: 'intel-sycl:50052',
+      deviceGroup: 'igpu0',
+      owner: 'intel-vk:50052',
     },
   );
+  // The managed/enabled check is unchanged and still first.
   assert.deepEqual(
-    validateSelectedRpcWorkers(['nv:50052'], workers, 'hip'),
-    {
-      code: 'backend_mismatch',
-      endpoint: 'nv:50052',
-      backend: 'cuda',
-      expectedBackend: 'hip',
-    },
-  );
-
-  // The managed/enabled check still precedes the backend check.
-  assert.deepEqual(
-    validateSelectedRpcWorkers(['external:50052'], workers, 'cuda'),
+    validateSelectedRpcWorkers(['external:50052'], workers),
     { code: 'not_managed', endpoint: 'external:50052' },
   );
 });
@@ -704,54 +700,6 @@ test('RPC selection enforces device-group occupancy and live backend drift', () 
 
   // Legacy entries without computed occupancy/drift remain valid.
   assert.equal(validateSelectedRpcWorkers(['legacy:50052'], workers), null);
-});
-
-test('rpc_backend is mandatory for llama-rpc and omitted for other modes', () => {
-  const { buildServingDeployOptions } = loadServingUtils();
-
-  const included = buildServingDeployOptions({
-    rpc_selection: 'selected',
-    rpc_servers: ['nv:50052'],
-    rpc_backend: 'sycl',
-  }, 'llama-rpc');
-  assert.equal(included.rpc_backend, 'sycl');
-
-  // Tokens canonicalize from surrounding whitespace/case.
-  assert.equal(
-    buildServingDeployOptions({ rpc_backend: ' CUDA ' }, 'llama-rpc').rpc_backend,
-    'cuda',
-  );
-
-  // A GGUF deploy without a concrete profile must not reach the API: empty,
-  // 'unknown', out-of-vocabulary, and non-string values all fail closed here.
-  for (const invalid of [undefined, null, '', '   ', 'unknown', 'metal', 42, true]) {
-    assert.throws(
-      () => buildServingDeployOptions({ rpc_backend: invalid }, 'llama-rpc'),
-      /rpc_backend is required for GGUF\/llama\.cpp RPC deployments/,
-      `expected rejection for ${JSON.stringify(invalid)}`,
-    );
-  }
-
-  // rpc_backend is meaningless outside GGUF/llama-rpc mode and is never sent.
-  const vllm = buildServingDeployOptions(
-    { gpu: 'nvidia', rpc_backend: 'cuda' },
-    'vllm',
-  );
-  assert.equal(Object.hasOwn(vllm, 'rpc_backend'), false);
-  const vision = buildServingDeployOptions({ rpc_backend: 'cpu' }, 'vision');
-  assert.equal(Object.hasOwn(vision, 'rpc_backend'), false);
-
-  // Auto mode keeps its existing invariants while carrying the filter.
-  const auto = buildServingDeployOptions({
-    rpc_selection: 'auto',
-    rpc_backend: 'vulkan',
-    rpc_servers: ['stale:50052'],
-    rpc_worker_nodes: ['node-i'],
-  }, 'llama-rpc');
-  assert.equal(auto.rpc_backend, 'vulkan');
-  assert.equal(auto.rpc_selection, 'auto');
-  assert.deepEqual(auto.rpc_servers, []);
-  assert.deepEqual(auto.rpc_worker_nodes, ['node-i']);
 });
 
 test('RPC validation enforces presence, the 16-endpoint cap, and URL-free host:port', () => {

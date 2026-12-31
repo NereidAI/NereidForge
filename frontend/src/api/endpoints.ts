@@ -4,7 +4,6 @@
 import apiClient from './client';
 import type {
   LlamaCppDeployValues,
-  RpcBackendSelection,
   RpcWorkerBackend,
   RpcWorkerBackendState,
   RpcWorkerVendor,
@@ -12,9 +11,8 @@ import type {
 
 // RPC backend-profile token unions are owned by the pure serving helper module;
 // re-export them from the API surface so pages and components import the full
-// RPC contract (directory entries, deploy filter, admin form) from one place.
+// RPC contract (directory entries, admin form, live drift state) from one place.
 export type {
-  RpcBackendSelection,
   RpcWorkerBackend,
   RpcWorkerBackendState,
   RpcWorkerVendor,
@@ -463,8 +461,6 @@ export const modelApi = {
     rpc_servers?: string[];
     rpc_selection?: 'auto' | 'manual' | 'selected';
     rpc_worker_nodes?: string[];
-    /** Optional GGUF/llama-rpc backend-profile filter (vulkan|cuda|hip|sycl|cpu). */
-    rpc_backend?: RpcBackendSelection;
     domain?: string;
     model_uri?: string;
   }) => {
@@ -485,9 +481,6 @@ export const modelApi = {
       ...(opts?.rpc_worker_nodes?.length
         ? { rpc_worker_nodes: opts.rpc_worker_nodes }
         : {}),
-      // Omit the backend filter unless the caller supplied a real profile;
-      // empty/'unknown' values never reach the wire.
-      ...(opts?.rpc_backend ? { rpc_backend: opts.rpc_backend } : {}),
       ...(opts?.cpu_request ? { cpu_request: opts.cpu_request } : {}),
       ...(opts?.memory_request ? { memory_request: opts.memory_request } : {}),
       ...(opts?.tensor_parallel_size !== undefined

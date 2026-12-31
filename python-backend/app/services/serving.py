@@ -31,14 +31,24 @@ _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", re.IGNORECASE)
 _NODE_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 RPC_WORKER_DIRECTORY_LIMIT = 64
 # RpcWorkerVendor identifies the silicon family behind an administrator profile.
-RpcWorkerVendor = Literal["nvidia", "amd", "intel", "cpu", "unknown"]
+# There is deliberately no 'unknown' member: the vendor is what decides which
+# userspace backends a Worker may run at all, so a directory entry that does
+# not name one carries no usable information.
+RpcWorkerVendor = Literal["nvidia", "amd", "intel", "cpu"]
 # RpcWorkerBackend identifies the ggml RPC userspace backend baked into a Worker.
-RpcWorkerBackend = Literal["vulkan", "cuda", "hip", "sycl", "cpu", "unknown"]
-# RpcDeployBackend is the explicit deploy-time filter; unknown is directory-only.
-RpcDeployBackend = Literal["vulkan", "cuda", "hip", "sycl", "cpu"]
+RpcWorkerBackend = Literal["vulkan", "cuda", "hip", "sycl", "cpu"]
 RPC_WORKER_VENDORS = frozenset(get_args(RpcWorkerVendor))
 RPC_WORKER_BACKENDS = frozenset(get_args(RpcWorkerBackend))
-RPC_DEPLOY_BACKENDS = frozenset(get_args(RpcDeployBackend))
+# RPC_BACKEND_BY_VENDOR is the single source of truth for legal vendor/backend
+# pairings. Vulkan runs on every vendor (Mesa RADV on AMD, ANV on Intel, the
+# generic path on NVIDIA); cuda/hip/sycl are vendor-private stacks that must
+# never be mixed across silicon families. A CPU Worker runs on the CPU backend.
+RPC_BACKEND_BY_VENDOR: dict[RpcWorkerVendor, frozenset[RpcWorkerBackend]] = {
+    "amd": frozenset({"vulkan", "hip"}),
+    "nvidia": frozenset({"vulkan", "cuda"}),
+    "intel": frozenset({"vulkan", "sycl"}),
+    "cpu": frozenset({"cpu"}),
+}
 _RPC_DEVICE_GROUP = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _HOST_PORT = re.compile(
     r"(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):(?P<port>[0-9]{1,5})"
@@ -522,8 +532,15 @@ def normalize_node_name(value: object, *, field_name: str = "node") -> str:
 
 
 def normalize_rpc_worker_vendor(value: object) -> RpcWorkerVendor:
-    """Normalize an administrator-declared RPC Worker silicon vendor."""
-    vendor = str(value or "unknown").strip().lower() or "unknown"
+    """Normalize an administrator-declared RPC Worker silicon vendor.
+
+    The vendor is mandatory: an absent or unrecognized token is a hard error
+    rather than a silent placeholder, because every later decision (which
+    backends are legal, which device group owns the silicon) depends on it.
+    """
+    vendor = str(value or "").strip().lower()
+    if not vendor:
+        raise ValueError("vendor is required: choose nvidia, amd, intel, or cpu")
     if vendor not in RPC_WORKER_VENDORS:
         raise ValueError(
             "vendor must be one of: " + ", ".join(sorted(RPC_WORKER_VENDORS))
@@ -532,13 +549,39 @@ def normalize_rpc_worker_vendor(value: object) -> RpcWorkerVendor:
 
 
 def normalize_rpc_worker_backend(value: object) -> RpcWorkerBackend:
-    """Normalize an administrator-declared ggml RPC userspace backend."""
-    backend = str(value or "unknown").strip().lower() or "unknown"
+    """Normalize an administrator-declared ggml RPC userspace backend.
+
+    The backend is mandatory and must belong to ``RPC_WORKER_BACKENDS``.
+    ``validate_rpc_vendor_backend`` is what additionally restricts it to the
+    backends the declared vendor can actually drive.
+    """
+    backend = str(value or "").strip().lower()
+    if not backend:
+        raise ValueError(
+            "backend is required: choose vulkan, cuda, hip, sycl, or cpu"
+        )
     if backend not in RPC_WORKER_BACKENDS:
         raise ValueError(
             "backend must be one of: " + ", ".join(sorted(RPC_WORKER_BACKENDS))
         )
     return backend  # type: ignore[return-value]
+
+
+def validate_rpc_vendor_backend(
+    vendor: RpcWorkerVendor, backend: RpcWorkerBackend,
+) -> None:
+    """Reject a backend the declared silicon family cannot drive.
+
+    Raises ``ValueError`` naming both tokens so the administrator sees exactly
+    which pairing is impossible instead of a generic enum complaint. Vulkan is
+    legal for every vendor; cuda/hip/sycl are vendor-private.
+    """
+    allowed = RPC_BACKEND_BY_VENDOR.get(vendor, frozenset())
+    if backend not in allowed:
+        raise ValueError(
+            f"vendor {vendor!r} cannot use backend {backend!r}; "
+            f"allowed backends: {', '.join(sorted(allowed)) or 'none'}"
+        )
 
 
 def normalize_rpc_device_group(value: object, endpoint: str) -> str:
@@ -562,27 +605,17 @@ def normalize_rpc_device_group(value: object, endpoint: str) -> str:
     return group
 
 
-def normalize_rpc_deploy_backend(value: object) -> RpcDeployBackend | None:
-    """Normalize the optional deploy-time backend filter."""
-    if value is None or not str(value).strip():
-        return None
-    backend = str(value).strip().lower()
-    if backend not in RPC_DEPLOY_BACKENDS:
-        raise ValueError(
-            "rpc_backend must be one of: " + ", ".join(sorted(RPC_DEPLOY_BACKENDS))
-        )
-    return backend  # type: ignore[return-value]
-
-
 def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
     """Validate RPC suggestions and optional existing-Deployment bindings.
 
     Each entry contains an RPC endpoint, optional descriptive label/node, and
     either no Kubernetes binding or both ``deployment_namespace`` and
     ``deployment_name``. ``service`` defaults to the Deployment name and names
-    the pre-existing Service used for ready-endpoint verification. Endpoints
-    and Deployment bindings are unique. No network probe or topology discovery
-    is performed here.
+    the pre-existing Service used for ready-endpoint verification. Every entry
+    must also declare a ``vendor`` and a ``backend`` that form a legal pairing
+    (see ``RPC_BACKEND_BY_VENDOR``); both are required, never defaulted.
+    Endpoints and Deployment bindings are unique. No network probe or topology
+    discovery is performed here.
     """
     if values is None:
         return []
@@ -614,6 +647,10 @@ def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
         node = normalize_node_name(raw.get("node") or "")
         vendor = normalize_rpc_worker_vendor(raw.get("vendor"))
         backend = normalize_rpc_worker_backend(raw.get("backend"))
+        # Silicon and userspace stack are one decision, not two: the pairing is
+        # validated here so an impossible combination can never reach the
+        # directory, drift checks, or the deploy selector.
+        validate_rpc_vendor_backend(vendor, backend)
         device_group = normalize_rpc_device_group(raw.get("device_group"), endpoint)
         deployment_namespace = normalize_k8s_label(
             raw.get("deployment_namespace"), field_name="deployment_namespace",

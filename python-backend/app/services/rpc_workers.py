@@ -154,10 +154,16 @@ class RpcWorkerLeaseService:
     def _profile_identity(
         endpoint: str, binding: dict[str, str],
     ) -> dict[str, str]:
-        """Return lease-snapshotted vendor/backend/device-group coordinates."""
+        """Return lease-snapshotted vendor/backend/device-group coordinates.
+
+        ``managed_bindings`` normalizes every entry, so vendor and backend are
+        always concrete profile tokens. The empty-string fallbacks only absorb
+        hand-built bindings in tests and make an absent assertion explicit
+        rather than re-introducing an 'unknown' token.
+        """
         return {
-            "vendor": str(binding.get("vendor") or "unknown"),
-            "backend": str(binding.get("backend") or "unknown"),
+            "vendor": str(binding.get("vendor") or ""),
+            "backend": str(binding.get("backend") or ""),
             "device_group": str(binding.get("device_group") or endpoint),
         }
 

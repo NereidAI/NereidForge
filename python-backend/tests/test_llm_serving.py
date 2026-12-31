@@ -556,7 +556,6 @@ def test_gguf_worker_default_memory_fits_a_worker_host(monkeypatch) -> None:
         "model_uri": "s3://nereidforge/models/demo/gguf-v1/",
         "artifact_format": "gguf",
         "gpu": "cpu",
-        "rpc_backend": "vulkan",
         "node": "amd-9060xt",
         "primary_file": "model.gguf",
         "rpc_servers": ["rpc-a.llm-serving.svc.cluster.local:50052"],
@@ -1217,8 +1216,7 @@ def test_gguf_deploy_route_redacts_api_key_from_version_metadata() -> None:
         "/api/v1/models/demo/versions/gguf-v1/deploy",
         json={
             "gpu": "cpu",
-            "rpc_backend": "vulkan",
-            "runtime_type": "kserve-llama-cpp-rpc",
+                "runtime_type": "kserve-llama-cpp-rpc",
             "rpc_selection": "manual",
             "rpc_servers": ["worker-a.lan:50052"],
             "llama_cpp_options": {"parallel": 4, "api_key": api_key},
@@ -1242,8 +1240,7 @@ def test_gguf_deploy_route_redacts_api_key_from_version_metadata() -> None:
         "/api/v1/models/demo/versions/gguf-v1/deploy",
         json={
             "gpu": "cpu",
-            "rpc_backend": "vulkan",
-            "runtime_type": "kserve-llama-cpp-rpc",
+                "runtime_type": "kserve-llama-cpp-rpc",
             "rpc_selection": "manual",
             "rpc_servers": ["worker-a.lan:50052"],
             "llama_cpp_options": {"api_key": "bad key with spaces"},
@@ -1399,18 +1396,22 @@ def test_rpc_worker_directory_is_normalized_and_validated() -> None:
         "endpoint": "Worker-A.LAN:50052",
         "label": "RTX box",
         "node": "gpu-a",
+        "vendor": " NVIDIA ",
+        "backend": " CUDA ",
     }]) == [{
         "endpoint": "worker-a.lan:50052",
         "label": "RTX box",
         "node": "gpu-a",
-        "vendor": "unknown",
-        "backend": "unknown",
+        "vendor": "nvidia",
+        "backend": "cuda",
         "device_group": "worker-a.lan:50052",
     }]
+    # Both entries must be otherwise valid, otherwise the first entry's own
+    # profile validation fails before the duplicate is ever reached.
     with pytest.raises(ValueError, match="duplicate RPC Worker"):
         normalize_rpc_worker_directory([
-            {"endpoint": "worker:50052"},
-            {"endpoint": "worker:50052"},
+            {"endpoint": "worker:50052", "vendor": "amd", "backend": "vulkan"},
+            {"endpoint": "worker:50052", "vendor": "amd", "backend": "hip"},
         ])
     with pytest.raises(ValueError, match="must be a list"):
         normalize_rpc_worker_directory("worker:50052")
@@ -1435,24 +1436,48 @@ def test_rpc_worker_profile_metadata_is_normalized_and_validated() -> None:
     assert entry["backend"] == "vulkan"
     assert entry["device_group"] == "ultra9/arc-b580-0"
 
-    default = normalize_rpc_worker_directory([{
-        "endpoint": "legacy:50052",
-    }])[0]
-    assert default["vendor"] == "unknown"
-    assert default["backend"] == "unknown"
-    assert default["device_group"] == "legacy:50052"
+    # An entry without a declared vendor is rejected, not defaulted to a
+    # placeholder: the vendor is what makes the rest of the contract decidable.
+    with pytest.raises(ValueError, match="vendor is required"):
+        normalize_rpc_worker_directory([{"endpoint": "legacy:50052"}])
 
-    from app.services.serving import normalize_rpc_deploy_backend
+    # Every vendor may run Vulkan; the native stack is vendor-private.
+    from app.services.serving import (
+        RPC_BACKEND_BY_VENDOR,
+        RPC_WORKER_VENDORS,
+        normalize_rpc_worker_directory,
+        validate_rpc_vendor_backend,
+    )
 
-    assert normalize_rpc_deploy_backend(" CUDA ") == "cuda"
-    assert normalize_rpc_deploy_backend("") is None
-    with pytest.raises(ValueError, match="rpc_backend"):
-        normalize_rpc_deploy_backend("opencl")
+    assert set(RPC_BACKEND_BY_VENDOR) == set(RPC_WORKER_VENDORS)
+    assert RPC_BACKEND_BY_VENDOR["amd"] == frozenset({"vulkan", "hip"})
+    assert RPC_BACKEND_BY_VENDOR["nvidia"] == frozenset({"vulkan", "cuda"})
+    assert RPC_BACKEND_BY_VENDOR["intel"] == frozenset({"vulkan", "sycl"})
+    assert RPC_BACKEND_BY_VENDOR["cpu"] == frozenset({"cpu"})
 
+    # The pairing check is the enforcement point for both the API and the
+    # directory: an impossible combination never becomes stored state.
+    validate_rpc_vendor_backend("amd", "hip")
+    validate_rpc_vendor_backend("amd", "vulkan")
+    with pytest.raises(ValueError, match="cannot use backend"):
+        validate_rpc_vendor_backend("amd", "sycl")
+    with pytest.raises(ValueError, match="cannot use backend"):
+        validate_rpc_vendor_backend("nvidia", "hip")
+    with pytest.raises(ValueError, match="cannot use backend"):
+        validate_rpc_vendor_backend("intel", "cuda")
+    with pytest.raises(ValueError, match="cannot use backend"):
+        validate_rpc_vendor_backend("cpu", "vulkan")
+
+    valid_profile = {"vendor": "amd", "backend": "vulkan"}
     invalid_cases = [
+        ({}, "vendor is required"),
+        ({"backend": "vulkan"}, "vendor is required"),
         ({"vendor": "qualcomm"}, "vendor"),
-        ({"backend": "opencl"}, "backend"),
-        ({"device_group": "bad group!"}, "device_group"),
+        (valid_profile | {"backend": "opencl"}, "backend"),
+        (valid_profile | {"backend": "sycl"}, "cannot use backend"),
+        ({"vendor": "nvidia", "backend": "hip"}, "cannot use backend"),
+        ({"vendor": "intel", "backend": "cuda"}, "cannot use backend"),
+        (valid_profile | {"device_group": "bad group!"}, "device_group"),
     ]
     for fields, expected in invalid_cases:
         with pytest.raises(ValueError, match=expected):
@@ -1468,20 +1493,25 @@ def test_rpc_worker_deployment_bindings_are_normalized_and_validated() -> None:
 
     assert normalize_rpc_worker_directory([{
         "endpoint": "RPC-A.llm-serving.svc:50052",
+        "vendor": "amd",
+        "backend": "hip",
         "deployment_namespace": " llm-serving ",
         "deployment_name": "rpc-a",
     }]) == [{
         "endpoint": "rpc-a.llm-serving.svc:50052",
         "label": "",
         "node": "",
-        "vendor": "unknown",
-        "backend": "unknown",
+        "vendor": "amd",
+        "backend": "hip",
         "device_group": "rpc-a.llm-serving.svc:50052",
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-a",
         "service": "rpc-a",
     }]
 
+    # A binding test is only about the binding: every entry carries a valid
+    # vendor/backend pair so profile validation cannot mask the case below.
+    profile = {"vendor": "amd", "backend": "hip"}
     invalid = [
         {"deployment_namespace": "llm-serving"},
         {"deployment_name": "rpc-a"},
@@ -1490,18 +1520,20 @@ def test_rpc_worker_deployment_bindings_are_normalized_and_validated() -> None:
     for fields in invalid:
         with pytest.raises(ValueError):
             normalize_rpc_worker_directory([{
-                "endpoint": "worker:50052", **fields,
+                "endpoint": "worker:50052", **profile, **fields,
             }])
 
     with pytest.raises(ValueError, match="duplicate RPC Worker Deployment"):
         normalize_rpc_worker_directory([
             {
                 "endpoint": "worker-a:50052",
+                **profile,
                 "deployment_namespace": "llm-serving",
                 "deployment_name": "shared",
             },
             {
                 "endpoint": "worker-b:50052",
+                **profile,
                 "deployment_namespace": "llm-serving",
                 "deployment_name": "shared",
             },
@@ -1511,6 +1543,7 @@ def test_rpc_worker_deployment_bindings_are_normalized_and_validated() -> None:
         with pytest.raises(ValueError, match=f"{field} must be a valid Kubernetes DNS label"):
             normalize_rpc_worker_directory([{
                 "endpoint": "worker:50052",
+                **profile,
                 "deployment_namespace": "llm-serving",
                 "deployment_name": "rpc-a",
                 field: "bad.name",
@@ -1546,6 +1579,7 @@ def test_rpc_worker_directory_system_config_is_validated_before_save() -> None:
     service = AdminService(db)
     saved = service.update_system_config({"model_rpc_workers": [{
         "endpoint": "worker-a.lan:50052", "label": "RTX", "node": "gpu-a",
+        "vendor": "nvidia", "backend": "cuda",
     }]})
     assert saved["model_rpc_workers"][0]["endpoint"] == "worker-a.lan:50052"
     assert db.commits == 1
@@ -1553,7 +1587,13 @@ def test_rpc_worker_directory_system_config_is_validated_before_save() -> None:
         service.update_system_config({"model_rpc_workers": [{
             "endpoint": "https://worker-a.lan:50052",
         }]})
-    assert row.value["model_rpc_workers"][0]["endpoint"] == "worker-a.lan:50052"
+    # A missing profile is refused too: the whole replacement is rejected and
+    # the previously stored directory stays untouched.
+    with pytest.raises(ValueError, match="vendor is required"):
+        service.update_system_config({"model_rpc_workers": [{
+            "endpoint": "worker-b.lan:50052",
+        }]})
+    assert len(row.value["model_rpc_workers"]) == 1
     assert db.commits == 1
 
 
@@ -1621,7 +1661,6 @@ def test_worker_gguf_deploy_downloads_only_primary_and_passes_rpc(monkeypatch) -
         "primary_file": "q4/model-q4.gguf",
         "rpc_servers": ["worker:50052"],
         "gpu": "cpu",
-        "rpc_backend": "vulkan",
     }
 
     Worker._deploy_model(worker, types.SimpleNamespace(id="task-gguf-1"), params)

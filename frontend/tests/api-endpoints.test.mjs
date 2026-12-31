@@ -287,7 +287,6 @@ test('GGUF deploy payload carries RPC endpoints and omits tensor parallelism', a
     },
     rpc_selection: 'manual',
     rpc_servers: ['worker.local:50052', '[2001:db8::10]:50052'],
-    rpc_backend: 'vulkan',
   });
 
   const [body] = calls[0].args;
@@ -312,8 +311,10 @@ test('GGUF deploy payload carries RPC endpoints and omits tensor parallelism', a
     'worker.local:50052',
     '[2001:db8::10]:50052',
   ]);
-  // The deploy-layer payload forwards a valid backend filter unchanged.
-  assert.equal(body.rpc_backend, 'vulkan');
+  // The accelerator stack is an attribute of the selected Worker, so the
+  // deploy request must never carry a deploy-time backend selector — even one
+  // a caller tried to smuggle in through the options bag.
+  assert.equal(Object.hasOwn(body, 'rpc_backend'), false);
   assert.equal(Object.hasOwn(body, 'tensor_parallel_size'), false);
 });
 

@@ -60,10 +60,12 @@ def profile_backend_drift_reason(expected: str, deployment: Any) -> str:
     label is tolerated when the image coordinate proves the backend; a missing
     image marker is tolerated when the template label proves it. Contradictory
     label/image values are drift because NF must never silently scale a mutated
-    Worker flavor. Leases carrying ``unknown`` retain legacy behavior.
+    Worker flavor. A lease carrying no backend assertion (empty, or 'unknown'
+    written before directory profile metadata existed) skips drift checking
+    rather than inventing an expectation.
     """
-    wanted = str(expected or "unknown").strip().lower()
-    if wanted == "unknown":
+    wanted = str(expected or "").strip().lower()
+    if not wanted or wanted == "unknown":
         return ""
     label_backend, image_backend = deployment_profile_backend(deployment)
     contradictions: list[str] = []
@@ -256,9 +258,11 @@ class RpcWorkerClient:
 
         This read-only probe never mutates the Deployment. Cluster/API failures
         are normalized to ``unknown`` so the selector can show a warning while
-        the authoritative pre-scale check still fails closed.
+        the authoritative pre-scale check still fails closed. ``expected`` is
+        always a concrete backend token: directory entries cannot be 'unknown',
+        so there is nothing left to skip verification for.
         """
-        wanted = str(expected or "unknown").strip().lower()
+        wanted = str(expected or "").strip().lower()
         result: dict[str, Any] = {
             "backend_state": "not_checked",
             "live_backend": "",
@@ -267,9 +271,6 @@ class RpcWorkerClient:
             "backend_drift": False,
             "drift_message": "",
         }
-        if wanted == "unknown":
-            result["backend_state"] = "legacy"
-            return result
         if not self.available or self._apps is None:
             result.update({
                 "backend_state": "unknown",

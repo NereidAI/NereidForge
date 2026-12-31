@@ -41,10 +41,14 @@ from app.worker import AsyncTaskCancelled, Worker
 
 _ENDPOINT = "rpc-a.llm-serving.svc.cluster.local:50052"
 _OTHER_ENDPOINT = "rpc-b.llm-serving.svc.cluster.local:50052"
+# Default managed Profile: AMD silicon on the Vulkan stack (the cross-vendor
+# default). Every entry in the directory must declare a legal vendor/backend
+# pair, so no fixture can leave these fields out.
 _BINDING = {
     "deployment_namespace": "llm-serving",
     "deployment_name": "rpc-a",
     "service": "rpc-a",
+    "vendor": "amd",
     "backend": "vulkan",
 }
 
@@ -667,7 +671,6 @@ def _invoke_deploy(svc: SimpleNamespace):
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
-        rpc_backend="vulkan",
         rpc_servers=[_ENDPOINT],
     )
     return asyncio.run(deploy_model_version(
@@ -698,7 +701,6 @@ def test_deploy_and_undeploy_reject_conflicting_tenant_header(db) -> None:
     payload = {
         "runtime_type": "kserve-llama-cpp-rpc",
         "gpu": "cpu",
-        "rpc_backend": "vulkan",
         "rpc_servers": [_ENDPOINT],
     }
 
@@ -728,7 +730,6 @@ def test_preexisting_predictor_check_uses_authenticated_tenant_namespace(
     payload = {
         "runtime_type": "kserve-llama-cpp-rpc",
         "gpu": "cpu",
-        "rpc_backend": "vulkan",
         "rpc_servers": [_ENDPOINT],
     }
 
@@ -771,7 +772,6 @@ def test_auto_selection_chooses_free_managed_worker_and_enqueues(
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
-        rpc_backend="vulkan",
         rpc_selection="auto",
     )
 
@@ -789,10 +789,15 @@ def test_auto_selection_chooses_free_managed_worker_and_enqueues(
     assert lease.owner_task_id == response["task_id"]
 
 
-def test_auto_selection_filters_by_explicit_rpc_backend(
+def test_auto_selection_narrows_by_node_and_records_declared_backend(
     db, monkeypatch,
 ) -> None:
-    """Auto mode resolves only the user-selected backend Profile."""
+    """Auto mode narrows by node only; the stack comes from the Worker itself.
+
+    There is no deploy-time backend selector any more: the lease must carry the
+    backend the chosen Profile declares, and the enqueued task must not carry a
+    backend of its own.
+    """
     monkeypatch.setattr(
         "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
     )
@@ -801,7 +806,6 @@ def test_auto_selection_filters_by_explicit_rpc_backend(
     sycl_endpoint = "rpc-xpu-sycl.llm-serving.svc.cluster.local:50052"
     profile_fields = {
         "deployment_namespace": "llm-serving",
-        "node": "ultra9",
         "vendor": "intel",
         "device_group": "ultra9/arc-b580-0",
     }
@@ -809,6 +813,7 @@ def test_auto_selection_filters_by_explicit_rpc_backend(
         {
             "endpoint": sycl_endpoint,
             **profile_fields,
+            "node": "ultra9",
             "deployment_name": "rpc-xpu-sycl",
             "service": "rpc-xpu-sycl",
             "backend": "sycl",
@@ -816,6 +821,7 @@ def test_auto_selection_filters_by_explicit_rpc_backend(
         {
             "endpoint": vulkan_endpoint,
             **profile_fields,
+            "node": "node-i-alt",
             "deployment_name": "rpc-xpu-vulkan",
             "service": "rpc-xpu-vulkan",
             "backend": "vulkan",
@@ -825,7 +831,7 @@ def test_auto_selection_filters_by_explicit_rpc_backend(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
         rpc_selection="auto",
-        rpc_backend="vulkan",
+        rpc_worker_nodes=["node-i-alt"],
     )
 
     response = asyncio.run(deploy_model_version(
@@ -836,48 +842,21 @@ def test_auto_selection_filters_by_explicit_rpc_backend(
     task = db.get(AsyncTask, response["task_id"])
     assert task is not None
     assert task.params["rpc_servers"] == [vulkan_endpoint]
-    assert task.params["rpc_backend"] == "vulkan"
+    assert task.params["rpc_selection"] == "auto"
+    assert task.params["rpc_worker_nodes"] == ["node-i-alt"]
+    # The accelerator stack is directory metadata, never a deploy parameter.
+    assert "rpc_backend" not in task.params
     lease = db.get(RpcWorkerLease, vulkan_endpoint)
     assert lease is not None
     assert lease.backend == "vulkan"
+    assert lease.vendor == "intel"
     assert lease.device_group == "ultra9/arc-b580-0"
 
 
-def test_rpc_backend_filter_without_matching_profile_is_rejected(
+def test_auto_selection_without_any_eligible_worker_is_rejected(
     db, monkeypatch,
 ) -> None:
-    """NF never silently falls back to another backend when a filter is set."""
-    monkeypatch.setattr(
-        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
-    )
-    _patch_presence(monkeypatch, False)
-    svc = _deploy_service_ok(db, [{
-        "endpoint": _ENDPOINT,
-        **_BINDING,
-        "node": "ultra9",
-        "vendor": "intel",
-        "backend": "vulkan",
-        "device_group": "gpu-0",
-    }])
-    request = DeployRequest(
-        runtime_type="kserve-llama-cpp-rpc",
-        gpu="cpu",
-        rpc_selection="auto",
-        rpc_backend="cuda",
-    )
-
-    with pytest.raises(Exception) as excinfo:
-        asyncio.run(deploy_model_version(
-            "demo", "v1", request, SimpleNamespace(headers={}), svc,
-            tenant_scope="default",
-        ))
-    assert getattr(excinfo.value, "status_code", None) == 400
-    assert "rpc_backend" in str(getattr(excinfo.value, "detail", excinfo.value))
-    assert db.scalar(select(AsyncTask).where(AsyncTask.type == "model_deploy")) is None
-
-
-def test_selected_mode_rejects_backend_mismatch(db, monkeypatch) -> None:
-    """An explicit backend filter cannot authorize a differently labeled Profile."""
+    """A node filter matching nothing fails closed instead of widening."""
     monkeypatch.setattr(
         "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
     )
@@ -886,15 +865,50 @@ def test_selected_mode_rejects_backend_mismatch(db, monkeypatch) -> None:
         "endpoint": _ENDPOINT,
         **_BINDING,
         "node": "amd-9060xt",
+    }])
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc",
+        gpu="cpu",
+        rpc_selection="auto",
+        rpc_worker_nodes=["not-a-node"],
+    )
+
+    with pytest.raises(Exception) as excinfo:
+        asyncio.run(deploy_model_version(
+            "demo", "v1", request, SimpleNamespace(headers={}), svc,
+            tenant_scope="default",
+        ))
+    assert getattr(excinfo.value, "status_code", None) == 400
+    assert "rpc_worker_nodes" in str(getattr(excinfo.value, "detail", excinfo.value))
+    assert db.scalar(select(AsyncTask).where(AsyncTask.type == "model_deploy")) is None
+
+
+def test_illegal_directory_pairing_is_rejected_at_the_api_boundary(
+    db, monkeypatch,
+) -> None:
+    """The pairing rule is API-enforced, not only UI-enforced.
+
+    A stored directory entry whose vendor cannot drive its declared backend is
+    rejected when the deploy route reads it, so a direct API caller or a
+    hand-edited configuration row cannot smuggle an impossible Worker into a
+    deployment.
+    """
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    svc = _deploy_service_ok(db, [{
+        "endpoint": _ENDPOINT,
+        **_BINDING,
+        "node": "amd-9060xt",
+        # AMD silicon with Intel's private stack: no legal pairing exists.
         "vendor": "amd",
-        "backend": "vulkan",
-        "device_group": "gpu-0",
+        "backend": "sycl",
     }])
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
         rpc_selection="selected",
-        rpc_backend="hip",
         rpc_servers=[_ENDPOINT],
     )
 
@@ -903,8 +917,63 @@ def test_selected_mode_rejects_backend_mismatch(db, monkeypatch) -> None:
             "demo", "v1", request, SimpleNamespace(headers={}), svc,
             tenant_scope="default",
         ))
-    assert "backend" in str(getattr(excinfo.value, "detail", excinfo.value))
+    detail = str(getattr(excinfo.value, "detail", excinfo.value))
+    assert getattr(excinfo.value, "status_code", None) == 400
+    assert "cannot use backend" in detail
     assert db.scalar(select(AsyncTask).where(AsyncTask.type == "model_deploy")) is None
+
+
+def test_selected_mode_leases_every_worker_with_its_declared_backend(
+    db, monkeypatch,
+) -> None:
+    """Two Workers from different silicon families lease together, each with
+    its own stack: the deploy request never declares a backend for them."""
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    amd_binding = {
+        "deployment_namespace": "llm-serving",
+        "deployment_name": "rpc-amd",
+        "service": "rpc-amd",
+        "vendor": "amd",
+        "backend": "hip",
+    }
+    intel_binding = {
+        "deployment_namespace": "llm-serving",
+        "deployment_name": "rpc-intel",
+        "service": "rpc-intel",
+        "vendor": "intel",
+        "backend": "sycl",
+    }
+    svc = _deploy_service_ok(db, [
+        {"endpoint": _ENDPOINT, **amd_binding, "node": "amd-9060xt"},
+        {"endpoint": _OTHER_ENDPOINT, **intel_binding, "node": "ultra9"},
+    ])
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc",
+        gpu="cpu",
+        rpc_selection="selected",
+        rpc_servers=[_ENDPOINT, _OTHER_ENDPOINT],
+    )
+
+    response = asyncio.run(deploy_model_version(
+        "demo", "v1", request, SimpleNamespace(headers={}), svc,
+        tenant_scope="default",
+    ))
+
+    task = db.get(AsyncTask, response["task_id"])
+    assert task is not None
+    assert task.params["rpc_servers"] == [_ENDPOINT, _OTHER_ENDPOINT]
+    assert "rpc_backend" not in task.params
+    for endpoint, (vendor, backend) in {
+        _ENDPOINT: ("amd", "hip"),
+        _OTHER_ENDPOINT: ("intel", "sycl"),
+    }.items():
+        lease = db.get(RpcWorkerLease, endpoint)
+        assert lease is not None
+        assert lease.vendor == vendor
+        assert lease.backend == backend
 
 
 def test_selected_mode_leases_multiple_managed_workers_on_distinct_nodes(
@@ -915,6 +984,7 @@ def test_selected_mode_leases_multiple_managed_workers_on_distinct_nodes(
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-b",
         "service": "rpc-b",
+        "vendor": "amd",
         "backend": "vulkan",
     }
     monkeypatch.setattr(
@@ -928,7 +998,6 @@ def test_selected_mode_leases_multiple_managed_workers_on_distinct_nodes(
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
-        rpc_backend="vulkan",
         rpc_selection="selected",
         rpc_servers=[_ENDPOINT, _OTHER_ENDPOINT],
     )
@@ -956,6 +1025,7 @@ def test_selected_mode_rejects_invalid_managed_selection_before_enqueue(
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-b",
         "service": "rpc-b",
+        "vendor": "amd",
         "backend": "vulkan",
     }
     monkeypatch.setattr(
@@ -967,7 +1037,6 @@ def test_selected_mode_rejects_invalid_managed_selection_before_enqueue(
             [{"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"}],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
-                rpc_backend="vulkan",
                 rpc_selection="selected", rpc_servers=["external.lan:50052"],
             ),
             "unmanaged",
@@ -976,7 +1045,6 @@ def test_selected_mode_rejects_invalid_managed_selection_before_enqueue(
             [{"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"}],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
-                rpc_backend="vulkan",
                 rpc_selection="selected", rpc_servers=[_ENDPOINT],
                 rpc_worker_nodes=["amd-9060xt"],
             ),
@@ -986,7 +1054,6 @@ def test_selected_mode_rejects_invalid_managed_selection_before_enqueue(
             [{"endpoint": _ENDPOINT, **_BINDING}],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
-                rpc_backend="vulkan",
                 rpc_selection="selected", rpc_servers=[_ENDPOINT],
             ),
             "node metadata",
@@ -998,7 +1065,6 @@ def test_selected_mode_rejects_invalid_managed_selection_before_enqueue(
             ],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
-                rpc_backend="vulkan",
                 rpc_selection="selected",
                 rpc_servers=[_ENDPOINT, _OTHER_ENDPOINT],
             ),
@@ -1029,7 +1095,6 @@ def test_selected_mode_rejects_disabled_namespace_and_busy_worker(
     }])
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
-        rpc_backend="vulkan",
         rpc_selection="selected", rpc_servers=[_ENDPOINT],
     )
     with pytest.raises(Exception) as excinfo:
@@ -1077,7 +1142,6 @@ def test_auto_selection_leaves_predictor_scheduler_placed_by_default(
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
-        rpc_backend="vulkan",
         rpc_selection="auto",
     )
 
@@ -1113,7 +1177,6 @@ def test_auto_selection_colocates_predictor_only_when_requested(
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
-        rpc_backend="vulkan",
         rpc_selection="auto",
         colocate_predictor=True,
     )
@@ -1141,6 +1204,7 @@ def test_colocate_predictor_requires_worker_node_and_one_host(db, monkeypatch) -
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-b",
         "service": "rpc-b",
+        "vendor": "amd",
         "backend": "vulkan",
     }
     for workers, request, message in (
@@ -1148,7 +1212,6 @@ def test_colocate_predictor_requires_worker_node_and_one_host(db, monkeypatch) -
             [{"endpoint": _ENDPOINT, **_BINDING}],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
-                rpc_backend="vulkan",
                 rpc_selection="auto", colocate_predictor=True,
             ),
             "node metadata",
@@ -1160,7 +1223,6 @@ def test_colocate_predictor_requires_worker_node_and_one_host(db, monkeypatch) -
             ],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
-                rpc_backend="vulkan",
                 rpc_servers=[_ENDPOINT, _OTHER_ENDPOINT],
                 colocate_predictor=True,
             ),
@@ -1170,7 +1232,6 @@ def test_colocate_predictor_requires_worker_node_and_one_host(db, monkeypatch) -
             [{"endpoint": _ENDPOINT, **_BINDING, "node": "amd-9060xt"}],
             DeployRequest(
                 runtime_type="kserve-llama-cpp-rpc", gpu="cpu",
-                rpc_backend="vulkan",
                 rpc_selection="auto", node="nuc", colocate_predictor=True,
             ),
             "cannot be combined",
@@ -1203,7 +1264,6 @@ def test_gguf_candidate_nodes_are_sorted_deduplicated_and_validated(
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
-        rpc_backend="vulkan",
         rpc_servers=[_ENDPOINT],
         nodes=["nuc", "amd-9060xt", "nuc"],
     )
@@ -1226,6 +1286,7 @@ def test_auto_selection_respects_rpc_worker_nodes_filter(db, monkeypatch) -> Non
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-b",
         "service": "rpc-b",
+        "vendor": "amd",
         "backend": "vulkan",
     }
     monkeypatch.setattr(
@@ -1239,7 +1300,6 @@ def test_auto_selection_respects_rpc_worker_nodes_filter(db, monkeypatch) -> Non
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
-        rpc_backend="vulkan",
         rpc_selection="auto",
         rpc_worker_nodes=["nuc"],
     )
@@ -1272,7 +1332,6 @@ def test_explicit_gguf_predictor_node_overrides_worker_metadata(db, monkeypatch)
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
-        rpc_backend="vulkan",
         rpc_servers=[_ENDPOINT],
         node="nuc",
     )
@@ -1294,6 +1353,7 @@ def test_auto_selection_skips_leased_worker_and_picks_next_free(db, monkeypatch)
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-b",
         "service": "rpc-b",
+        "vendor": "amd",
         "backend": "vulkan",
     }
     _reserve(db, "task-existing")
@@ -1308,7 +1368,6 @@ def test_auto_selection_skips_leased_worker_and_picks_next_free(db, monkeypatch)
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
-        rpc_backend="vulkan",
         rpc_selection="auto",
     )
 
@@ -1336,7 +1395,6 @@ def test_auto_selection_returns_409_when_all_managed_workers_busy(
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
-        rpc_backend="vulkan",
         rpc_selection="auto",
     )
 
@@ -1359,11 +1417,11 @@ def test_auto_selection_rejects_no_enabled_managed_worker(db, monkeypatch) -> No
     _patch_presence(monkeypatch, False)
     svc = _deploy_service_ok(db, [{
         "endpoint": "external.lan:50052", "label": "external", "node": "node-a",
+        "vendor": "amd", "backend": "vulkan",
     }])
     request = DeployRequest(
         runtime_type="kserve-llama-cpp-rpc",
         gpu="cpu",
-        rpc_backend="vulkan",
         rpc_selection="auto",
     )
 

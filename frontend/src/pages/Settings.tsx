@@ -11,8 +11,11 @@ import { TenantsManagement, UsersManagement } from './admin/TenantUsers';
 import { AuditLogs } from './admin/AuditLogs';
 import SystemHealth from './admin/SystemHealth';
 import {
+  RPC_BACKEND_LABELS,
+  RPC_VENDOR_LABELS,
   normalizeRpcWorkerBackend,
   normalizeRpcWorkerVendor,
+  rpcBackendOptionsForVendor,
 } from '../utils/serving';
 import type { RpcWorkerBackend, RpcWorkerVendor } from '../utils/serving';
 import type { Tenant } from '@nftypes/api';
@@ -33,8 +36,10 @@ interface RpcWorkerFormValues {
   endpoint: string;
   label?: string;
   node?: string;
-  vendor?: RpcWorkerVendor;
-  backend?: RpcWorkerBackend;
+  /** '' means the administrator has not chosen a silicon vendor yet. */
+  vendor?: RpcWorkerVendor | '';
+  /** '' means no userspace stack is chosen yet; it is derived from the vendor. */
+  backend?: RpcWorkerBackend | '';
   device_group?: string;
   deployment_namespace?: string;
   deployment_name?: string;
@@ -71,9 +76,10 @@ const Settings: React.FC = () => {
           maxGpusPerJob: cfg.max_gpus_per_job,
         });
         rpcForm.setFieldsValue({
-          // Normalize legacy entries that predate vendor/backend/device_group
-          // metadata: missing profile tokens become the explicit 'unknown'
-          // select option so every card renders a complete, saveable form.
+          // Persisted entries always carry a vendor/backend pair, so this
+          // mapping only canonicalizes casing and whitespace. An out-of-
+          // vocabulary stored value collapses to '' and the form asks the
+          // administrator to pick again instead of saving an invalid token.
           workers: Array.isArray(cfg.model_rpc_workers)
             ? (cfg.model_rpc_workers as Array<Record<string, unknown>>).map(worker => ({
               endpoint: String(worker.endpoint || ''),
@@ -172,8 +178,7 @@ const Settings: React.FC = () => {
       endpoint: worker.endpoint.trim(),
       label: worker.label?.trim() || '',
       node: worker.node?.trim() || '',
-      // Profile tokens are canonicalized to the persisted vocabulary; the
-      // explicit 'unknown' default keeps legacy/unset entries round-trippable.
+      // The vendor selects the backend list, so both tokens are always concrete.
       vendor: normalizeRpcWorkerVendor(worker.vendor),
       backend: normalizeRpcWorkerBackend(worker.backend),
       device_group: worker.device_group?.trim() || '',
@@ -181,6 +186,13 @@ const Settings: React.FC = () => {
       deployment_name: worker.deployment_name?.trim() || '',
       service: worker.service?.trim() || '',
     }));
+    // The selects already require both tokens; this guard keeps stale or
+    // hand-edited form state from submitting an empty pairing, which the API
+    // rejects because the vendor decides which backends are legal.
+    if (workers.some(worker => !worker.vendor || !worker.backend)) {
+      message.error(t('pages.settings.rpcWorkers.vendorBackendRequired'));
+      return;
+    }
     saveSection({ model_rpc_workers: workers });
   };
 
@@ -301,23 +313,11 @@ const Settings: React.FC = () => {
     });
   };
 
-  // Backend/vendor option labels: product names stay untranslated; only the
-  // explicit unknown choice goes through i18n.
-  const rpcBackendProfileOptions = [
-    { value: 'unknown', label: t('pages.settings.rpcWorkers.backendUnknown') },
-    { value: 'vulkan', label: 'Vulkan' },
-    { value: 'cuda', label: 'CUDA' },
-    { value: 'hip', label: 'ROCm/HIP' },
-    { value: 'sycl', label: 'SYCL' },
-    { value: 'cpu', label: 'CPU' },
-  ];
-  const rpcVendorOptions = [
-    { value: 'unknown', label: t('pages.settings.rpcWorkers.vendorUnknown') },
-    { value: 'nvidia', label: 'NVIDIA' },
-    { value: 'amd', label: 'AMD' },
-    { value: 'intel', label: 'Intel' },
-    { value: 'cpu', label: 'CPU' },
-  ];
+  // Silicon and userspace stack are one decision: the vendor is chosen first
+  // and it decides which backends the entry may declare (Vulkan runs everywhere,
+  // cuda/hip/sycl are vendor-private). Product names stay untranslated.
+  const rpcVendorOptions = (Object.keys(RPC_VENDOR_LABELS) as RpcWorkerVendor[])
+    .map(value => ({ value, label: RPC_VENDOR_LABELS[value] }));
 
   if (!isAdmin) {
     return (
@@ -380,20 +380,88 @@ const Settings: React.FC = () => {
                         <Row gutter={16}>
                           <Col xs={24} sm={12}>
                             <Form.Item
-                              name={[field.name, 'backend']}
-                              label={t('pages.settings.rpcWorkers.backend')}
-                              extra={t('pages.settings.rpcWorkers.backendHint')}
-                            >
-                              <Select options={rpcBackendProfileOptions} />
-                            </Form.Item>
-                          </Col>
-                          <Col xs={24} sm={12}>
-                            <Form.Item
                               name={[field.name, 'vendor']}
                               label={t('pages.settings.rpcWorkers.vendor')}
                               extra={t('pages.settings.rpcWorkers.vendorHint')}
+                              rules={[{
+                                required: true,
+                                message: t('pages.settings.rpcWorkers.vendorRequired'),
+                              }]}
                             >
-                              <Select options={rpcVendorOptions} />
+                              <Select
+                                options={rpcVendorOptions}
+                                onChange={(raw) => {
+                                  // The option list is built from the vendor
+                                  // union, so the runtime value is always a
+                                  // member; the cast keeps antd's loose Select
+                                  // typing out of the label lookups below.
+                                  const next = raw as RpcWorkerVendor;
+                                  // Switching silicon invalidates a backend the
+                                  // new vendor cannot drive. The value is reset
+                                  // to Vulkan (legal everywhere, so it is the
+                                  // default an operator keeps) and announced,
+                                  // rather than left as a validation error the
+                                  // operator has to discover by submitting.
+                                  const allowed = rpcBackendOptionsForVendor(next);
+                                  const current = rpcForm.getFieldValue(
+                                    ['workers', field.name, 'backend'],
+                                  );
+                                  if (current && !allowed.includes(current as RpcWorkerBackend)) {
+                                    rpcForm.setFieldValue(
+                                      ['workers', field.name, 'backend'],
+                                      allowed[0] ?? undefined,
+                                    );
+                                    message.info(
+                                      t('pages.settings.rpcWorkers.backendResetOnVendorChange', {
+                                        vendor: RPC_VENDOR_LABELS[next],
+                                        backend: RPC_BACKEND_LABELS[current as RpcWorkerBackend],
+                                      }),
+                                    );
+                                  }
+                                }}
+                              />
+                            </Form.Item>
+                          </Col>
+                          <Col xs={24} sm={12}>
+                            {/* The option list is derived from the vendor above,
+                                so an impossible pairing can never be picked. */}
+                            <Form.Item
+                              noStyle
+                              shouldUpdate={(previous, current) => (
+                                previous.workers?.[field.name]?.vendor
+                                !== current.workers?.[field.name]?.vendor
+                              )}
+                            >
+                              {({ getFieldValue }) => {
+                                const vendor = getFieldValue([
+                                  'workers', field.name, 'vendor',
+                                ]) as RpcWorkerVendor | '' | undefined;
+                                const options = rpcBackendOptionsForVendor(vendor);
+                                return (
+                                  <Form.Item
+                                    name={[field.name, 'backend']}
+                                    label={t('pages.settings.rpcWorkers.backend')}
+                                    extra={t('pages.settings.rpcWorkers.backendHint')}
+                                    rules={[{
+                                      required: true,
+                                      message: t('pages.settings.rpcWorkers.backendRequired'),
+                                    }]}
+                                  >
+                                    <Select
+                                      options={options.map(value => ({
+                                        value,
+                                        label: RPC_BACKEND_LABELS[value],
+                                      }))}
+                                      disabled={!vendor}
+                                      placeholder={
+                                        vendor
+                                          ? undefined
+                                          : t('pages.settings.rpcWorkers.backendVendorFirst')
+                                      }
+                                    />
+                                  </Form.Item>
+                                );
+                              }}
                             </Form.Item>
                           </Col>
                         </Row>
@@ -430,7 +498,7 @@ const Settings: React.FC = () => {
                     ))}
                     <Button onClick={() => add({
                       endpoint: '', label: '', node: '',
-                      vendor: 'unknown', backend: 'unknown', device_group: '',
+                      vendor: '', backend: '', device_group: '',
                       deployment_namespace: '', deployment_name: '', service: '',
                     })}>
                       {t('pages.settings.rpcWorkers.add')}
