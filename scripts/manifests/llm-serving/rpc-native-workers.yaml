@@ -44,13 +44,12 @@
 # back to zero after undeployment. For manual GPU checks, scale one Worker up
 # temporarily and return it to replicas=0 when finished.
 #
-# IMAGE TAG / ROCBLAS NOTE: the pinned 0.0.0-dev-bf6b6be tags match the live
-# native pool reviewed on 2026-12-30. That HIP image predates the bundled
-# rocBLAS Tensile data fix (builders/inference-rpc-hip/Dockerfile copies
-# /opt/rocm/lib/rocblas to /opt/rpc/rocblas and exports
-# ROCBLAS_TENSILE_LIBPATH=/opt/rpc/rocblas/library). On a cluster without the
-# temporary PVC ROCBLAS_TENSILE_LIBPATH hotfix, bump the AMD image to the
-# first published inference-rpc-hip tag containing that tree before applying.
+# IMAGE TAG NOTE: all images use the floating 0.0.0-dev tag, which always
+# points to the latest successful publish-dev build for that image. The HIP
+# image has included bundled rocBLAS Tensile data since 0.0.0-dev-710b00e
+# (builders/inference-rpc-hip/Dockerfile copies /opt/rocm/lib/rocblas to
+# /opt/rpc/rocblas and exports ROCBLAS_TENSILE_LIBPATH=/opt/rpc/rocblas/library).
+# No PVC hotfix is required on any cluster pulling from this manifest.
 
 apiVersion: v1
 kind: Namespace
@@ -125,9 +124,7 @@ spec:
         supplementalGroups: [44, 992]
       containers:
         - name: rpc-agent
-          # Bump past 0.0.0-dev-bf6b6be to the first image with bundled
-          # rocBLAS Tensile data (see the file header note).
-          image: ghcr.io/nereidai/inference-rpc-hip:0.0.0-dev-710b00e
+          image: ghcr.io/nereidai/inference-rpc-hip:0.0.0-dev
           imagePullPolicy: IfNotPresent
           ports:
             - name: rpc
@@ -237,7 +234,7 @@ spec:
         supplementalGroups: [44, 992]
       containers:
         - name: rpc-agent
-          image: ghcr.io/nereidai/inference-rpc-cuda:0.0.0-dev-bf6b6be
+          image: ghcr.io/nereidai/inference-rpc-cuda:0.0.0-dev
           imagePullPolicy: IfNotPresent
           env:
             - name: NVIDIA_VISIBLE_DEVICES
@@ -345,7 +342,7 @@ spec:
         supplementalGroups: [44, 990, 992]
       containers:
         - name: rpc-agent
-          image: ghcr.io/nereidai/inference-rpc-sycl:0.0.0-dev-bf6b6be
+          image: ghcr.io/nereidai/inference-rpc-sycl:0.0.0-dev
           imagePullPolicy: IfNotPresent
           ports:
             - name: rpc

@@ -100,7 +100,7 @@ spec:
         supplementalGroups: [44, 992]
       containers:
         - name: rpc-agent
-          image: ghcr.io/nereidai/inference-rpc-vulkan:0.0.0-dev-623f09a
+          image: ghcr.io/nereidai/inference-rpc-vulkan:0.0.0-dev
           imagePullPolicy: IfNotPresent
           ports:
             - name: rpc
@@ -203,7 +203,7 @@ spec:
         supplementalGroups: [44, 990, 992]
       containers:
         - name: rpc-agent
-          image: ghcr.io/nereidai/inference-rpc-vulkan:0.0.0-dev-623f09a
+          image: ghcr.io/nereidai/inference-rpc-vulkan:0.0.0-dev
           imagePullPolicy: IfNotPresent
           ports:
             - name: rpc
@@ -307,7 +307,7 @@ spec:
         supplementalGroups: [44, 992]
       containers:
         - name: rpc-agent
-          image: ghcr.io/nereidai/inference-rpc-vulkan:0.0.0-dev-623f09a
+          image: ghcr.io/nereidai/inference-rpc-vulkan:0.0.0-dev
           imagePullPolicy: IfNotPresent
           env:
             - name: NVIDIA_VISIBLE_DEVICES
