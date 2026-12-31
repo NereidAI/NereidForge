@@ -287,6 +287,7 @@ test('GGUF deploy payload carries RPC endpoints and omits tensor parallelism', a
     },
     rpc_selection: 'manual',
     rpc_servers: ['worker.local:50052', '[2001:db8::10]:50052'],
+    rpc_backend: 'vulkan',
   });
 
   const [body] = calls[0].args;
@@ -311,6 +312,8 @@ test('GGUF deploy payload carries RPC endpoints and omits tensor parallelism', a
     'worker.local:50052',
     '[2001:db8::10]:50052',
   ]);
+  // The deploy-layer payload forwards a valid backend filter unchanged.
+  assert.equal(body.rpc_backend, 'vulkan');
   assert.equal(Object.hasOwn(body, 'tensor_parallel_size'), false);
 });
 
@@ -330,6 +333,8 @@ test('vLLM deploy payload keeps TP and sends an empty RPC array', async () => {
   assert.equal(body.tensor_parallel_size, 2);
   assert.equal(body.max_model_len, 32768);
   assert.deepEqual(body.rpc_servers, []);
+  // No backend filter was supplied, so the key stays absent from the wire.
+  assert.equal(Object.hasOwn(body, 'rpc_backend'), false);
 });
 
 test('model and version deletion use the super-admin-protected registry routes', async () => {

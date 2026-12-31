@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React, { useEffect, useState } from 'react';
-import { Card, Tabs, Form, Input, InputNumber, Button, Alert, Radio, Select, Space, Switch, Divider, message } from 'antd';
+import { Card, Tabs, Form, Input, InputNumber, Button, Alert, Radio, Select, Space, Switch, Divider, Row, Col, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { useAuth } from '../hooks/useAuth';
 import { settingsApi, tenantApi } from '../api/endpoints';
@@ -10,6 +10,11 @@ import PageHeader from '../components/PageHeader';
 import { TenantsManagement, UsersManagement } from './admin/TenantUsers';
 import { AuditLogs } from './admin/AuditLogs';
 import SystemHealth from './admin/SystemHealth';
+import {
+  normalizeRpcWorkerBackend,
+  normalizeRpcWorkerVendor,
+} from '../utils/serving';
+import type { RpcWorkerBackend, RpcWorkerVendor } from '../utils/serving';
 import type { Tenant } from '@nftypes/api';
 
 const { TabPane } = Tabs;
@@ -28,6 +33,9 @@ interface RpcWorkerFormValues {
   endpoint: string;
   label?: string;
   node?: string;
+  vendor?: RpcWorkerVendor;
+  backend?: RpcWorkerBackend;
+  device_group?: string;
   deployment_namespace?: string;
   deployment_name?: string;
   service?: string;
@@ -63,8 +71,31 @@ const Settings: React.FC = () => {
           maxGpusPerJob: cfg.max_gpus_per_job,
         });
         rpcForm.setFieldsValue({
+          // Normalize legacy entries that predate vendor/backend/device_group
+          // metadata: missing profile tokens become the explicit 'unknown'
+          // select option so every card renders a complete, saveable form.
           workers: Array.isArray(cfg.model_rpc_workers)
-            ? cfg.model_rpc_workers as RpcWorkerFormValues[]
+            ? (cfg.model_rpc_workers as Array<Record<string, unknown>>).map(worker => ({
+              endpoint: String(worker.endpoint || ''),
+              label: typeof worker.label === 'string' ? worker.label : '',
+              node: typeof worker.node === 'string' ? worker.node : '',
+              vendor: normalizeRpcWorkerVendor(worker.vendor),
+              backend: normalizeRpcWorkerBackend(worker.backend),
+              // The backend normalizes an omitted group to the endpoint as an
+              // exclusivity fallback; keep that implementation detail out of
+              // the admin form so a standalone card still reads as blank.
+              device_group: typeof worker.device_group === 'string'
+                && worker.device_group !== String(worker.endpoint || '')
+                ? worker.device_group
+                : '',
+              deployment_namespace: typeof worker.deployment_namespace === 'string'
+                ? worker.deployment_namespace
+                : '',
+              deployment_name: typeof worker.deployment_name === 'string'
+                ? worker.deployment_name
+                : '',
+              service: typeof worker.service === 'string' ? worker.service : '',
+            }))
             : [],
         });
         storageForm.setFieldsValue({
@@ -141,6 +172,11 @@ const Settings: React.FC = () => {
       endpoint: worker.endpoint.trim(),
       label: worker.label?.trim() || '',
       node: worker.node?.trim() || '',
+      // Profile tokens are canonicalized to the persisted vocabulary; the
+      // explicit 'unknown' default keeps legacy/unset entries round-trippable.
+      vendor: normalizeRpcWorkerVendor(worker.vendor),
+      backend: normalizeRpcWorkerBackend(worker.backend),
+      device_group: worker.device_group?.trim() || '',
       deployment_namespace: worker.deployment_namespace?.trim() || '',
       deployment_name: worker.deployment_name?.trim() || '',
       service: worker.service?.trim() || '',
@@ -265,6 +301,24 @@ const Settings: React.FC = () => {
     });
   };
 
+  // Backend/vendor option labels: product names stay untranslated; only the
+  // explicit unknown choice goes through i18n.
+  const rpcBackendProfileOptions = [
+    { value: 'unknown', label: t('pages.settings.rpcWorkers.backendUnknown') },
+    { value: 'vulkan', label: 'Vulkan' },
+    { value: 'cuda', label: 'CUDA' },
+    { value: 'hip', label: 'ROCm/HIP' },
+    { value: 'sycl', label: 'SYCL' },
+    { value: 'cpu', label: 'CPU' },
+  ];
+  const rpcVendorOptions = [
+    { value: 'unknown', label: t('pages.settings.rpcWorkers.vendorUnknown') },
+    { value: 'nvidia', label: 'NVIDIA' },
+    { value: 'amd', label: 'AMD' },
+    { value: 'intel', label: 'Intel' },
+    { value: 'cpu', label: 'CPU' },
+  ];
+
   if (!isAdmin) {
     return (
       <Card>
@@ -323,6 +377,39 @@ const Settings: React.FC = () => {
                         <Form.Item name={[field.name, 'node']} label={t('pages.settings.rpcWorkers.node')}>
                           <Input placeholder="amd-9060xt" autoComplete="off" />
                         </Form.Item>
+                        <Row gutter={16}>
+                          <Col xs={24} sm={12}>
+                            <Form.Item
+                              name={[field.name, 'backend']}
+                              label={t('pages.settings.rpcWorkers.backend')}
+                              extra={t('pages.settings.rpcWorkers.backendHint')}
+                            >
+                              <Select options={rpcBackendProfileOptions} />
+                            </Form.Item>
+                          </Col>
+                          <Col xs={24} sm={12}>
+                            <Form.Item
+                              name={[field.name, 'vendor']}
+                              label={t('pages.settings.rpcWorkers.vendor')}
+                              extra={t('pages.settings.rpcWorkers.vendorHint')}
+                            >
+                              <Select options={rpcVendorOptions} />
+                            </Form.Item>
+                          </Col>
+                        </Row>
+                        <Form.Item
+                          name={[field.name, 'device_group']}
+                          label={t('pages.settings.rpcWorkers.deviceGroup')}
+                          extra={t('pages.settings.rpcWorkers.deviceGroupHelp')}
+                          rules={[{
+                            // Mirror the backend device_group contract so an
+                            // invalid group is rejected before the save call.
+                            pattern: /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/,
+                            message: t('pages.settings.rpcWorkers.deviceGroupInvalid'),
+                          }]}
+                        >
+                          <Input maxLength={128} placeholder="gpu-node-a-card-0" autoComplete="off" />
+                        </Form.Item>
                         <Form.Item
                           name={[field.name, 'deployment_namespace']}
                           label={t('pages.settings.rpcWorkers.deploymentNamespace')}
@@ -343,6 +430,7 @@ const Settings: React.FC = () => {
                     ))}
                     <Button onClick={() => add({
                       endpoint: '', label: '', node: '',
+                      vendor: 'unknown', backend: 'unknown', device_group: '',
                       deployment_namespace: '', deployment_name: '', service: '',
                     })}>
                       {t('pages.settings.rpcWorkers.add')}

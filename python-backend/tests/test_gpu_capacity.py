@@ -169,21 +169,45 @@ def test_compute_resources_exposes_node_details_and_rpc_directory(monkeypatch):
         "endpoint": "worker-a.lan:50052",
         "label": "RTX worker",
         "node": "gpu-a",
+        "vendor": "unknown",
+        "backend": "unknown",
+        "device_group": "worker-a.lan:50052",
         "managed": False,
         "enabled": False,
         "in_use": False,
+        "device_group_in_use": False,
+        "device_group_leased_by": "",
         "available": False,
+        "backend_state": "unmanaged",
+        "live_backend": "",
+        "live_backend_label": "",
+        "live_backend_image": "",
+        "backend_drift": False,
+        "drift_message": "",
     }]
 
 
 def test_compute_resources_marks_enabled_managed_worker_available(monkeypatch):
     """Managed directory entries expose enablement and availability flags."""
+    from app.api.routers import system as system_router
     from app.api.routers.system import list_compute_resources
 
     nodes = [_node("gpu-a", {})]
     _patch_k8s(monkeypatch, nodes)
     monkeypatch.setattr(
         "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    monkeypatch.setattr(
+        system_router,
+        "_read_rpc_worker_backend_status",
+        lambda *_args, **_kwargs: {
+            "backend_state": "legacy",
+            "live_backend": "",
+            "live_backend_label": "",
+            "live_backend_image": "",
+            "backend_drift": False,
+            "drift_message": "",
+        },
     )
 
     class _Admin:
@@ -207,11 +231,253 @@ def test_compute_resources_marks_enabled_managed_worker_available(monkeypatch):
         "endpoint": "rpc-a.llm-serving.svc.cluster.local:50052",
         "label": "RX 9060 XT",
         "node": "amd-9060xt",
+        "vendor": "unknown",
+        "backend": "unknown",
+        "device_group": "rpc-a.llm-serving.svc.cluster.local:50052",
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-a",
         "service": "rpc-a",
         "managed": True,
         "enabled": True,
         "in_use": False,
+        "device_group_in_use": False,
+        "device_group_leased_by": "",
         "available": True,
+        "backend_state": "legacy",
+        "live_backend": "",
+        "live_backend_label": "",
+        "live_backend_image": "",
+        "backend_drift": False,
+        "drift_message": "",
     }]
+
+
+def test_compute_resources_exposes_device_group_conflict_and_drift(monkeypatch):
+    """Alternative Profiles on one leased GPU are unavailable and show drift."""
+    from app.api.routers import system as system_router
+    from app.api.routers.system import list_compute_resources
+
+    _patch_k8s(monkeypatch, [])
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+
+    sycl_endpoint = "rpc-xpu-sycl.llm-serving.svc.cluster.local:50052"
+    vulkan_endpoint = "rpc-xpu-vulkan.llm-serving.svc.cluster.local:50052"
+
+    class _Lease:
+        """Minimal lease row consumed by the compute-resource selector."""
+
+        endpoint = sycl_endpoint
+        device_group = "ultra9/arc-b580-0"
+
+    class _Scalars:
+        """Return the one active device-group lease."""
+
+        @staticmethod
+        def all():
+            return [_Lease()]
+
+    class _DB:
+        """Provide the SQLAlchemy scalars boundary used by the endpoint."""
+
+        @staticmethod
+        def scalars(_statement):
+            return _Scalars()
+
+    class _Admin:
+        """Return paired Intel backend Profiles for the same physical GPU."""
+
+        @staticmethod
+        def get_system_config():
+            return {"model_rpc_workers": [
+                {
+                    "endpoint": sycl_endpoint,
+                    "node": "ultra9",
+                    "vendor": "intel",
+                    "backend": "sycl",
+                    "device_group": "ultra9/arc-b580-0",
+                    "deployment_namespace": "llm-serving",
+                    "deployment_name": "rpc-xpu-sycl",
+                    "service": "rpc-xpu-sycl",
+                },
+                {
+                    "endpoint": vulkan_endpoint,
+                    "node": "ultra9",
+                    "vendor": "intel",
+                    "backend": "vulkan",
+                    "device_group": "ultra9/arc-b580-0",
+                    "deployment_namespace": "llm-serving",
+                    "deployment_name": "rpc-xpu-vulkan",
+                    "service": "rpc-xpu-vulkan",
+                },
+            ]}
+
+    def _live_status(_namespace, name, expected_backend):
+        """Report the SYCL Profile as drifted and Vulkan as matched."""
+        if name == "rpc-xpu-sycl":
+            return {
+                "backend_state": "drifted",
+                "live_backend": "vulkan",
+                "live_backend_label": "vulkan",
+                "live_backend_image": "vulkan",
+                "backend_drift": True,
+                "drift_message": "lease declares 'sycl', live label='vulkan'",
+            }
+        assert expected_backend == "vulkan"
+        return {
+            "backend_state": "matched",
+            "live_backend": "vulkan",
+            "live_backend_label": "vulkan",
+            "live_backend_image": "vulkan",
+            "backend_drift": False,
+            "drift_message": "",
+        }
+
+    monkeypatch.setattr(system_router, "_read_rpc_worker_backend_status", _live_status)
+
+    result = asyncio.run(list_compute_resources(
+        types.SimpleNamespace(admin=_Admin(), db=_DB()),
+    ))
+    by_endpoint = {item["endpoint"]: item for item in result["rpc_workers"]}
+    sycl = by_endpoint[sycl_endpoint]
+    vulkan = by_endpoint[vulkan_endpoint]
+
+    assert sycl["in_use"] is True
+    assert sycl["device_group_in_use"] is True
+    assert sycl["device_group_leased_by"] == ""
+    assert sycl["available"] is False
+    assert sycl["backend_drift"] is True
+    assert sycl["backend_state"] == "drifted"
+
+    assert vulkan["in_use"] is False
+    assert vulkan["device_group_in_use"] is True
+    assert vulkan["device_group_leased_by"] == sycl_endpoint
+    assert vulkan["available"] is False
+    assert vulkan["backend_drift"] is False
+    assert vulkan["backend_state"] == "matched"
+
+
+def test_compute_resources_degrades_one_failing_probe(monkeypatch):
+    """A raising live probe degrades only its own entry to not_checked."""
+    from app.api.routers import system as system_router
+    from app.api.routers.system import list_compute_resources
+
+    _patch_k8s(monkeypatch, [])
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+
+    def _live_status(_namespace, name, _expected_backend):
+        """Raise for one Profile so the fan-out isolates the failure."""
+        if name == "rpc-broken":
+            raise RuntimeError("kubernetes API server unavailable")
+        return {
+            "backend_state": "matched",
+            "live_backend": "vulkan",
+            "live_backend_label": "vulkan",
+            "live_backend_image": "vulkan",
+            "backend_drift": False,
+            "drift_message": "",
+        }
+
+    monkeypatch.setattr(system_router, "_read_rpc_worker_backend_status", _live_status)
+
+    class _Admin:
+        """Return one healthy and one failing managed Profile."""
+
+        @staticmethod
+        def get_system_config():
+            return {"model_rpc_workers": [
+                {
+                    "endpoint": "rpc-ok.llm-serving.svc:50052",
+                    "deployment_namespace": "llm-serving",
+                    "deployment_name": "rpc-ok",
+                    "service": "rpc-ok",
+                },
+                {
+                    "endpoint": "rpc-broken.llm-serving.svc:50052",
+                    "deployment_namespace": "llm-serving",
+                    "deployment_name": "rpc-broken",
+                    "service": "rpc-broken",
+                },
+            ]}
+
+    result = asyncio.run(list_compute_resources(
+        types.SimpleNamespace(admin=_Admin()),
+    ))
+    by_name = {
+        item["deployment_name"]: item for item in result["rpc_workers"]
+    }
+
+    # The healthy Profile keeps its matched report.
+    assert by_name["rpc-ok"]["backend_state"] == "matched"
+    # The failing one still lists, without claiming any drift.
+    broken = by_name["rpc-broken"]
+    assert broken["backend_state"] == "not_checked"
+    assert broken["backend_drift"] is False
+    assert broken["drift_message"] == "Live Worker profile probe failed"
+
+
+def test_compute_resources_probe_deadline_degrades_every_entry(monkeypatch):
+    """A stalled Kubernetes read cannot block the deploy selector."""
+    import time
+
+    from app.api.routers import system as system_router
+    from app.api.routers.system import list_compute_resources
+
+    _patch_k8s(monkeypatch, [])
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    # Shrink the shared deadline so a slow probe trips it deterministically.
+    monkeypatch.setattr(system_router, "_LIVE_BACKEND_PROBE_TIMEOUT_SECONDS", 0.05)
+
+    def _live_status(_namespace, _name, _expected_backend):
+        """Block longer than the probe deadline."""
+        time.sleep(0.5)
+        return {
+            "backend_state": "matched",
+            "live_backend": "",
+            "live_backend_label": "",
+            "live_backend_image": "",
+            "backend_drift": False,
+            "drift_message": "",
+        }
+
+    monkeypatch.setattr(system_router, "_read_rpc_worker_backend_status", _live_status)
+
+    class _Admin:
+        """Return two managed Profiles that both stall."""
+
+        @staticmethod
+        def get_system_config():
+            return {"model_rpc_workers": [
+                {
+                    "endpoint": "rpc-slow-a.llm-serving.svc:50052",
+                    "deployment_namespace": "llm-serving",
+                    "deployment_name": "rpc-slow-a",
+                    "service": "rpc-slow-a",
+                },
+                {
+                    "endpoint": "rpc-slow-b.llm-serving.svc:50052",
+                    "deployment_namespace": "llm-serving",
+                    "deployment_name": "rpc-slow-b",
+                    "service": "rpc-slow-b",
+                },
+            ]}
+
+    result = asyncio.run(list_compute_resources(
+        types.SimpleNamespace(admin=_Admin()),
+    ))
+
+    # Both probes sleep far longer than the deadline, so a 'not_checked'
+    # report proves the fan-out gave up at _LIVE_BACKEND_PROBE_TIMEOUT_SECONDS
+    # instead of waiting out the Kubernetes reads. (asyncio.run still drains
+    # the abandoned probe threads at shutdown; that is test-harness cleanup,
+    # not endpoint latency.)
+    assert len(result["rpc_workers"]) == 2
+    for item in result["rpc_workers"]:
+        assert item["backend_state"] == "not_checked"
+        assert item["backend_drift"] is False
+        assert "deadline" in item["drift_message"]

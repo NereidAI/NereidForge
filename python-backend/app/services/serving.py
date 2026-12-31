@@ -30,6 +30,16 @@ RUNTIME_OBJECT_LLAMA_CPP_RPC = "nereidforge-llama-cpp-rpc"
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", re.IGNORECASE)
 _NODE_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 RPC_WORKER_DIRECTORY_LIMIT = 64
+# RpcWorkerVendor identifies the silicon family behind an administrator profile.
+RpcWorkerVendor = Literal["nvidia", "amd", "intel", "cpu", "unknown"]
+# RpcWorkerBackend identifies the ggml RPC userspace backend baked into a Worker.
+RpcWorkerBackend = Literal["vulkan", "cuda", "hip", "sycl", "cpu", "unknown"]
+# RpcDeployBackend is the explicit deploy-time filter; unknown is directory-only.
+RpcDeployBackend = Literal["vulkan", "cuda", "hip", "sycl", "cpu"]
+RPC_WORKER_VENDORS = frozenset(get_args(RpcWorkerVendor))
+RPC_WORKER_BACKENDS = frozenset(get_args(RpcWorkerBackend))
+RPC_DEPLOY_BACKENDS = frozenset(get_args(RpcDeployBackend))
+_RPC_DEVICE_GROUP = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _HOST_PORT = re.compile(
     r"(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):(?P<port>[0-9]{1,5})"
 )
@@ -511,6 +521,59 @@ def normalize_node_name(value: object, *, field_name: str = "node") -> str:
     return node
 
 
+def normalize_rpc_worker_vendor(value: object) -> RpcWorkerVendor:
+    """Normalize an administrator-declared RPC Worker silicon vendor."""
+    vendor = str(value or "unknown").strip().lower() or "unknown"
+    if vendor not in RPC_WORKER_VENDORS:
+        raise ValueError(
+            "vendor must be one of: " + ", ".join(sorted(RPC_WORKER_VENDORS))
+        )
+    return vendor  # type: ignore[return-value]
+
+
+def normalize_rpc_worker_backend(value: object) -> RpcWorkerBackend:
+    """Normalize an administrator-declared ggml RPC userspace backend."""
+    backend = str(value or "unknown").strip().lower() or "unknown"
+    if backend not in RPC_WORKER_BACKENDS:
+        raise ValueError(
+            "backend must be one of: " + ", ".join(sorted(RPC_WORKER_BACKENDS))
+        )
+    return backend  # type: ignore[return-value]
+
+
+def normalize_rpc_device_group(value: object, endpoint: str) -> str:
+    """Normalize the physical-device identity shared by alternative profiles.
+
+    An absent group falls back to the endpoint, preserving the historical
+    one-endpoint/one-device exclusion for legacy directory entries. Paired
+    Vulkan/native profiles for the same physical GPU must supply the same
+    explicit stable group so leases can exclude both alternatives together.
+    """
+    group = str(value or "").strip()
+    if not group:
+        return endpoint
+    if len(group) > 128 or any(ord(char) < 32 for char in group):
+        raise ValueError("device_group must be at most 128 printable characters")
+    if not _RPC_DEVICE_GROUP.fullmatch(group):
+        raise ValueError(
+            "device_group must start with a letter or digit and contain only "
+            "letters, digits, '.', '_', ':', '/', or '-'"
+        )
+    return group
+
+
+def normalize_rpc_deploy_backend(value: object) -> RpcDeployBackend | None:
+    """Normalize the optional deploy-time backend filter."""
+    if value is None or not str(value).strip():
+        return None
+    backend = str(value).strip().lower()
+    if backend not in RPC_DEPLOY_BACKENDS:
+        raise ValueError(
+            "rpc_backend must be one of: " + ", ".join(sorted(RPC_DEPLOY_BACKENDS))
+        )
+    return backend  # type: ignore[return-value]
+
+
 def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
     """Validate RPC suggestions and optional existing-Deployment bindings.
 
@@ -549,6 +612,9 @@ def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
                 f"RPC Worker label for {endpoint} must be at most 120 printable characters"
             )
         node = normalize_node_name(raw.get("node") or "")
+        vendor = normalize_rpc_worker_vendor(raw.get("vendor"))
+        backend = normalize_rpc_worker_backend(raw.get("backend"))
+        device_group = normalize_rpc_device_group(raw.get("device_group"), endpoint)
         deployment_namespace = normalize_k8s_label(
             raw.get("deployment_namespace"), field_name="deployment_namespace",
         )
@@ -579,7 +645,14 @@ def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
                     f"{deployment_namespace}/{deployment_name}"
                 )
             seen_deployments.add(deployment_key)
-        entry = {"endpoint": endpoint, "label": label, "node": node}
+        entry = {
+            "endpoint": endpoint,
+            "label": label,
+            "node": node,
+            "vendor": vendor,
+            "backend": backend,
+            "device_group": device_group,
+        }
         if deployment_name:
             entry.update({
                 "deployment_namespace": deployment_namespace,

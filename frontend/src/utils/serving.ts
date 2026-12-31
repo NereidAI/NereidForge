@@ -232,6 +232,7 @@ export interface ServingDeployValues {
   rpc_servers?: unknown;
   rpc_selection?: unknown;
   rpc_worker_nodes?: unknown;
+  rpc_backend?: unknown;
 }
 
 /** ServingDeployOptions is the mode-correct subset of the deploy API request. */
@@ -250,7 +251,100 @@ export interface ServingDeployOptions {
   rpc_servers: string[];
   rpc_selection?: 'auto' | 'manual' | 'selected';
   rpc_worker_nodes?: string[];
+  rpc_backend?: RpcBackendSelection;
 }
+
+/** Error message used when a GGUF deploy reaches the API boundary without a backend choice. */
+export const RPC_BACKEND_REQUIRED_MESSAGE = 'rpc_backend is required for GGUF/llama.cpp RPC deployments';
+
+/**
+ * RpcWorkerBackend is the administrator-declared llama.cpp RPC backend profile
+ * of one directory endpoint. 'unknown' covers legacy entries without profile
+ * metadata; the deploy filter (RpcBackendSelection) never sends 'unknown'.
+ */
+export type RpcWorkerBackend =
+  | 'vulkan' | 'cuda' | 'hip' | 'sycl' | 'cpu' | 'unknown';
+
+/** RpcWorkerVendor identifies the accelerator vendor declared for an endpoint. */
+export type RpcWorkerVendor = 'nvidia' | 'amd' | 'intel' | 'cpu' | 'unknown';
+
+/**
+ * RpcBackendSelection is the deploy-time rpc_backend filter accepted by the
+ * deploy API. Unlike persisted directory metadata it excludes 'unknown': an
+ * explicit filter must name a real backend profile.
+ */
+export type RpcBackendSelection = Exclude<RpcWorkerBackend, 'unknown'>;
+
+/**
+ * RpcWorkerBackendState is the best-effort live Deployment verification state
+ * returned by GET /system/compute-resources. Drift visibility is advisory in
+ * the UI; the authoritative fail-closed check runs immediately before scaling.
+ */
+export type RpcWorkerBackendState =
+  | 'unmanaged'
+  | 'not_checked'
+  | 'legacy'
+  | 'matched'
+  | 'drifted'
+  | 'unknown';
+
+/** RPC_WORKER_BACKENDS lists every persisted backend token including unknown. */
+export const RPC_WORKER_BACKENDS: readonly RpcWorkerBackend[] = [
+  'vulkan', 'cuda', 'hip', 'sycl', 'cpu', 'unknown',
+];
+
+/** RPC_WORKER_VENDORS lists every persisted vendor token including unknown. */
+export const RPC_WORKER_VENDORS: readonly RpcWorkerVendor[] = [
+  'nvidia', 'amd', 'intel', 'cpu', 'unknown',
+];
+
+/** RPC_BACKEND_SELECTIONS lists the deployable rpc_backend filter values. */
+export const RPC_BACKEND_SELECTIONS: readonly RpcBackendSelection[] = [
+  'vulkan', 'cuda', 'hip', 'sycl', 'cpu',
+];
+
+/**
+ * normalizeRpcBackend coerces form/API values to a deployable backend token.
+ * Empty, 'unknown', non-string, or out-of-vocabulary tokens collapse to
+ * undefined; the GGUF form and buildServingDeployOptions reject that state
+ * rather than silently choosing a backend.
+ */
+export const normalizeRpcBackend = (
+  value: unknown,
+): RpcBackendSelection | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const token = value.trim().toLowerCase();
+  if (!token || token === 'unknown') return undefined;
+  return (RPC_BACKEND_SELECTIONS as readonly string[]).includes(token)
+    ? token as RpcBackendSelection
+    : undefined;
+};
+
+/**
+ * normalizeRpcWorkerBackend canonicalizes persisted directory metadata.
+ * Missing, blank, or out-of-vocabulary values become the explicit 'unknown'
+ * token. Filtering and validation treat 'unknown' as non-matching whenever an
+ * active backend filter requires an exact profile (fail closed).
+ */
+export const normalizeRpcWorkerBackend = (value: unknown): RpcWorkerBackend => {
+  if (typeof value !== 'string') return 'unknown';
+  const token = value.trim().toLowerCase();
+  return (RPC_WORKER_BACKENDS as readonly string[]).includes(token)
+    ? token as RpcWorkerBackend
+    : 'unknown';
+};
+
+/**
+ * normalizeRpcWorkerVendor canonicalizes persisted vendor metadata, mapping
+ * missing/blank/invalid values to the explicit 'unknown' token.
+ */
+export const normalizeRpcWorkerVendor = (value: unknown): RpcWorkerVendor => {
+  if (typeof value !== 'string') return 'unknown';
+  const token = value.trim().toLowerCase();
+  return (RPC_WORKER_VENDORS as readonly string[]).includes(token)
+    ? token as RpcWorkerVendor
+    : 'unknown';
+};
 
 /** RpcWorkerLike is the directory subset needed by pure selection helpers. */
 export interface RpcWorkerLike {
@@ -263,7 +357,77 @@ export interface RpcWorkerLike {
   enabled?: boolean;
   in_use?: boolean;
   available?: boolean;
+  /** Administrator-declared accelerator vendor profile (optional metadata). */
+  vendor?: RpcWorkerVendor | string;
+  /** Administrator-declared RPC backend profile (optional metadata). */
+  backend?: RpcWorkerBackend | string;
+  /** Stable group linking alternative profiles on the same physical GPU. */
+  device_group?: string;
+  /** True when any active lease shares this entry's physical device group. */
+  device_group_in_use?: boolean;
+  /** Endpoint owning a conflicting device-group lease; empty for self/group-free. */
+  device_group_leased_by?: string;
+  /** Best-effort live Deployment label/image verification state. */
+  backend_state?: RpcWorkerBackendState | string;
+  /** Effective live backend inferred from the label or image marker. */
+  live_backend?: string;
+  /** Live template `backend` label value. */
+  live_backend_label?: string;
+  /** Backend inferred from the live Worker image coordinate. */
+  live_backend_image?: string;
+  /** True when the live Deployment contradicts the declared profile backend. */
+  backend_drift?: boolean;
+  /** Human-readable English drift/probe explanation from the backend. */
+  drift_message?: string;
 }
+
+/**
+ * rpcWorkerHasBackendDrift reports the compute API's explicit drift result or
+ * the drifted state token, tolerating older responses that omit the boolean.
+ */
+export const rpcWorkerHasBackendDrift = (worker: RpcWorkerLike): boolean => (
+  worker.backend_drift === true || worker.backend_state === 'drifted'
+);
+
+/**
+ * rpcWorkerDeviceGroup returns the effective exclusivity key, matching the
+ * backend fallback from an explicit/normalized group to the endpoint itself.
+ */
+export const rpcWorkerDeviceGroup = (worker: RpcWorkerLike): string => (
+  String(worker.device_group || '').trim() || worker.endpoint
+);
+
+/**
+ * rpcWorkerBackendMatches reports whether a directory entry declares exactly
+ * the requested backend profile. With no active filter (undefined/empty/
+ * 'unknown') every entry matches. An active filter matches only the exact
+ * declared token: missing or 'unknown' metadata fails closed until the
+ * administrator declares the profile.
+ */
+export const rpcWorkerBackendMatches = (
+  worker: RpcWorkerLike,
+  backend: RpcBackendSelection | string | undefined,
+): boolean => {
+  const expected = normalizeRpcBackend(backend);
+  if (!expected) return true;
+  return normalizeRpcWorkerBackend(worker.backend) === expected;
+};
+
+/**
+ * filterRpcWorkersByBackend narrows directory entries to one backend profile.
+ * A missing/empty/'unknown' filter returns a copy of every worker. With an
+ * explicit filter, only exactly matching entries are returned; entries with
+ * missing, 'unknown', or a different backend are excluded from selectable
+ * options. Callers that must keep already-chosen incompatible entries visible
+ * (so validation can flag them) merge those selected endpoints separately.
+ */
+export const filterRpcWorkersByBackend = <T extends RpcWorkerLike>(
+  workers: T[] | undefined,
+  backend: RpcBackendSelection | string | undefined,
+): T[] => {
+  if (!normalizeRpcBackend(backend)) return [...(workers || [])];
+  return (workers || []).filter(worker => rpcWorkerBackendMatches(worker, backend));
+};
 
 /** isManagedRpcWorker reports whether the directory entry has a scale binding. */
 export const isManagedRpcWorker = (worker: RpcWorkerLike): boolean => (
@@ -299,8 +463,12 @@ export type RpcSelectionValidationCode =
   | 'required'
   | 'too_many'
   | 'not_managed'
+  | 'backend_mismatch'
+  | 'backend_drift'
   | 'missing_node'
   | 'unavailable'
+  | 'device_group_in_use'
+  | 'duplicate_device_group'
   | 'duplicate_node';
 
 /** RpcSelectionValidationResult reports the first invalid managed selection. */
@@ -308,35 +476,97 @@ export interface RpcSelectionValidationResult {
   code: RpcSelectionValidationCode;
   endpoint?: string;
   node?: string;
+  /** Declared backend token of the offending worker (including 'unknown'). */
+  backend?: string;
+  /** Active backend filter the worker failed to match. */
+  expectedBackend?: string;
+  /** Effective physical device group involved in a group conflict. */
+  deviceGroup?: string;
+  /** Endpoint owning the conflicting lease or earlier selection. */
+  owner?: string;
+  /** Backend-provided live drift explanation, retained in English. */
+  driftMessage?: string;
 }
 
 /**
  * validateSelectedRpcWorkers validates explicit managed Worker selection.
- * Endpoints must exist in the enabled directory, carry node metadata, be
- * currently available, and resolve to distinct nodes so one host cannot run
- * two selected RPC Workers for the same predictor.
+ * Endpoints must exist in the enabled directory, optionally match the active
+ * rpcBackend filter exactly (missing/'unknown' metadata fails closed when a
+ * filter is explicit), carry node metadata, agree with best-effort live drift
+ * status, be currently available at both endpoint and device-group scope, and
+ * resolve to distinct physical groups/nodes so one GPU/host cannot run two
+ * selected RPC Workers for the same predictor. Without the rpcBackend argument
+ * the legacy backend-filter behavior is preserved; computed occupancy/drift
+ * fields are checked only when the compute API supplies them.
  */
 export const validateSelectedRpcWorkers = (
   value: unknown,
   workers: RpcWorkerLike[] | undefined,
+  rpcBackend?: RpcBackendSelection | string,
 ): RpcSelectionValidationResult | null => {
   const entries = normalizeRpcServers(value);
   if (!entries.length) return { code: 'required' };
   if (entries.length > RPC_SERVER_LIMIT) return { code: 'too_many' };
+  const expectedBackend = normalizeRpcBackend(rpcBackend);
   const byEndpoint = new Map(
     (workers || []).map(worker => [worker.endpoint, worker]),
   );
   const selectedNodes = new Map<string, string>();
+  const selectedGroups = new Map<string, string>();
   for (const endpoint of entries) {
     const worker = byEndpoint.get(endpoint);
     if (!worker || !isEnabledManagedRpcWorker(worker)) {
       return { code: 'not_managed', endpoint };
     }
+    const actualBackend = normalizeRpcWorkerBackend(worker.backend);
+    // Legacy directory rows carry no verifiable backend. The user's explicit
+    // token is recorded as a deployment assertion; known rows remain fail-closed.
+    if (
+      expectedBackend
+      && actualBackend !== 'unknown'
+      && actualBackend !== expectedBackend
+    ) {
+      return {
+        code: 'backend_mismatch',
+        endpoint,
+        backend: actualBackend,
+        expectedBackend,
+      };
+    }
     const node = String(worker.node || '').trim();
     if (!node) return { code: 'missing_node', endpoint };
+    const deviceGroup = rpcWorkerDeviceGroup(worker);
+    if (rpcWorkerHasBackendDrift(worker)) {
+      return {
+        code: 'backend_drift',
+        endpoint,
+        backend: actualBackend,
+        deviceGroup,
+        driftMessage: String(worker.drift_message || '').trim(),
+      };
+    }
+    const groupOwner = String(worker.device_group_leased_by || '').trim();
+    if (worker.device_group_in_use === true && groupOwner && groupOwner !== endpoint) {
+      return {
+        code: 'device_group_in_use',
+        endpoint,
+        deviceGroup,
+        owner: groupOwner,
+      };
+    }
     if (!isAvailableManagedRpcWorker(worker)) {
       return { code: 'unavailable', endpoint };
     }
+    const previousGroup = selectedGroups.get(deviceGroup);
+    if (previousGroup) {
+      return {
+        code: 'duplicate_device_group',
+        endpoint,
+        deviceGroup,
+        owner: previousGroup,
+      };
+    }
+    selectedGroups.set(deviceGroup, endpoint);
     const previous = selectedNodes.get(node);
     if (previous) {
       return { code: 'duplicate_node', endpoint, node };
@@ -682,6 +912,14 @@ export const buildServingDeployOptions = (
   const rpcWorkerNodes = mode === 'llama-rpc' && rpcSelection === 'auto'
     ? normalizeNodeNames(values.rpc_worker_nodes)
     : [];
+  // GGUF deployments require an explicit backend. Empty, 'unknown', and
+  // unsupported tokens cannot be silently replaced by a default profile.
+  const rpcBackend = mode === 'llama-rpc'
+    ? normalizeRpcBackend(values.rpc_backend)
+    : undefined;
+  if (mode === 'llama-rpc' && !rpcBackend) {
+    throw new Error(RPC_BACKEND_REQUIRED_MESSAGE);
+  }
   return {
     gpu,
     gpu_count: mode === 'vllm' ? (values.gpu_count || 1) : 1,
@@ -702,6 +940,7 @@ export const buildServingDeployOptions = (
       : {}),
     ...(mode === 'llama-rpc' ? { rpc_selection: rpcSelection } : {}),
     ...(rpcWorkerNodes.length ? { rpc_worker_nodes: rpcWorkerNodes } : {}),
+    ...(rpcBackend ? { rpc_backend: rpcBackend } : {}),
     rpc_servers: mode === 'llama-rpc' && rpcSelection !== 'auto'
       ? normalizeRpcServers(values.rpc_servers)
       : [],

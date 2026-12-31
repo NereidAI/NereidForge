@@ -1,0 +1,705 @@
+# Copyright (C) 2026 NereidAI
+# SPDX-License-Identifier: Apache-2.0
+
+# rpc-worker-profiles.yaml
+# Side-by-side selectable GGUF RPC Worker profiles for the optional
+# llama.cpp/GGUF split serving path. The CPU llama-server predictor owns the
+# HTTP/OpenAI API, model loading and orchestration; each Worker exposes a
+# remote ggml-rpc-server on port 50052.
+#
+# This file complements, and never modifies, the two legacy flavor manifests:
+#   rpc-vulkan-workers.yaml  - unified Vulkan pool on rpc-rx9060xt/rpc-rtx3060/rpc-xpu
+#   rpc-native-workers.yaml  - HIP/CUDA/SYCL pool on the same legacy names
+# Here every device/backend combination is its own independently selectable
+# zero-replica Deployment/Service pair:
+#   rpc-rx9060xt-vulkan  amd    vulkan  inference-rpc-vulkan
+#   rpc-rx9060xt-hip     amd    hip     inference-rpc-hip
+#   rpc-rtx3060-vulkan   nvidia vulkan  inference-rpc-vulkan
+#   rpc-rtx3060-cuda     nvidia cuda    inference-rpc-cuda
+#   rpc-xpu-vulkan       intel  vulkan  inference-rpc-vulkan
+#   rpc-xpu-sycl         intel  sycl    inference-rpc-sycl
+#
+# SELECTOR ISOLATION CONTRACT (do not weaken):
+# Legacy Services select app=llm-rpc-agent, vendor=<vendor>. Every object in
+# this file instead carries app=llm-rpc-profile plus the unique profile label
+# rpc.nereidai.io/profile=<exact-deployment-name>. Each Deployment
+# spec.selector.matchLabels and each Service spec.selector is EXACTLY that
+# pair, with no vendor key in the selector. Profile Pods therefore never match
+# a legacy Service, and profile Services never select legacy Pods, so this
+# file can be applied side by side with either legacy manifest.
+#
+# Each profile copies the node selector, device resource, supplemental GIDs,
+# runtime class/env, /dev/dri mount, probes and pod security settings of the
+# matching vendor section in the legacy manifests; only the identity labels,
+# selectors, names and image/backend differ. The readiness gate stays
+# GPU-specific because a TCP port can accept connections while ggml-rpc-server
+# runs with only its CPU backend.
+#
+# Apply the stopped baseline:
+#   kubectl apply -f rpc-worker-profiles.yaml
+# NF scales the selected profile Deployment to one replica during model
+# deployment and back to zero after undeployment. Do not scale two profiles
+# that share one physical GPU to one replica at the same time: upstream
+# ggml-rpc-server serves a single client per endpoint and the device would be
+# contended. The Service objects deliberately omit clusterIP so applying this
+# file preserves any already assigned ClusterIP and DNS name.
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: rpc-rx9060xt-vulkan
+  namespace: llm-serving
+  labels:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-rx9060xt-vulkan
+    vendor: amd
+    backend: vulkan
+    app.kubernetes.io/name: inference-rpc-vulkan
+    app.kubernetes.io/component: rpc-worker
+    app.kubernetes.io/part-of: nereidforge
+spec:
+  type: ClusterIP
+  selector:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-rx9060xt-vulkan
+  ports:
+    - name: rpc
+      port: 50052
+      targetPort: 50052
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rpc-rx9060xt-vulkan
+  namespace: llm-serving
+  labels:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-rx9060xt-vulkan
+    backend: vulkan
+    vendor: amd
+    app.kubernetes.io/name: inference-rpc-vulkan
+    app.kubernetes.io/component: rpc-worker
+    app.kubernetes.io/part-of: nereidforge
+spec:
+  # NF-managed Workers use exclusive leases and scale from zero during model
+  # deployment. Keep the GitOps baseline stopped; do not leave warm replicas
+  # here or RpcWorkerClient.scale_up refuses to acquire the Deployment.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: llm-rpc-profile
+      rpc.nereidai.io/profile: rpc-rx9060xt-vulkan
+  template:
+    metadata:
+      labels:
+        app: llm-rpc-profile
+        rpc.nereidai.io/profile: rpc-rx9060xt-vulkan
+        backend: vulkan
+        vendor: amd
+        app.kubernetes.io/name: inference-rpc-vulkan
+        app.kubernetes.io/component: rpc-worker
+        app.kubernetes.io/part-of: nereidforge
+    spec:
+      nodeSelector:
+        nereidai.io/gpu-vendor: amd
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        supplementalGroups: [44, 992]
+      containers:
+        - name: rpc-agent
+          image: ghcr.io/nereidai/inference-rpc-vulkan:0.0.0-dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: rpc
+              containerPort: 50052
+              protocol: TCP
+          resources:
+            limits:
+              amd.com/gpu: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: dri
+              mountPath: /dev/dri
+              readOnly: true
+          startupProbe:
+            tcpSocket:
+              port: rpc
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  /opt/rpc/llama-cli --list-devices 2>/dev/null \
+                    | grep -Eq 'Vulkan[0-9]+:.*RX 9060 XT'
+            periodSeconds: 15
+            timeoutSeconds: 20
+            failureThreshold: 3
+      volumes:
+        - name: dri
+          hostPath:
+            path: /dev/dri
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rpc-rx9060xt-hip
+  namespace: llm-serving
+  labels:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-rx9060xt-hip
+    vendor: amd
+    backend: hip
+    app.kubernetes.io/name: inference-rpc-hip
+    app.kubernetes.io/component: rpc-worker
+    app.kubernetes.io/part-of: nereidforge
+spec:
+  type: ClusterIP
+  selector:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-rx9060xt-hip
+  ports:
+    - name: rpc
+      port: 50052
+      targetPort: 50052
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rpc-rx9060xt-hip
+  namespace: llm-serving
+  labels:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-rx9060xt-hip
+    backend: hip
+    vendor: amd
+    app.kubernetes.io/name: inference-rpc-hip
+    app.kubernetes.io/component: rpc-worker
+    app.kubernetes.io/part-of: nereidforge
+spec:
+  # NF-managed Workers use exclusive leases and scale from zero during model
+  # deployment. Keep the GitOps baseline stopped; do not leave warm replicas
+  # here or RpcWorkerClient.scale_up refuses to acquire the Deployment.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: llm-rpc-profile
+      rpc.nereidai.io/profile: rpc-rx9060xt-hip
+  template:
+    metadata:
+      labels:
+        app: llm-rpc-profile
+        rpc.nereidai.io/profile: rpc-rx9060xt-hip
+        backend: hip
+        vendor: amd
+        app.kubernetes.io/name: inference-rpc-hip
+        app.kubernetes.io/component: rpc-worker
+        app.kubernetes.io/part-of: nereidforge
+    spec:
+      nodeSelector:
+        nereidai.io/gpu-vendor: amd
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        # GID 44 is the distribution render group; 992 is the node-specific
+        # render-access group validated on the AMD RDNA4 node.
+        supplementalGroups: [44, 992]
+      containers:
+        - name: rpc-agent
+          image: ghcr.io/nereidai/inference-rpc-hip:0.0.0-dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: rpc
+              containerPort: 50052
+              protocol: TCP
+          resources:
+            limits:
+              amd.com/gpu: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: dri
+              mountPath: /dev/dri
+              readOnly: true
+          startupProbe:
+            tcpSocket:
+              port: rpc
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  # Observed gfx1200/RDNA4 line: "ROCm0: AMD Radeon Graphics
+                  # (16304 MiB, ...)". llama-cli does not print the gfx1200
+                  # arch token, so require the stable ROCm prefix plus Radeon.
+                  /opt/rpc/llama-cli --list-devices 2>/dev/null \
+                    | grep -Eq 'ROCm[0-9]+:.*Radeon'
+            periodSeconds: 15
+            timeoutSeconds: 20
+            failureThreshold: 3
+      volumes:
+        - name: dri
+          hostPath:
+            path: /dev/dri
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rpc-rtx3060-vulkan
+  namespace: llm-serving
+  labels:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-rtx3060-vulkan
+    vendor: nvidia
+    backend: vulkan
+    app.kubernetes.io/name: inference-rpc-vulkan
+    app.kubernetes.io/component: rpc-worker
+    app.kubernetes.io/part-of: nereidforge
+spec:
+  type: ClusterIP
+  selector:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-rtx3060-vulkan
+  ports:
+    - name: rpc
+      port: 50052
+      targetPort: 50052
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rpc-rtx3060-vulkan
+  namespace: llm-serving
+  labels:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-rtx3060-vulkan
+    backend: vulkan
+    vendor: nvidia
+    app.kubernetes.io/name: inference-rpc-vulkan
+    app.kubernetes.io/component: rpc-worker
+    app.kubernetes.io/part-of: nereidforge
+spec:
+  # NF-managed Workers use exclusive leases and scale from zero during model
+  # deployment. Keep the GitOps baseline stopped; do not leave warm replicas
+  # here or RpcWorkerClient.scale_up refuses to acquire the Deployment.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: llm-rpc-profile
+      rpc.nereidai.io/profile: rpc-rtx3060-vulkan
+  template:
+    metadata:
+      labels:
+        app: llm-rpc-profile
+        rpc.nereidai.io/profile: rpc-rtx3060-vulkan
+        backend: vulkan
+        vendor: nvidia
+        app.kubernetes.io/name: inference-rpc-vulkan
+        app.kubernetes.io/component: rpc-worker
+        app.kubernetes.io/part-of: nereidforge
+    spec:
+      nodeSelector:
+        nereidai.io/gpu-vendor: nvidia
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 30
+      runtimeClassName: nvidia
+      securityContext:
+        supplementalGroups: [44, 992]
+      containers:
+        - name: rpc-agent
+          image: ghcr.io/nereidai/inference-rpc-vulkan:0.0.0-dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: all
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: all
+          ports:
+            - name: rpc
+              containerPort: 50052
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: dri
+              mountPath: /dev/dri
+              readOnly: true
+          startupProbe:
+            tcpSocket:
+              port: rpc
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  /opt/rpc/llama-cli --list-devices 2>/dev/null \
+                    | grep -Eq 'Vulkan[0-9]+:.*NVIDIA GeForce RTX 3060'
+            periodSeconds: 15
+            timeoutSeconds: 20
+            failureThreshold: 3
+      volumes:
+        - name: dri
+          hostPath:
+            path: /dev/dri
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rpc-rtx3060-cuda
+  namespace: llm-serving
+  labels:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-rtx3060-cuda
+    vendor: nvidia
+    backend: cuda
+    app.kubernetes.io/name: inference-rpc-cuda
+    app.kubernetes.io/component: rpc-worker
+    app.kubernetes.io/part-of: nereidforge
+spec:
+  type: ClusterIP
+  selector:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-rtx3060-cuda
+  ports:
+    - name: rpc
+      port: 50052
+      targetPort: 50052
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rpc-rtx3060-cuda
+  namespace: llm-serving
+  labels:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-rtx3060-cuda
+    backend: cuda
+    vendor: nvidia
+    app.kubernetes.io/name: inference-rpc-cuda
+    app.kubernetes.io/component: rpc-worker
+    app.kubernetes.io/part-of: nereidforge
+spec:
+  # NF-managed Workers use exclusive leases and scale from zero during model
+  # deployment. Keep the GitOps baseline stopped; do not leave warm replicas
+  # here or RpcWorkerClient.scale_up refuses to acquire the Deployment.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: llm-rpc-profile
+      rpc.nereidai.io/profile: rpc-rtx3060-cuda
+  template:
+    metadata:
+      labels:
+        app: llm-rpc-profile
+        rpc.nereidai.io/profile: rpc-rtx3060-cuda
+        backend: cuda
+        vendor: nvidia
+        app.kubernetes.io/name: inference-rpc-cuda
+        app.kubernetes.io/component: rpc-worker
+        app.kubernetes.io/part-of: nereidforge
+    spec:
+      nodeSelector:
+        nereidai.io/gpu-vendor: nvidia
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 30
+      # The NVIDIA container runtime injects the driver and device nodes via
+      # the runtime class; the CUDA profile intentionally requests no NVIDIA
+      # extended device resource in the pod spec.
+      runtimeClassName: nvidia
+      securityContext:
+        supplementalGroups: [44, 992]
+      containers:
+        - name: rpc-agent
+          image: ghcr.io/nereidai/inference-rpc-cuda:0.0.0-dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: all
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: all
+          ports:
+            - name: rpc
+              containerPort: 50052
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: dri
+              mountPath: /dev/dri
+              readOnly: true
+          startupProbe:
+            tcpSocket:
+              port: rpc
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  # The named Worker hosts an RTX 3060; require the exact
+                  # physical adapter rather than any NVIDIA CUDA device.
+                  /opt/rpc/llama-cli --list-devices 2>/dev/null \
+                    | grep -Eq 'CUDA[0-9]+:.*NVIDIA GeForce RTX 3060'
+            periodSeconds: 15
+            timeoutSeconds: 20
+            failureThreshold: 3
+      volumes:
+        - name: dri
+          hostPath:
+            path: /dev/dri
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rpc-xpu-vulkan
+  namespace: llm-serving
+  labels:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-xpu-vulkan
+    vendor: intel
+    backend: vulkan
+    app.kubernetes.io/name: inference-rpc-vulkan
+    app.kubernetes.io/component: rpc-worker
+    app.kubernetes.io/part-of: nereidforge
+spec:
+  type: ClusterIP
+  selector:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-xpu-vulkan
+  ports:
+    - name: rpc
+      port: 50052
+      targetPort: 50052
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rpc-xpu-vulkan
+  namespace: llm-serving
+  labels:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-xpu-vulkan
+    backend: vulkan
+    vendor: intel
+    app.kubernetes.io/name: inference-rpc-vulkan
+    app.kubernetes.io/component: rpc-worker
+    app.kubernetes.io/part-of: nereidforge
+spec:
+  # NF-managed Workers use exclusive leases and scale from zero during model
+  # deployment. Keep the GitOps baseline stopped; do not leave warm replicas
+  # here or RpcWorkerClient.scale_up refuses to acquire the Deployment.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: llm-rpc-profile
+      rpc.nereidai.io/profile: rpc-xpu-vulkan
+  template:
+    metadata:
+      labels:
+        app: llm-rpc-profile
+        rpc.nereidai.io/profile: rpc-xpu-vulkan
+        backend: vulkan
+        vendor: intel
+        app.kubernetes.io/name: inference-rpc-vulkan
+        app.kubernetes.io/component: rpc-worker
+        app.kubernetes.io/part-of: nereidforge
+    spec:
+      nodeSelector:
+        nereidai.io/gpu-vendor: intel
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        supplementalGroups: [44, 990, 992]
+      containers:
+        - name: rpc-agent
+          image: ghcr.io/nereidai/inference-rpc-vulkan:0.0.0-dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: rpc
+              containerPort: 50052
+              protocol: TCP
+          resources:
+            limits:
+              gpu.intel.com/xe: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: dri
+              mountPath: /dev/dri
+              readOnly: true
+          startupProbe:
+            tcpSocket:
+              port: rpc
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  /opt/rpc/llama-cli --list-devices 2>/dev/null \
+                    | grep -Eq 'Vulkan[0-9]+:.*Arc.*B580'
+            periodSeconds: 15
+            timeoutSeconds: 20
+            failureThreshold: 3
+      volumes:
+        - name: dri
+          hostPath:
+            path: /dev/dri
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rpc-xpu-sycl
+  namespace: llm-serving
+  labels:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-xpu-sycl
+    vendor: intel
+    backend: sycl
+    app.kubernetes.io/name: inference-rpc-sycl
+    app.kubernetes.io/component: rpc-worker
+    app.kubernetes.io/part-of: nereidforge
+spec:
+  type: ClusterIP
+  selector:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-xpu-sycl
+  ports:
+    - name: rpc
+      port: 50052
+      targetPort: 50052
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rpc-xpu-sycl
+  namespace: llm-serving
+  labels:
+    app: llm-rpc-profile
+    rpc.nereidai.io/profile: rpc-xpu-sycl
+    backend: sycl
+    vendor: intel
+    app.kubernetes.io/name: inference-rpc-sycl
+    app.kubernetes.io/component: rpc-worker
+    app.kubernetes.io/part-of: nereidforge
+spec:
+  # NF-managed Workers use exclusive leases and scale from zero during model
+  # deployment. Keep the GitOps baseline stopped; do not leave warm replicas
+  # here or RpcWorkerClient.scale_up refuses to acquire the Deployment.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: llm-rpc-profile
+      rpc.nereidai.io/profile: rpc-xpu-sycl
+  template:
+    metadata:
+      labels:
+        app: llm-rpc-profile
+        rpc.nereidai.io/profile: rpc-xpu-sycl
+        backend: sycl
+        vendor: intel
+        app.kubernetes.io/name: inference-rpc-sycl
+        app.kubernetes.io/component: rpc-worker
+        app.kubernetes.io/part-of: nereidforge
+    spec:
+      nodeSelector:
+        nereidai.io/gpu-vendor: intel
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        # GIDs validated on the Arc B580 node: 44 render, 990/992 node groups.
+        supplementalGroups: [44, 990, 992]
+      containers:
+        - name: rpc-agent
+          image: ghcr.io/nereidai/inference-rpc-sycl:0.0.0-dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: rpc
+              containerPort: 50052
+              protocol: TCP
+          resources:
+            limits:
+              gpu.intel.com/xe: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: dri
+              mountPath: /dev/dri
+              readOnly: true
+          startupProbe:
+            tcpSocket:
+              port: rpc
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  # Stable SYCL prefix plus the validated Arc B580 device.
+                  /opt/rpc/llama-cli --list-devices 2>/dev/null \
+                    | grep -Eq 'SYCL[0-9]+:.*Arc.*B580'
+            periodSeconds: 15
+            timeoutSeconds: 20
+            failureThreshold: 3
+      volumes:
+        - name: dri
+          hostPath:
+            path: /dev/dri
+            type: Directory

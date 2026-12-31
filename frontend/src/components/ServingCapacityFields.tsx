@@ -28,19 +28,65 @@ import {
   LLAMA_CPP_CACHE_TYPES,
   LLAMA_CPP_FLASH_ATTN_MODES,
   LLAMA_CPP_SPEC_TYPES,
+  RPC_BACKEND_SELECTIONS,
   VLLM_DISTRIBUTED_BACKEND_VALUES,
   VLLM_DTYPE_VALUES,
   VLLM_KV_CACHE_DTYPE_VALUES,
   VLLM_QUANTIZATION_VALUES,
   ServingMode,
   defaultRpcSelectionForWorkers,
+  filterRpcWorkersByBackend,
   generateLlamaApiKey,
   isEnabledManagedRpcWorker,
   isSelectableManagedRpcWorker,
+  normalizeRpcBackend,
+  normalizeRpcWorkerBackend,
+  rpcWorkerBackendMatches,
+  rpcWorkerDeviceGroup,
+  rpcWorkerHasBackendDrift,
   validateRpcServers,
   validateSelectedRpcWorkers,
 } from '../utils/serving';
-import type { LlamaCppSpecType } from '../utils/serving';
+import type { LlamaCppSpecType, RpcWorkerLike } from '../utils/serving';
+
+/**
+ * RPC_BACKEND_BADGE_LABELS maps wire backend tokens to the plain product names
+ * prefixed onto Worker options. Product names are intentionally not translated.
+ */
+const RPC_BACKEND_BADGE_LABELS: Record<string, string> = {
+  vulkan: 'Vulkan',
+  cuda: 'CUDA',
+  hip: 'HIP',
+  sycl: 'SYCL',
+  cpu: 'CPU',
+};
+
+/**
+ * RPC_VENDOR_BADGE_LABELS maps wire vendor tokens to plain vendor names used
+ * in the option prefix next to the backend badge.
+ */
+const RPC_VENDOR_BADGE_LABELS: Record<string, string> = {
+  nvidia: 'NVIDIA',
+  amd: 'AMD',
+  intel: 'Intel',
+  cpu: 'CPU',
+};
+
+/**
+ * rpcWorkerProfileBadges builds the plain-text `[Vendor][Backend]` prefix for
+ * a Worker option. Missing/unknown tokens render no badge, and a duplicated
+ * vendor/backend label (for example CPU/CPU) is printed only once.
+ */
+const rpcWorkerProfileBadges = (worker: RpcWorkerLike): string => {
+  const badges: string[] = [];
+  const backend = String(worker.backend || '').trim().toLowerCase();
+  const backendLabel = RPC_BACKEND_BADGE_LABELS[backend];
+  if (backendLabel) badges.push(`[${backendLabel}]`);
+  const vendor = String(worker.vendor || '').trim().toLowerCase();
+  const vendorLabel = RPC_VENDOR_BADGE_LABELS[vendor];
+  if (vendorLabel && vendorLabel !== backendLabel) badges.push(`[${vendorLabel}]`);
+  return badges.join('');
+};
 
 /**
  * showDeployWarnings keeps non-fatal backend capacity warnings visible after
@@ -55,6 +101,9 @@ export const showDeployWarnings = (
   const warningText = (warning: string): string => {
     if (warning === 'vllm_vram_fit_not_verified') {
       return translate('pages.models.deployWarningVllmFit');
+    }
+    if (warning === 'rpc_backend_legacy_directory_unverified') {
+      return translate('pages.models.rpcBackendLegacyUnverifiedWarning');
     }
     // Preserve forward-compatible warnings emitted by a newer backend.
     return warning;
@@ -106,6 +155,9 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
   const hasManagedRpcWorker = selectableManagedRpcWorkers.length > 0;
   const defaultRpcSelection = defaultRpcSelectionForWorkers(rpcWorkers);
   const rpcSelection = Form.useWatch('rpc_selection', form) || defaultRpcSelection;
+  // Required GGUF backend-profile choice. undefined/''/'unknown' are invalid
+  // until the deploying user picks one concrete backend token.
+  const rpcBackend = normalizeRpcBackend(Form.useWatch('rpc_backend', form));
   const llamaSpecType = Form.useWatch(
     ['llama_cpp_options', 'spec_type'], form,
   ) as LlamaCppSpecType | undefined;
@@ -239,29 +291,90 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
       .map(endpoint => workerNodeByEndpoint.get(endpoint))
       .filter((node): node is string => Boolean(node)),
   );
-  const managedWorkerOptions = enabledManagedRpcWorkers.map(worker => {
-    const node = String(worker.node || '').trim();
-    const inUse = Boolean(worker.in_use) || worker.available === false;
-    const selected = selectedRpcServers.includes(worker.endpoint);
-    const nodeTaken = Boolean(node) && selectedWorkerNodes.has(node) && !selected;
-    const details = [
-      node
-        ? `${t('pages.models.rpcWorkerNode')}: ${node}`
-        : t('pages.models.rpcWorkerMissingNode'),
-      worker.label || worker.endpoint,
-      worker.label ? worker.endpoint : '',
-    ].filter(Boolean).join(' · ');
-    const suffix = inUse
-      ? ` (${t('pages.models.rpcWorkerInUse')})`
-      : (!node
-        ? ` (${t('pages.models.rpcWorkerMissingNode')})`
-        : (nodeTaken ? ` (${t('pages.models.rpcWorkerNodeTaken')})` : ''));
-    return {
-      value: worker.endpoint,
-      label: `${details}${suffix}`,
-      disabled: !selected && (!node || inUse || nodeTaken),
-    };
-  });
+  const managedWorkerOptions = enabledManagedRpcWorkers
+    // An active backend filter hides non-matching profiles from the dropdown.
+    // Endpoints already selected stay in the option list so their tags and
+    // labels remain visible; the field validator then reports backend_mismatch
+    // and the operator removes or corrects them instead of the UI silently
+    // rewriting the selection or switching the Worker flavor.
+    .filter(worker => (
+      !rpcBackend
+      || rpcWorkerBackendMatches(worker, rpcBackend)
+      || normalizeRpcWorkerBackend(worker.backend) === 'unknown'
+      || selectedRpcServers.includes(worker.endpoint)
+    ))
+    .map(worker => {
+      const node = String(worker.node || '').trim();
+      const unavailable = Boolean(worker.in_use) || worker.available === false;
+      const selected = selectedRpcServers.includes(worker.endpoint);
+      const nodeTaken = Boolean(node) && selectedWorkerNodes.has(node) && !selected;
+      const declaredBackend = normalizeRpcWorkerBackend(worker.backend);
+      const backendMismatch = Boolean(rpcBackend)
+        && declaredBackend !== 'unknown'
+        && !rpcWorkerBackendMatches(worker, rpcBackend);
+      const drifted = rpcWorkerHasBackendDrift(worker);
+      const deviceGroup = rpcWorkerDeviceGroup(worker);
+      const groupOwner = String(worker.device_group_leased_by || '').trim();
+      const groupOccupied = (
+        worker.device_group_in_use === true
+        && Boolean(groupOwner)
+        && groupOwner !== worker.endpoint
+      );
+      const badges = rpcWorkerProfileBadges(worker);
+      const details = [
+        node
+          ? `${t('pages.models.rpcWorkerNode')}: ${node}`
+          : t('pages.models.rpcWorkerMissingNode'),
+        deviceGroup && deviceGroup !== worker.endpoint
+          ? `${t('pages.models.rpcWorkerDeviceGroup')}: ${deviceGroup}`
+          : '',
+        worker.label || worker.endpoint,
+        worker.label ? worker.endpoint : '',
+      ].filter(Boolean).join(' · ');
+      const statusSuffix = groupOccupied
+        ? ` (${t('pages.models.rpcWorkerDeviceGroupInUseBadge', { owner: groupOwner })})`
+        : unavailable
+          ? ` (${t('pages.models.rpcWorkerInUse')})`
+          : (!node
+            ? ` (${t('pages.models.rpcWorkerMissingNode')})`
+            : (nodeTaken ? ` (${t('pages.models.rpcWorkerNodeTaken')})` : ''));
+      // Mismatch/drift are prepended independently so they stay visible together
+      // with the existing occupancy/missing-node/node-taken status suffixes.
+      const mismatchSuffix = backendMismatch
+        ? ` (${t('pages.models.rpcSelectionBackendMismatchBadge')})`
+        : '';
+      const driftSuffix = drifted
+        ? ` (${t('pages.models.rpcSelectionBackendDriftBadge')})`
+        : '';
+      return {
+        value: worker.endpoint,
+        label: `${badges ? `${badges} ` : ''}${details}${mismatchSuffix}${driftSuffix}${statusSuffix}`,
+        disabled: !selected && (!node || unavailable || nodeTaken || drifted),
+      };
+    });
+  // Auto mode's optional node filter offers nodes of backend-compatible
+  // selectable managed Workers; without a backend filter this is every node.
+  const autoWorkerNodeOptions = Array.from(new Set(
+    filterRpcWorkersByBackend(selectableManagedRpcWorkers, rpcBackend)
+      .map(worker => String(worker.node || '').trim())
+      .filter(Boolean),
+  )).sort().map(name => ({ value: name, label: name }));
+  // Compatibility alerts are derived from both the active filter and the
+  // actually selected Workers, so an intel+sycl selection under "All backends"
+  // still surfaces the SYCL-over-RPC quantized-GGUF limitation.
+  const selectedWorkerEntries = selectedRpcServers
+    .map(endpoint => rpcWorkers.find(worker => worker.endpoint === endpoint))
+    .filter((worker): worker is RpcWorkerDirectoryEntry => Boolean(worker));
+  const showSyclWarning = rpcBackend === 'sycl'
+    || selectedWorkerEntries.some(worker => (
+      String(worker.vendor || '').trim().toLowerCase() === 'intel'
+      && normalizeRpcBackend(worker.backend) === 'sycl'
+    ));
+  const showVulkanInfo = rpcBackend === 'vulkan';
+  const selectedDriftWorkers = selectedWorkerEntries.filter(rpcWorkerHasBackendDrift);
+  const selectedLegacyBackendWorkers = selectedWorkerEntries.filter(
+    worker => normalizeRpcWorkerBackend(worker.backend) === 'unknown',
+  );
   const nodeOptions = isLlamaRpc ? knownNodeOptions : gpuNodeOptions;
   const placementOptions = [
     { value: 'auto', label: t('pages.models.placementAuto') },
@@ -311,6 +424,7 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
       form.setFieldValue('rpc_servers', undefined);
       form.setFieldValue('rpc_selection', undefined);
       form.setFieldValue('rpc_worker_nodes', undefined);
+      form.setFieldValue('rpc_backend', undefined);
       form.setFieldValue('llama_cpp_options', undefined);
       form.setFieldValue('colocate_predictor', false);
     }
@@ -329,7 +443,11 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
 
     if (isLlamaRpc) {
       const currentRpcSelection = form.getFieldValue('rpc_selection');
-      if (!currentRpcSelection || currentRpcSelection === 'auto') {
+      // Fill the mode only before the operator makes an explicit choice. An
+      // explicit 'auto' (or 'selected'/'manual') must survive worker-directory
+      // refreshes and this effect's reruns; the initial default itself comes
+      // from the Form.Item initialValue and the page-level resource load.
+      if (!currentRpcSelection) {
         form.setFieldValue('rpc_selection', defaultRpcSelection);
       }
       if (!hasManagedRpcWorker
@@ -1109,23 +1227,105 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
       )}
       {isLlamaRpc && (
         <Form.Item
+          name="rpc_backend"
+          label={t('pages.models.rpcBackend')}
+          extra={t('pages.models.rpcBackendHint')}
+          rules={[{
+            required: true,
+            message: t('pages.models.rpcBackendRequired'),
+          }]}
+        >
+          <Select
+            placeholder={t('pages.models.rpcBackendPlaceholder')}
+            options={RPC_BACKEND_SELECTIONS.map(value => ({
+              value,
+              label: RPC_BACKEND_BADGE_LABELS[value] || value,
+            }))}
+          />
+        </Form.Item>
+      )}
+      {isLlamaRpc && showSyclWarning && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message={t('pages.models.rpcBackendSyclWarning')}
+        />
+      )}
+      {isLlamaRpc && showVulkanInfo && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message={t('pages.models.rpcBackendVulkanInfo')}
+        />
+      )}
+      {isLlamaRpc && selectedDriftWorkers.length > 0 && (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message={t('pages.models.rpcSelectionBackendDriftAlert')}
+          description={(
+            <ul style={{ paddingLeft: 20, marginBottom: 0 }}>
+              {selectedDriftWorkers.map(worker => (
+                <li key={worker.endpoint}>
+                  <strong>{worker.endpoint}</strong>
+                  {worker.drift_message
+                    ? `: ${worker.drift_message}`
+                    : `: ${t('pages.models.rpcSelectionBackendDrift')}`}
+                </li>
+              ))}
+            </ul>
+          )}
+        />
+      )}
+      {isLlamaRpc && selectedLegacyBackendWorkers.length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message={t('pages.models.rpcBackendLegacyUnverifiedAlert')}
+          description={(
+            <ul style={{ paddingLeft: 20, marginBottom: 0 }}>
+              {selectedLegacyBackendWorkers.map(worker => (
+                <li key={worker.endpoint}>{worker.endpoint}</li>
+              ))}
+            </ul>
+          )}
+        />
+      )}
+      {isLlamaRpc && (
+        <Form.Item
           name="rpc_selection"
           label={t('pages.models.rpcSelection')}
           initialValue={defaultRpcSelection}
-          extra={rpcSelection === 'selected'
-            ? t('pages.models.rpcSelectionSelectedHint')
-            : !hasManagedRpcWorker
-              ? t('pages.models.rpcSelectionNoManaged')
-              : t('pages.models.rpcSelectionManualHint')}
+          extra={rpcSelection === 'auto'
+            ? t('pages.models.rpcSelectionAutoHint')
+            : rpcSelection === 'selected'
+              ? t('pages.models.rpcSelectionSelectedHint')
+              : !hasManagedRpcWorker
+                ? t('pages.models.rpcSelectionNoManaged')
+                : t('pages.models.rpcSelectionManualHint')}
         >
           <Radio.Group
             optionType="button"
             buttonStyle="solid"
-            onChange={() => {
+            onChange={(event) => {
+              const next = String(event.target.value || '');
+              // rpc_servers is shared by the managed multi-select and the
+              // manual tag input; never carry endpoints across flavors.
               form.setFieldValue('rpc_servers', []);
-              form.setFieldValue('rpc_worker_nodes', undefined);
+              // The node filter belongs to auto only: drop it when leaving
+              // auto, but preserve a configured filter when toggling back.
+              if (next !== 'auto') {
+                form.setFieldValue('rpc_worker_nodes', undefined);
+              }
             }}
           >
+            <Radio.Button value="auto" disabled={!hasManagedRpcWorker}>
+              {t('pages.models.rpcSelectionAuto')}
+            </Radio.Button>
             <Radio.Button value="selected" disabled={!hasManagedRpcWorker}>
               {t('pages.models.rpcSelectionSelected')}
             </Radio.Button>
@@ -1133,15 +1333,46 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
           </Radio.Group>
         </Form.Item>
       )}
+      {isLlamaRpc && rpcSelection === 'auto' && (
+        <Form.Item
+          name="rpc_worker_nodes"
+          label={t('pages.models.rpcWorkerNodes')}
+          extra={t('pages.models.rpcWorkerNodesHint')}
+          rules={[
+            {
+              validator(_rule, value) {
+                const entries = Array.isArray(value)
+                  ? value.map(item => String(item ?? '').trim()).filter(Boolean)
+                  : [];
+                if (entries.length > 16) {
+                  return Promise.reject(new Error(t('pages.models.candidateNodesTooMany')));
+                }
+                return Promise.resolve();
+              },
+            },
+          ]}
+        >
+          <Select
+            mode="tags"
+            options={autoWorkerNodeOptions}
+            tokenSeparators={[',', ' ']}
+            placeholder={t('pages.models.rpcWorkerNodesPlaceholder')}
+            style={{ width: '100%' }}
+          />
+        </Form.Item>
+      )}
       {isLlamaRpc && rpcSelection === 'selected' && (
         <Form.Item
           name="rpc_servers"
           label={t('pages.models.rpcSelectionManagedWorkers')}
           extra={t('pages.models.rpcSelectionManagedWorkersHint')}
+          // Re-run managed-selection validation when the backend filter changes
+          // so already-selected incompatible endpoints surface immediately.
+          dependencies={['rpc_backend']}
           rules={[
             {
               validator(_rule, value) {
-                const result = validateSelectedRpcWorkers(value, rpcWorkers);
+                const result = validateSelectedRpcWorkers(value, rpcWorkers, rpcBackend);
                 if (!result) return Promise.resolve();
                 if (result.code === 'too_many') {
                   return Promise.reject(new Error(t('pages.models.rpcServersTooMany')));
@@ -1149,6 +1380,35 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                 if (result.code === 'not_managed') {
                   return Promise.reject(new Error(t('pages.models.rpcSelectionNotManaged', {
                     endpoint: result.endpoint || '',
+                  })));
+                }
+                if (result.code === 'backend_mismatch') {
+                  return Promise.reject(new Error(t('pages.models.rpcSelectionBackendMismatch', {
+                    endpoint: result.endpoint || '',
+                    expected: result.expectedBackend || '',
+                    actual: result.backend && result.backend !== 'unknown'
+                      ? result.backend
+                      : t('pages.models.rpcBackendUnknown'),
+                  })));
+                }
+                if (result.code === 'backend_drift') {
+                  return Promise.reject(new Error(t('pages.models.rpcSelectionBackendDrift', {
+                    endpoint: result.endpoint || '',
+                    detail: result.driftMessage || t('pages.models.rpcSelectionBackendDriftBadge'),
+                  })));
+                }
+                if (result.code === 'device_group_in_use') {
+                  return Promise.reject(new Error(t('pages.models.rpcSelectionDeviceGroupInUse', {
+                    endpoint: result.endpoint || '',
+                    group: result.deviceGroup || '',
+                    owner: result.owner || '',
+                  })));
+                }
+                if (result.code === 'duplicate_device_group') {
+                  return Promise.reject(new Error(t('pages.models.rpcSelectionDuplicateDeviceGroup', {
+                    endpoint: result.endpoint || '',
+                    group: result.deviceGroup || '',
+                    owner: result.owner || '',
                   })));
                 }
                 if (result.code === 'missing_node') {
@@ -1205,14 +1465,22 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
         >
           <Select
             mode="tags"
-            options={rpcWorkers.map(worker => ({
-              value: worker.endpoint,
-              label: [
+            options={rpcWorkers.map(worker => {
+              const badges = rpcWorkerProfileBadges(worker);
+              const deviceGroup = String(worker.device_group || '').trim();
+              const details = [
                 worker.node ? `${t('pages.models.rpcWorkerNode')}: ${worker.node}` : '',
+                deviceGroup
+                  ? `${t('pages.models.rpcWorkerDeviceGroup')}: ${deviceGroup}`
+                  : '',
                 worker.label || worker.endpoint,
                 worker.label ? worker.endpoint : '',
-              ].filter(Boolean).join(' · '),
-            }))}
+              ].filter(Boolean).join(' · ');
+              return {
+                value: worker.endpoint,
+                label: `${badges ? `${badges} ` : ''}${details}`,
+              };
+            })}
             optionFilterProp="label"
             tokenSeparators={[',', ' ']}
             placeholder={t('pages.models.rpcServersPlaceholder')}

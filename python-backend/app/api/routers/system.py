@@ -4,7 +4,7 @@
 """System routes: tenants, users, roles, system config, audit, dashboard, ml-backends."""
 from __future__ import annotations
 
-from typing import Any, Optional, Union
+from typing import Any, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,6 +22,57 @@ from app.services import Services
 from sqlalchemy import func, select
 
 router = APIRouter()
+
+
+# Wall-clock budget for the whole list_compute_resources live probe fan-out.
+# A single slow Kubernetes read must not stall the deploy-dialog selector.
+_LIVE_BACKEND_PROBE_TIMEOUT_SECONDS = 5.0
+
+
+def _read_rpc_worker_backend_status(
+    namespace: str, name: str, expected_backend: str,
+) -> dict[str, Any]:
+    """Read live RPC Profile drift through the scale-only Kubernetes client.
+
+    The lazy import keeps lightweight system tests and deployments without the
+    Kubernetes client dependency able to import this router. Callers must treat
+    this as a best-effort selector probe; acquisition performs the authoritative
+    fail-closed drift check.
+    """
+    from app.clients.rpc_worker_client import rpc_worker_client
+
+    return rpc_worker_client.inspect_profile_backend(
+        namespace, name, expected_backend,
+    )
+
+
+def _unprobed_backend_status(reason: str) -> dict[str, Any]:
+    """Return a non-blocking 'not_checked' drift report with its explanation.
+
+    Used for entries that never reach the cluster (unmanaged or namespace not
+    allowlisted) and for probes that fail or exceed the fan-out deadline.
+    """
+    return {
+        "backend_state": "not_checked",
+        "live_backend": "",
+        "live_backend_label": "",
+        "live_backend_image": "",
+        "backend_drift": False,
+        "drift_message": reason,
+    }
+
+
+def _resolve_probe_result(result: Any) -> dict[str, Any]:
+    """Normalize one gathered live probe result into a response-safe report.
+
+    A raised exception or an abandoned deadline must degrade only that entry,
+    never the whole listing, so the selector still answers with directory data.
+    """
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, BaseException):
+        return _unprobed_backend_status("Live Worker profile probe failed")
+    return _unprobed_backend_status("Live Worker profile probe returned no data")
 
 
 class TenantCreate(BaseModel):
@@ -461,7 +512,66 @@ async def list_audit_logs(
     return paginate(items, total, page, page_size)
 
 
-@router.get("/system/compute-resources")
+class ComputeNodeCapacityResponse(BaseModel):
+    """Allocatable accelerator capacity reported for one ready Kubernetes node."""
+
+    node: str
+    count: int
+    gpu_model: str = ""
+
+
+class ComputeResourceResponse(BaseModel):
+    """One selectable compute vendor/device class in the deployment dialog."""
+
+    device: str
+    name: str
+    count: int
+    unit: str
+    nodes: list[ComputeNodeCapacityResponse]
+
+
+class ComputeRpcWorkerResponse(BaseModel):
+    """Administrator RPC directory entry plus best-effort lease/live status."""
+
+    endpoint: str
+    label: str = ""
+    node: str = ""
+    vendor: Literal["nvidia", "amd", "intel", "cpu", "unknown"] = "unknown"
+    backend: Literal["vulkan", "cuda", "hip", "sycl", "cpu", "unknown"] = "unknown"
+    device_group: str = ""
+    deployment_namespace: str = ""
+    deployment_name: str = ""
+    service: str = ""
+    # The endpoint always computes these lease/live status fields, so keep them
+    # required in the response contract rather than silently defaulting them.
+    managed: bool
+    enabled: bool
+    in_use: bool
+    device_group_in_use: bool
+    device_group_leased_by: str
+    available: bool
+    backend_state: Literal[
+        "unmanaged", "not_checked", "legacy", "matched", "drifted", "unknown"
+    ]
+    live_backend: str
+    live_backend_label: str
+    live_backend_image: str
+    backend_drift: bool
+    drift_message: str
+
+
+class ComputeResourcesResponse(BaseModel):
+    """Compute vendor capacity and enriched RPC Worker directory response."""
+
+    resources: list[ComputeResourceResponse]
+    rpc_workers: list[ComputeRpcWorkerResponse]
+
+
+@router.get(
+    "/system/compute-resources",
+    response_model=ComputeResourcesResponse,
+    summary="List deployable compute resources and RPC Worker profiles",
+)
 async def list_compute_resources(svc: Services = Depends(get_svc)):
     """List deployable compute devices (CPU + live cluster GPU capacity).
 
@@ -518,27 +628,102 @@ async def list_compute_resources(svc: Services = Depends(get_svc)):
     from app.models.orm import RpcWorkerLease as RpcWorkerLeaseORM
 
     allowed_namespaces = set(config.serving.rpc_worker_namespaces)
-    leased: set[str] = set()
+    leased_endpoints: set[str] = set()
+    leased_groups: set[str] = set()
+    group_owner_by_group: dict[str, str] = {}
     db = getattr(svc, "db", None)
     if db is not None:
         try:
-            leased = set(db.scalars(select(RpcWorkerLeaseORM.endpoint)).all())
+            lease_rows = list(db.scalars(select(RpcWorkerLeaseORM)).all())
+            leased_endpoints = {lease.endpoint for lease in lease_rows}
+            leased_groups = {lease.device_group for lease in lease_rows}
+            group_owner_by_group = {
+                lease.device_group: lease.endpoint for lease in lease_rows
+            }
         except Exception:  # noqa: BLE001 - availability is best effort for selectors
-            leased = set()
+            leased_endpoints = set()
+            leased_groups = set()
+            group_owner_by_group = {}
+
+    def _live_backend_status(entry: dict[str, Any], enabled: bool) -> dict[str, Any]:
+        """Read optional live Deployment drift for an enabled managed Profile.
+
+        Unmanaged entries and entries whose namespace is not allowlisted never
+        reach the Kubernetes API, so they report a non-blocking 'not_checked'
+        state instead of a probe result.
+        """
+        if not entry.get("deployment_name"):
+            return {
+                "backend_state": "unmanaged",
+                "live_backend": "",
+                "live_backend_label": "",
+                "live_backend_image": "",
+                "backend_drift": False,
+                "drift_message": "",
+            }
+        if not enabled:
+            return _unprobed_backend_status(
+                "Deployment namespace is not enabled in "
+                "serving.rpc_worker_namespaces"
+            )
+        return _read_rpc_worker_backend_status(
+            entry["deployment_namespace"],
+            entry["deployment_name"],
+            entry.get("backend") or "unknown",
+        )
+
     rpc_workers: list[dict[str, Any]] = []
+    live_checks = []
+    availability: list[dict[str, Any]] = []
     for entry in directory:
         managed = bool(entry.get("deployment_name"))
         enabled = bool(
             managed
             and entry.get("deployment_namespace") in allowed_namespaces
         )
-        in_use = entry["endpoint"] in leased
-        rpc_workers.append({
-            **entry,
+        endpoint = entry["endpoint"]
+        device_group = entry.get("device_group") or endpoint
+        in_use = endpoint in leased_endpoints
+        device_group_in_use = device_group in leased_groups
+        group_owner = group_owner_by_group.get(device_group, "")
+        availability.append({
             "managed": managed,
             "enabled": enabled,
             "in_use": in_use,
-            "available": enabled and not in_use,
+            "device_group_in_use": device_group_in_use,
+            "device_group_leased_by": (
+                group_owner if group_owner and group_owner != endpoint else ""
+            ),
+            "available": (
+                enabled and not in_use and not device_group_in_use
+            ),
+        })
+        live_checks.append(asyncio.to_thread(_live_backend_status, entry, enabled))
+    # The listing must survive an unreachable or slow Kubernetes API: every
+    # probe result is normalized, and a deadline expiry degrades all entries to
+    # 'not_checked' instead of failing the deploy selector.
+    try:
+        gathered = await asyncio.wait_for(
+            asyncio.gather(*live_checks, return_exceptions=True),
+            timeout=_LIVE_BACKEND_PROBE_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        gathered = [
+            _unprobed_backend_status(
+                "Live Worker profile probe exceeded the request deadline"
+            )
+            for _entry in directory
+        ]
+    for entry, status, availability_flags in zip(
+        directory,
+        (_resolve_probe_result(result) for result in gathered),
+        availability,
+        strict=True,
+    ):
+        rpc_workers.append({
+            **entry,
+            **availability_flags,
+            **status,
         })
     return {"resources": resources, "rpc_workers": rpc_workers}
 

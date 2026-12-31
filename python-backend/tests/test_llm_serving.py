@@ -556,6 +556,7 @@ def test_gguf_worker_default_memory_fits_a_worker_host(monkeypatch) -> None:
         "model_uri": "s3://nereidforge/models/demo/gguf-v1/",
         "artifact_format": "gguf",
         "gpu": "cpu",
+        "rpc_backend": "vulkan",
         "node": "amd-9060xt",
         "primary_file": "model.gguf",
         "rpc_servers": ["rpc-a.llm-serving.svc.cluster.local:50052"],
@@ -1216,6 +1217,7 @@ def test_gguf_deploy_route_redacts_api_key_from_version_metadata() -> None:
         "/api/v1/models/demo/versions/gguf-v1/deploy",
         json={
             "gpu": "cpu",
+            "rpc_backend": "vulkan",
             "runtime_type": "kserve-llama-cpp-rpc",
             "rpc_selection": "manual",
             "rpc_servers": ["worker-a.lan:50052"],
@@ -1240,6 +1242,7 @@ def test_gguf_deploy_route_redacts_api_key_from_version_metadata() -> None:
         "/api/v1/models/demo/versions/gguf-v1/deploy",
         json={
             "gpu": "cpu",
+            "rpc_backend": "vulkan",
             "runtime_type": "kserve-llama-cpp-rpc",
             "rpc_selection": "manual",
             "rpc_servers": ["worker-a.lan:50052"],
@@ -1400,6 +1403,9 @@ def test_rpc_worker_directory_is_normalized_and_validated() -> None:
         "endpoint": "worker-a.lan:50052",
         "label": "RTX box",
         "node": "gpu-a",
+        "vendor": "unknown",
+        "backend": "unknown",
+        "device_group": "worker-a.lan:50052",
     }]
     with pytest.raises(ValueError, match="duplicate RPC Worker"):
         normalize_rpc_worker_directory([
@@ -1408,6 +1414,52 @@ def test_rpc_worker_directory_is_normalized_and_validated() -> None:
         ])
     with pytest.raises(ValueError, match="must be a list"):
         normalize_rpc_worker_directory("worker:50052")
+
+
+def test_rpc_worker_profile_metadata_is_normalized_and_validated() -> None:
+    """Backend profiles carry stable vendor/backend/device-group identity."""
+    from app.services.serving import normalize_rpc_worker_directory
+
+    entry = normalize_rpc_worker_directory([{
+        "endpoint": "RPC-XPU-VULKAN.llm-serving.svc:50052",
+        "label": "Arc B580 Vulkan",
+        "node": "ultra9",
+        "vendor": " Intel ",
+        "backend": " VULKAN ",
+        "device_group": " ultra9/arc-b580-0 ",
+        "deployment_namespace": "llm-serving",
+        "deployment_name": "rpc-xpu-vulkan",
+    }])[0]
+    assert entry["endpoint"] == "rpc-xpu-vulkan.llm-serving.svc:50052"
+    assert entry["vendor"] == "intel"
+    assert entry["backend"] == "vulkan"
+    assert entry["device_group"] == "ultra9/arc-b580-0"
+
+    default = normalize_rpc_worker_directory([{
+        "endpoint": "legacy:50052",
+    }])[0]
+    assert default["vendor"] == "unknown"
+    assert default["backend"] == "unknown"
+    assert default["device_group"] == "legacy:50052"
+
+    from app.services.serving import normalize_rpc_deploy_backend
+
+    assert normalize_rpc_deploy_backend(" CUDA ") == "cuda"
+    assert normalize_rpc_deploy_backend("") is None
+    with pytest.raises(ValueError, match="rpc_backend"):
+        normalize_rpc_deploy_backend("opencl")
+
+    invalid_cases = [
+        ({"vendor": "qualcomm"}, "vendor"),
+        ({"backend": "opencl"}, "backend"),
+        ({"device_group": "bad group!"}, "device_group"),
+    ]
+    for fields, expected in invalid_cases:
+        with pytest.raises(ValueError, match=expected):
+            normalize_rpc_worker_directory([{
+                "endpoint": "worker:50052",
+                **fields,
+            }])
 
 
 def test_rpc_worker_deployment_bindings_are_normalized_and_validated() -> None:
@@ -1422,6 +1474,9 @@ def test_rpc_worker_deployment_bindings_are_normalized_and_validated() -> None:
         "endpoint": "rpc-a.llm-serving.svc:50052",
         "label": "",
         "node": "",
+        "vendor": "unknown",
+        "backend": "unknown",
+        "device_group": "rpc-a.llm-serving.svc:50052",
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-a",
         "service": "rpc-a",
@@ -1566,6 +1621,7 @@ def test_worker_gguf_deploy_downloads_only_primary_and_passes_rpc(monkeypatch) -
         "primary_file": "q4/model-q4.gguf",
         "rpc_servers": ["worker:50052"],
         "gpu": "cpu",
+        "rpc_backend": "vulkan",
     }
 
     Worker._deploy_model(worker, types.SimpleNamespace(id="task-gguf-1"), params)
