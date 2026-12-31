@@ -62,6 +62,7 @@ class _RouteModel:
     def __init__(self) -> None:
         self.created: list[dict] = []
         self.hub: list[tuple] = []
+        self.marked: list[dict] = []
         self.version: dict | None = None
 
     def get_model(self, _tenant: str, _name: str) -> dict:
@@ -93,8 +94,9 @@ class _RouteModel:
         self.hub.append(args)
         return True
 
-    def mark_deploying(self, *_args, **_kwargs) -> None:
-        """Record the lifecycle transition without requiring a database row."""
+    def mark_deploying(self, *_args, **kwargs) -> None:
+        """Record the lifecycle transition and the deployment snapshot."""
+        self.marked.append(kwargs)
         return None
 
     def list_deployed(self, _tenant: str) -> list[dict]:
@@ -756,6 +758,203 @@ def test_gguf_deploy_enqueues_external_rpc_topology() -> None:
     }
     assert params["cpu_request"] == "12"
     assert params["memory_request"] == "48Gi"
+
+
+def test_gguf_deploy_persists_a_deployment_snapshot(monkeypatch) -> None:
+    """A deploy records the operator's choices on the version row.
+
+    The queued task alone cannot answer "what did I deploy?": it can be
+    cancelled, superseded or pruned, while the version row shares its lifetime
+    with the deployment. The snapshot must carry every deployment choice and
+    nothing derived from the request itself.
+    """
+    # Node placement is validated against the live Node list, which a route
+    # test has none of; the placement logic is covered by test_gpu_capacity.
+    from app.clients import gpu_capacity
+
+    monkeypatch.setattr(gpu_capacity, "validate_cpu_node_placement", lambda _node: None)
+
+    model, bundle = _gguf_version()
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy",
+        json={
+            # The llama.cpp RPC main predictor is CPU-only: the accelerator is
+            # whatever the selected RPC Worker runs, so the request carries cpu.
+            "gpu": "cpu",
+            "cpu_request": "12",
+            "memory_request": "48Gi",
+            "max_model_len": 16384,
+            "node": "amd-9060xt",
+            "llama_cpp_options": {
+                "parallel": 8,
+                "threads": 12,
+                "cache_type_k": "q8_0",
+            },
+            "rpc_servers": ["worker-a.lan:50052"],
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    snapshot = model.marked[0]["deploy_request"]
+    assert snapshot is not None
+    assert snapshot["runtime_type"] == "kserve-llama-cpp-rpc"
+    assert snapshot["artifact_format"] == "gguf"
+    assert snapshot["primary_file"] == "q4/model-q4.gguf"
+    assert snapshot["model_uri"] == bundle
+    assert snapshot["gpu"] == "cpu"
+    assert snapshot["cpu_request"] == "12"
+    assert snapshot["memory_request"] == "48Gi"
+    assert snapshot["max_model_len"] == 16384
+    assert snapshot["node"] == "amd-9060xt"
+    assert snapshot["rpc_servers"] == ["worker-a.lan:50052"]
+    # Omitted in the request, so the snapshot records the resolved default
+    # rather than leaving the field absent.
+    assert snapshot["rpc_selection"] == "manual"
+    assert snapshot["llama_cpp_options"]["parallel"] == 8
+
+    # Identity belongs on the deployment row, not in the choices snapshot.
+    for key in ("tenant", "model_id", "model_name", "version", "service",
+                "is_name", "ns", "domain", "created_by"):
+        assert key not in snapshot, key
+
+
+def test_deployment_snapshot_never_persists_the_llama_api_key() -> None:
+    """The write-only credential stays in the task, never in the snapshot.
+
+    Version metadata is readable through the version/list GET endpoints and
+    prefills the deploy dialog, so a persisted api_key would leak to every
+    tenant that can read the model. The queued task keeps the full mapping for
+    the worker's manifest generation, so this is a deliberate split, not an
+    omission.
+    """
+    model, _bundle = _gguf_version()
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy",
+        json={
+            "gpu": "cpu",
+            "rpc_servers": ["worker-a.lan:50052"],
+            "llama_cpp_options": {"parallel": 4, "api_key": "top-secret"},
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    # The worker still needs the credential.
+    assert client.app.state.route_db.tasks[0].params["llama_cpp_options"]["api_key"] == "top-secret"
+
+    snapshot = model.marked[0]["deploy_request"]
+    assert "api_key" not in snapshot["llama_cpp_options"]
+    assert "top-secret" not in json.dumps(snapshot)
+
+
+def test_deployed_services_expose_the_snapshot_and_the_live_command(
+    monkeypatch,
+) -> None:
+    """The list carries both what was requested and what is running."""
+    model = _RouteModel()
+    rows = [{
+        "name": "model-llm-v1",
+        "namespace": "nereidforge",
+        "ready": True,
+        "deploy_request": {
+            "runtime_type": "kserve-llama-cpp-rpc",
+            "gpu": "amd",
+            "max_model_len": 16384,
+            "llama_cpp_options": {"parallel": 1},
+        },
+        "live_command": ["/bin/sh", "-c", "exec /app/llama-server"],
+    }]
+    monkeypatch.setattr(model, "list_deployed", lambda _tenant: rows)
+    client = _client(model, _MemS3())
+    response = client.get("/api/v1/models/deployments")
+    assert response.status_code == 200, response.text
+
+    service = response.json()["services"][0]
+    assert service["deploy_request"]["gpu"] == "amd"
+    assert service["deploy_request"]["max_model_len"] == 16384
+    assert service["live_command"][-1] == "exec /app/llama-server"
+
+
+def test_deployed_service_without_a_snapshot_omits_the_field(
+    monkeypatch,
+) -> None:
+    """Pre-feature deployments must not look like they deployed with no choices.
+
+    An empty object would render as a detail panel full of blanks; a missing
+    field lets the UI say the snapshot was never recorded.
+    """
+    model = _RouteModel()
+    monkeypatch.setattr(
+        model, "list_deployed",
+        lambda _tenant: [{"name": "old-v1", "namespace": "nereidforge"}],
+    )
+    client = _client(model, _MemS3())
+    response = client.get("/api/v1/models/deployments")
+    assert response.status_code == 200, response.text
+
+    service = response.json()["services"][0]
+    assert "deploy_request" not in service
+    assert service["live_command"] == []
+
+
+def test_deploy_request_snapshot_drops_derived_and_secret_keys() -> None:
+    """Only the operator's choices survive into the snapshot."""
+    from app.services.models import deploy_request_snapshot
+
+    task_params = {
+        "tenant": "acme",
+        "model_id": "model-id",
+        "model_name": "demo",
+        "version": "v1",
+        "runtime_type": "kserve-vllm",
+        "gpu": "nvidia",
+        "nodes": ["gpu-a", "gpu-b"],
+        "llama_cpp_options": {"parallel": 2},
+        "vllm_options": {"dtype": "auto"},
+        "source_token_encrypted": "cipher-text",
+        "ns": "nereidforge-acme",
+    }
+    snapshot = deploy_request_snapshot(task_params)
+
+    assert snapshot["runtime_type"] == "kserve-vllm"
+    assert snapshot["gpu"] == "nvidia"
+    assert snapshot["nodes"] == ["gpu-a", "gpu-b"]
+    assert snapshot["llama_cpp_options"] == {"parallel": 2}
+    assert snapshot["vllm_options"] == {"dtype": "auto"}
+    # Derived placement keys and encrypted credentials must never persist.
+    for key in ("tenant", "model_id", "model_name", "version",
+                "source_token_encrypted", "ns"):
+        assert key not in snapshot, key
+
+    # A missing key is omitted rather than invented as null.
+    assert "colocate_predictor" not in snapshot
+    # Collections are copied, so mutating the snapshot cannot corrupt the task.
+    snapshot["nodes"].append("gpu-c")
+    assert task_params["nodes"] == ["gpu-a", "gpu-b"]
+
+
+def test_predictor_container_command_reads_the_kserve_container() -> None:
+    """The live command extractor is defensive about shape and container order."""
+    from app.clients.k8s import _predictor_container_command
+
+    isvc = {"spec": {"predictor": {"containers": [
+        {"name": "queue", "command": ["/bin/true"]},
+        {"name": "kserve-container", "command": ["/bin/sh", "-c", "exec app"]},
+    ]}}}
+    assert _predictor_container_command(isvc) == ["/bin/sh", "-c", "exec app"]
+
+    # Without the named container the first one is used, matching the rest of
+    # the module's container selection.
+    assert _predictor_container_command(
+        {"spec": {"predictor": {"containers": [{"command": ["a"]}]}}}
+    ) == ["a"]
+
+    # A hand-edited or partially provisioned object degrades to empty instead
+    # of raising inside the status fan-out.
+    for broken in ({}, {"spec": None}, {"spec": {"predictor": {}}},
+                   {"spec": {"predictor": {"containers": []}}}):
+        assert _predictor_container_command(broken) == []
 
 
 def test_gguf_deploy_rejects_irrelevant_mtp_draft_length() -> None:

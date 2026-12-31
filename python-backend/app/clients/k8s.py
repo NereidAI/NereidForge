@@ -1590,6 +1590,34 @@ class K8sServingUnavailable(RuntimeError):
     """Verification could not run because the kubernetes API is unreachable."""
 
 
+def _predictor_container_command(isvc: dict[str, Any]) -> list[str]:
+    """Return the live predictor container's command vector, empty if unreadable.
+
+    The InferenceService is read as a plain custom object, so the spec is nested
+    dicts rather than typed models; every lookup is defensive because a
+    partially provisioned or hand-edited object must degrade to an empty list
+    instead of raising inside a status fan-out.
+    """
+    try:
+        containers = (
+            (isvc.get("spec") or {})
+            .get("predictor", {})
+            .get("containers") or []
+        )
+    except AttributeError:
+        return []
+    if not containers:
+        return []
+    # The KServe runtime injects its own container; NF's settings land on the
+    # one named kserve-container, with the first container as the fallback
+    # used everywhere else in this module.
+    chosen = next(
+        (c for c in containers if c.get("name") == "kserve-container"),
+        containers[0],
+    )
+    return [str(part) for part in (chosen.get("command") or [])]
+
+
 class K8sServingReader:
     """Read-only KServe InferenceService + predictor pod status.
 
@@ -1758,6 +1786,17 @@ class K8sServingReader:
 
         `force=True` bypasses the TTL cache — verification loops polling a
         mutating rollout must read the live object instead of a stale entry.
+
+        ``command`` is the live predictor container's command vector, the
+        ground truth for "what is actually running right now". It complements
+        the persisted ``deploy_request`` snapshot, which records what the
+        operator asked for: the two diverge when someone edits the InferenceService
+        out-of-band, and that divergence is exactly what an operator debugging a
+        slow or OOMing predictor needs to see. The command is secret-free by
+        construction — every credential NF passes is an environment variable
+        reference (``$NF_LLAMA_API_KEY``, ``$NF_SPEC_DRAFT_MODEL_FILE``), never
+        an inlined value, and the remaining inlined options are validated numeric
+        and enum tokens.
         """
         import time as _time
 
@@ -1769,6 +1808,7 @@ class K8sServingReader:
         result: dict[str, Any] = {
             "presence": None,
             "ready": False, "error": "", "node": "", "image": "", "created_at": "",
+            "command": [],
         }
         cr, read_error = self._read_isvc(name, ns)
         if read_error:
@@ -1778,6 +1818,7 @@ class K8sServingReader:
         else:
             result["presence"] = True
             result["created_at"] = str((cr.get("metadata") or {}).get("creationTimestamp") or "")
+            result["command"] = _predictor_container_command(cr)
             for cond in (cr.get("status") or {}).get("conditions") or []:
                 if cond.get("type") == "Ready" and str(cond.get("status")) == "True":
                     result["ready"] = True

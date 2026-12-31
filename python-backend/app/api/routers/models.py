@@ -54,6 +54,7 @@ from app.services.models import (
     ModelPublicationConflict,
     ModelTrialError,
     _json_safe_int64,
+    deploy_request_snapshot,
 )
 from app.services.serving import (
     LlamaCppCacheType,
@@ -826,6 +827,98 @@ class ServingStatusResponse(OpenAIEndpointFields):
     error: Optional[str] = None
 
 
+class DeployRequestSnapshot(BaseModel):
+    """The deployment choices an operator made, persisted on the version row.
+
+    Every field is optional because a snapshot is written once at deploy time
+    and older deployments have none, but a recorded snapshot always carries the
+    full set the deploy dialog offered. This is the answer to "what did I
+    actually deploy?" that does not depend on the queued task still existing.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    runtime_type: Optional[str] = Field(
+        default=None,
+        description="Serving runtime label chosen in the dialog, e.g. kserve-llama-cpp-rpc.",
+    )
+    runtime_image: Optional[str] = Field(
+        default=None,
+        description="Runtime container image resolved for this deployment.",
+    )
+    artifact_format: Optional[str] = Field(
+        default=None,
+        description="Artifact format of the deployed version (gguf, huggingface, …).",
+    )
+    primary_file: Optional[str] = Field(
+        default=None,
+        description="Primary artifact file inside the resolved bundle.",
+    )
+    model_uri: Optional[str] = Field(
+        default=None,
+        description="Resolved bundle or object-store URI the predictor loads from.",
+    )
+    gpu: Optional[str] = Field(
+        default=None,
+        description="Device resource requested, with 'cpu' meaning no accelerator.",
+    )
+    gpu_count: Optional[int] = Field(
+        default=None,
+        description="Number of accelerator devices requested.",
+    )
+    cpu_request: Optional[str] = Field(
+        default=None,
+        description="CPU request for the predictor container.",
+    )
+    memory_request: Optional[str] = Field(
+        default=None,
+        description="Memory request for the predictor container.",
+    )
+    tensor_parallel_size: Optional[int] = Field(
+        default=None,
+        description="Tensor-parallel width for vLLM deployments.",
+    )
+    max_model_len: Optional[int] = Field(
+        default=None,
+        description="Maximum context length passed to the runtime.",
+    )
+    node: Optional[str] = Field(
+        default=None,
+        description="Single node the deployment was pinned to, empty when unpinned.",
+    )
+    nodes: list[str] = Field(
+        default_factory=list,
+        description="Node pool the deployment may schedule onto.",
+    )
+    colocate_predictor: bool = Field(
+        default=False,
+        description="Whether the predictor shares a node with other workloads.",
+    )
+    rpc_selection: Optional[str] = Field(
+        default=None,
+        description="RPC Worker selection mode: manual, selected, or auto.",
+    )
+    rpc_servers: list[str] = Field(
+        default_factory=list,
+        description="RPC Worker endpoints the deployment is bound to.",
+    )
+    rpc_worker_nodes: list[str] = Field(
+        default_factory=list,
+        description="Node filter applied when an RPC Worker was chosen automatically.",
+    )
+    llama_cpp_options: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Validated llama.cpp advanced options. The write-only api_key is "
+            "never persisted here; its presence is not recorded either."
+        ),
+    )
+    vllm_options: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Validated vLLM advanced options, empty for non-vLLM runtimes.",
+    )
+
+
 class DeployedServiceResponse(OpenAIEndpointFields):
     """DeployedServiceResponse describes one DB-registered service and its optional live status."""
 
@@ -854,6 +947,23 @@ class DeployedServiceResponse(OpenAIEndpointFields):
     model_type: Optional[str] = None
     model_framework: Optional[str] = None
     model_task_type: Optional[str] = None
+    deploy_request: Optional[DeployRequestSnapshot] = Field(
+        default=None,
+        description=(
+            "Deployment-time parameters persisted on the version row, so the "
+            "detail view survives task cancellation, supersession and pruning. "
+            "Absent for deployments made before snapshots existed."
+        ),
+    )
+    live_command: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The live predictor container's command vector, i.e. what is "
+            "actually running rather than what was requested. Credentials are "
+            "passed as environment variables and never appear inline. Empty "
+            "when the InferenceService cannot be read."
+        ),
+    )
 
 
 class DeployedServiceListResponse(BaseModel):
@@ -2651,10 +2761,20 @@ async def deploy_model_version(
         metadata_llama_cpp_options = redact_llama_cpp_options_for_metadata(
             llama_cpp_options,
         )
+        # Persist the operator's deployment choices on the version row itself,
+        # not only in the queued task: a task can be cancelled, superseded or
+        # pruned, but the deployment detail view must still answer "what did I
+        # deploy?" for the lifetime of the object. The queued task keeps the
+        # full llama.cpp mapping (including the opt-in api_key) for the worker's
+        # manifest generation, so the snapshot below must carry the redacted
+        # copy and nothing else.
+        deploy_snapshot = deploy_request_snapshot(task_params)
+        deploy_snapshot["llama_cpp_options"] = metadata_llama_cpp_options
         svc.model.mark_deploying(
             tenant, m["id"], version, is_name, runtime_type, domain, task_id,
             llama_cpp_options=metadata_llama_cpp_options,
             vllm_options=vllm_options,
+            deploy_request=deploy_snapshot,
         )
         svc.db.commit()
     except IntegrityError as exc:

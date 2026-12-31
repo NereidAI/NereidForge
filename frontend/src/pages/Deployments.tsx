@@ -3,7 +3,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { Card, Table, Tag, Button, Space, message, Popconfirm, Modal, Form, Select, Input, Alert } from 'antd';
-import { ReloadOutlined, StopOutlined, PlusOutlined, CloudServerOutlined } from '@ant-design/icons';
+import { ReloadOutlined, StopOutlined, PlusOutlined, CloudServerOutlined, InfoCircleOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { modelApi, settingsApi } from '@api/endpoints';
 import type { ComputeResource, RpcWorkerDirectoryEntry } from '@api/endpoints';
@@ -12,6 +12,7 @@ import PageHeader from '@components/PageHeader';
 import FilterSearchBar from '@components/FilterSearchBar';
 import ServingCapacityFields, { showDeployWarnings } from '@components/ServingCapacityFields';
 import EndpointLinks from '@components/EndpointLinks';
+import DeploymentDetailDrawer from '@components/DeploymentDetailDrawer';
 import type { DeployedService, Model, ModelVersion, ServingRuntime } from '@nftypes/api';
 import { apiErrorMessage } from '../utils/apiErrors';
 import { formatDateTime } from '../utils/format';
@@ -37,6 +38,13 @@ const Deployments: React.FC = () => {
   const [computeResources, setComputeResources] = useState<ComputeResource[]>([]);
   const [rpcWorkers, setRpcWorkers] = useState<RpcWorkerDirectoryEntry[]>([]);
   const [errorDetail, setErrorDetail] = useState<DeployedService | null>(null);
+  // Keep only the name so the drawer always describes the freshest row: the
+  // list refreshes every 10s while any service is busy, and a captured row
+  // object would silently go stale underneath an open drawer.
+  const [detailName, setDetailName] = useState<string | null>(null);
+  const detailService = detailName
+    ? services.find((s) => s.name === detailName) ?? null
+    : null;
   const [runtimes, setRuntimes] = useState<ServingRuntime[]>([]);
   const [form] = Form.useForm();
   // Client-side filters: status dropdown + name search (all services are
@@ -260,6 +268,14 @@ const Deployments: React.FC = () => {
       render: (v: string) => v || '-',
     },
     {
+      title: t('pages.deployments.detail'),
+      key: 'detail',
+      width: 100,
+      render: (_: unknown, r: DeployedService) => (
+        <Button size="small" type="link" icon={<InfoCircleOutlined />} onClick={() => setDetailName(r.name)}>{t('common.view')}</Button>
+      ),
+    },
+    {
       title: t('pages.deployments.error'),
       key: 'error',
       width: 120,
@@ -346,6 +362,8 @@ const Deployments: React.FC = () => {
           </div>
         )}
       </Modal>
+
+      <DeploymentDetailDrawer service={detailService} onClose={() => setDetailName(null)} />
 
       <Modal title={t('pages.deployments.newDeploy')} open={deployOpen} onCancel={() => setDeployOpen(false)} footer={null} destroyOnHidden>
         <Form

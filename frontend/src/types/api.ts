@@ -815,6 +815,55 @@ export interface DeployResponse {
   message?: string;
 }
 
+/** DeployRequestSnapshot is the operator's deployment-time parameter capture.
+ *
+ * Persisted once on the version row when a deployment starts, so it answers
+ * "what did I deploy?" without depending on the queued task still existing.
+ * Every property is optional because deployments made before snapshots existed
+ * carry no snapshot at all; an absent `deploy_request` is what distinguishes
+ * "never recorded" from "recorded and empty".
+ */
+export interface DeployRequestSnapshot {
+  /** Serving runtime label chosen in the dialog, e.g. kserve-llama-cpp-rpc. */
+  runtime_type?: string;
+  /** Runtime container image resolved for this deployment. */
+  runtime_image?: string;
+  /** Artifact format of the deployed version, e.g. gguf or huggingface. */
+  artifact_format?: string;
+  /** Primary artifact file inside the resolved bundle. */
+  primary_file?: string;
+  /** Resolved bundle or object-store URI the predictor loads from. */
+  model_uri?: string;
+  /** Device resource requested; 'cpu' means no accelerator. */
+  gpu?: string;
+  /** Number of accelerator devices requested. */
+  gpu_count?: number;
+  /** CPU request for the predictor container. */
+  cpu_request?: string;
+  /** Memory request for the predictor container. */
+  memory_request?: string;
+  /** Tensor-parallel width for vLLM deployments. */
+  tensor_parallel_size?: number;
+  /** Maximum context length passed to the runtime. */
+  max_model_len?: number;
+  /** Single node the deployment was pinned to; empty when unpinned. */
+  node?: string;
+  /** Node pool the deployment may schedule onto. */
+  nodes?: string[];
+  /** Whether the predictor shares a node with other workloads. */
+  colocate_predictor?: boolean;
+  /** RPC Worker selection mode. */
+  rpc_selection?: 'manual' | 'selected' | 'auto';
+  /** RPC Worker endpoints the deployment is bound to. */
+  rpc_servers?: string[];
+  /** Node filter applied when an RPC Worker was chosen automatically. */
+  rpc_worker_nodes?: string[];
+  /** Validated llama.cpp advanced options; the write-only api_key is never here. */
+  llama_cpp_options?: Record<string, unknown>;
+  /** Validated vLLM advanced options; empty for non-vLLM runtimes. */
+  vllm_options?: Record<string, unknown>;
+}
+
 /** DeployedService is one DB-registered deployment enriched with live status. */
 export interface DeployedService extends OpenAIEndpointInfo {
   name: string;
@@ -837,6 +886,15 @@ export interface DeployedService extends OpenAIEndpointInfo {
   model_version?: string;
   model_framework?: string;
   model_task_type?: string;
+  /** Deployment-time choices; absent for pre-snapshot deployments. */
+  deploy_request?: DeployRequestSnapshot;
+  /**
+   * The live predictor container's command vector — what is actually running
+   * rather than what was requested. Credentials are passed as environment
+   * variables and never appear inline. Empty when the InferenceService cannot
+   * be read.
+   */
+  live_command?: string[];
 }
 
 // EdgePackageSummary is one precision row from GET .../versions/v/packages.

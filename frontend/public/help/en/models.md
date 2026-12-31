@@ -75,6 +75,11 @@
   ```
 - These generated inference URLs are not NF API-key-authenticated management endpoints. They use HTTP by default; do not expose them to an untrusted network without appropriate TLS, authentication, authorization, and network policy.
 
+## Inspecting a Deployment
+- On the **Deployments** page, choose **View** on any row to open the parameter detail. It groups what was requested into identity, resources & placement, deployed artifact, runtime parameters, and RPC Workers, so an operator can answer "what did I actually deploy?" without opening the cluster.
+- The detail also shows the **Live Command**: the command the predictor container is really running, read from the InferenceService. This is the ground truth rather than the request, so when the two disagree someone changed the InferenceService outside NereidForge — which is exactly what to look for when a predictor is slow or OOMing. Credentials never appear inline: NF passes every secret as an environment variable reference.
+- A deployment made before parameter snapshots existed shows an explicit notice instead of a panel of blanks. Future deployments record every choice on the version row, and that record survives task cancellation, supersession, and pruning.
+
 ## Image Trials
 - In a specific version's artifact list, choose **Test with image** and either pick a dataset image or upload a local one. Direct NFS artifacts are not currently supported because the ML Backend trial path reads S3 only; download the files or register the version through S3 for image trials.
 - **Auto** uses only verified built-in decoders; a built-in decoder can also be selected manually. When the output cannot be recognized, choose **Custom mapping** and configure input preprocessing, output tensors, and field semantics from the model's documentation.
