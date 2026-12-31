@@ -44,6 +44,7 @@ import {
   rpcWorkerBackendMatches,
   rpcWorkerDeviceGroup,
   rpcWorkerHasBackendDrift,
+  rpcWorkerSearchHaystack,
   validateRpcServers,
   validateSelectedRpcWorkers,
 } from '../utils/serving';
@@ -86,6 +87,28 @@ const rpcWorkerProfileBadges = (worker: RpcWorkerLike): string => {
   const vendorLabel = RPC_VENDOR_BADGE_LABELS[vendor];
   if (vendorLabel && vendorLabel !== backendLabel) badges.push(`[${vendorLabel}]`);
   return badges.join('');
+};
+
+/**
+ * rpcWorkerOptionMatches decides whether a typed query keeps an option visible.
+ *
+ * The haystack is looked up by endpoint from the directory entry rather than
+ * read back off the rendered label, so an operator searching for a node, a
+ * vendor or a backend profile keeps matching even when the live cluster has
+ * marked that Worker unavailable or drifted. An empty query keeps everything
+ * visible, and an endpoint missing from the map (should never happen because
+ * options are built from the same directory) matches nothing rather than
+ * silently widening the list.
+ */
+const rpcWorkerOptionMatches = (
+  haystacks: Map<string, string>,
+  query: unknown,
+  option: { value?: unknown } | undefined,
+): boolean => {
+  const needle = String(query ?? '').trim().toLowerCase();
+  if (!needle) return true;
+  const haystack = haystacks.get(String(option?.value ?? ''));
+  return haystack !== undefined && haystack.includes(needle);
 };
 
 /**
@@ -352,6 +375,12 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
         disabled: !selected && (!node || unavailable || nodeTaken || drifted),
       };
     });
+  // Typed filtering resolves through stable directory tokens, not through the
+  // label rendered above, so the map is keyed by endpoint over the whole
+  // directory: the managed multi-select and the manual tag input share it.
+  const rpcWorkerSearchByEndpoint = new Map(
+    rpcWorkers.map(worker => [worker.endpoint, rpcWorkerSearchHaystack(worker)]),
+  );
   // Auto mode's optional node filter offers nodes of backend-compatible
   // selectable managed Workers; without a backend filter this is every node.
   const autoWorkerNodeOptions = Array.from(new Set(
@@ -1354,6 +1383,7 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
         >
           <Select
             mode="tags"
+            showSearch
             options={autoWorkerNodeOptions}
             tokenSeparators={[',', ' ']}
             placeholder={t('pages.models.rpcWorkerNodesPlaceholder')}
@@ -1433,8 +1463,14 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
         >
           <Select
             mode="multiple"
+            showSearch
             options={managedWorkerOptions}
-            optionFilterProp="label"
+            // Filtering runs on directory tokens instead of the rendered label
+            // (see rpcWorkerOptionMatches), so typing a node, a vendor or a
+            // backend still narrows the list regardless of live Worker status.
+            filterOption={(input, option) => (
+              rpcWorkerOptionMatches(rpcWorkerSearchByEndpoint, input, option)
+            )}
             placeholder={t('pages.models.rpcSelectionManagedWorkersPlaceholder')}
             style={{ width: '100%' }}
           />
@@ -1481,7 +1517,13 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                 label: `${badges ? `${badges} ` : ''}${details}`,
               };
             })}
-            optionFilterProp="label"
+            showSearch
+            // Same directory-token filtering as the managed multi-select. Tags
+            // mode still accepts a typed endpoint that is not in the directory,
+            // which is the point of this input.
+            filterOption={(input, option) => (
+              rpcWorkerOptionMatches(rpcWorkerSearchByEndpoint, input, option)
+            )}
             tokenSeparators={[',', ' ']}
             placeholder={t('pages.models.rpcServersPlaceholder')}
             style={{ width: '100%' }}

@@ -429,6 +429,37 @@ export const filterRpcWorkersByBackend = <T extends RpcWorkerLike>(
   return (workers || []).filter(worker => rpcWorkerBackendMatches(worker, backend));
 };
 
+/**
+ * rpcWorkerSearchHaystack builds the lowercase text an operator types to narrow
+ * a Worker option list.
+ *
+ * It deliberately does not reuse the rendered option label: that label carries
+ * transient status wording ("in use", "node taken", backend drift, missing
+ * node) which would otherwise become part of the searchable text and vary with
+ * live cluster state. Only stable identifying tokens are indexed — endpoint,
+ * label, node, Deployment binding, vendor, backend and device group — so a
+ * query for a node, a vendor, a backend profile or an address still matches
+ * while status suffixes stay out of the way.
+ *
+ * Tokens are de-duplicated in encounter order because the device group falls
+ * back to the endpoint for groupless entries, which would otherwise index the
+ * same address twice.
+ */
+export const rpcWorkerSearchHaystack = (worker: RpcWorkerLike): string => Array.from(
+  new Set([
+    worker.endpoint,
+    worker.label,
+    worker.node,
+    worker.deployment_namespace,
+    worker.deployment_name,
+    String(worker.vendor || '').trim(),
+    String(worker.backend || '').trim(),
+    rpcWorkerDeviceGroup(worker),
+  ]
+    .map(value => String(value ?? '').trim())
+    .filter(Boolean)),
+).join(' ').toLowerCase();
+
 /** isManagedRpcWorker reports whether the directory entry has a scale binding. */
 export const isManagedRpcWorker = (worker: RpcWorkerLike): boolean => (
   worker.managed ?? Boolean(worker.deployment_name)
