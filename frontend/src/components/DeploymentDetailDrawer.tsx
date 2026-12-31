@@ -144,7 +144,7 @@ const DeploymentDetailDrawer: React.FC<DeploymentDetailDrawerProps> = ({ service
                 { key: 'primary', label: t('pages.models.primaryFile'), children: value(snapshot?.primary_file) },
                 {
                   key: 'uri',
-                  label: t('pages.models.modelUri'),
+                  label: t('pages.deployments.modelUri'),
                   children: (
                     <Typography.Text style={{ wordBreak: 'break-all', fontSize: 12 }}>
                       {value(snapshot?.model_uri || service.model_uri)}
@@ -163,8 +163,8 @@ const DeploymentDetailDrawer: React.FC<DeploymentDetailDrawerProps> = ({ service
               bordered
               column={1}
               items={[
-                { key: 'max_model_len', label: t('pages.deployments.maxModelLen'), children: value(snapshot?.max_model_len) },
-                { key: 'tensor_parallel', label: t('pages.deployments.tensorParallel'), children: value(snapshot?.tensor_parallel_size) },
+                { key: 'max_model_len', label: t('pages.models.maxModelLen'), children: value(snapshot?.max_model_len) },
+                { key: 'tensor_parallel', label: t('pages.models.tensorParallelSize'), children: value(snapshot?.tensor_parallel_size) },
               ]}
             />
             <Descriptions
@@ -198,7 +198,7 @@ const DeploymentDetailDrawer: React.FC<DeploymentDetailDrawerProps> = ({ service
                 items={[
                   { key: 'selection', label: t('pages.deployments.rpcSelection'), children: value(snapshot.rpc_selection) },
                   { key: 'servers', label: t('pages.deployments.rpcServers'), children: listValue(snapshot.rpc_servers) },
-                  { key: 'worker_nodes', label: t('pages.deployments.rpcWorkerNodes'), children: listValue(snapshot.rpc_worker_nodes) },
+                  { key: 'worker_nodes', label: t('pages.models.rpcWorkerNodes'), children: listValue(snapshot.rpc_worker_nodes) },
                 ]}
               />
             </section>
