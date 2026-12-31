@@ -576,9 +576,17 @@ export interface RpcWorkerDirectoryEntry {
   deployment_namespace?: string;
   deployment_name?: string;
   service?: string;
-  /** Administrator-declared accelerator vendor (nvidia|amd|intel|cpu|unknown). */
+  /**
+   * Administrator-declared accelerator vendor (nvidia|amd|intel|cpu). The API
+   * requires it and there is no 'unknown' member, but the field stays optional
+   * here so an older or partially migrated server response still parses.
+   */
   vendor?: RpcWorkerVendor | string;
-  /** Administrator-declared RPC backend profile (vulkan|cuda|hip|sycl|cpu|unknown). */
+  /**
+   * Administrator-declared RPC backend profile (vulkan|cuda|hip|sycl|cpu).
+   * Required by the API, and restricted to the backends the declared vendor can
+   * drive: Vulkan everywhere, cuda for NVIDIA, hip for AMD, sycl for Intel.
+   */
   backend?: RpcWorkerBackend | string;
   /**
    * Stable group shared by alternative backend profiles of the SAME physical
