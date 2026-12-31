@@ -1012,6 +1012,14 @@ paths:
         Returns DB-registered lifecycle rows enriched with best-effort read-only
         KServe status. HuggingFace/vLLM and GGUF/llama.cpp rows include external
         and in-cluster OpenAI-compatible /v1 base URLs and the served model name.
+
+        Each row also answers "what did I deploy?": `deploy_request` is the
+        operator's parameter snapshot persisted at deploy time on the version row,
+        so it survives task cancellation, supersession and pruning, and it is
+        `null`/absent for deployments made before snapshots existed.
+        `live_command` is the predictor container's actual command vector, i.e.
+        the ground truth rather than the request; the two diverge when the
+        InferenceService is edited out-of-band.
       operationId: listModelDeployments
       security:
         - bearerAuth: []
@@ -2928,6 +2936,98 @@ components:
             model_type: { type: string, example: HuggingFace }
             model_framework: { type: string }
             model_task_type: { type: string }
+            deploy_request:
+              allOf:
+                - $ref: '#/components/schemas/DeployRequestSnapshot'
+              description: >-
+                Deployment-time parameters persisted on the version row. Absent
+                for deployments made before snapshots existed, which is how a
+                consumer tells "never recorded" from "recorded and empty".
+            live_command:
+              type: array
+              items: { type: string }
+              description: >-
+                The live predictor container's command vector — what is actually
+                running, as opposed to what was requested. Credentials are
+                passed as environment variables and never appear inline. Empty
+                when the InferenceService cannot be read.
+
+    DeployRequestSnapshot:
+      type: object
+      description: >-
+        The deployment choices an operator made in the deploy dialog, captured
+        once at deploy time. Every property is optional because a snapshot is
+        written only once, but a recorded snapshot always carries the full set
+        the dialog offered. Identity keys (tenant, model, version, service,
+        namespace, domain) are deliberately absent: they are columns or list
+        fields on the deployment row itself, and encrypted source credentials
+        are never persisted here.
+      properties:
+        runtime_type:
+          type: string
+          description: Serving runtime label chosen in the dialog
+          example: kserve-llama-cpp-rpc
+        runtime_image:
+          type: string
+          description: Runtime container image resolved for this deployment
+        artifact_format:
+          type: string
+          description: Artifact format of the deployed version
+          example: gguf
+        primary_file:
+          type: string
+          description: Primary artifact file inside the resolved bundle
+        model_uri:
+          type: string
+          description: Resolved bundle or object-store URI the predictor loads from
+        gpu:
+          type: string
+          description: >-
+            Device resource requested; "cpu" means no accelerator. For the
+            llama.cpp RPC runtime the main predictor is always CPU-only and the
+            accelerator belongs to the external RPC Workers.
+        gpu_count: { type: integer, description: Number of accelerator devices requested }
+        cpu_request: { type: string, description: CPU request for the predictor container }
+        memory_request: { type: string, description: Memory request for the predictor container }
+        tensor_parallel_size:
+          type: integer
+          description: Tensor-parallel width for vLLM deployments
+        max_model_len:
+          type: integer
+          description: Maximum context length passed to the runtime
+        node:
+          type: string
+          description: Single node the deployment was pinned to; empty when unpinned
+        nodes:
+          type: array
+          items: { type: string }
+          description: Node pool the deployment may schedule onto
+        colocate_predictor:
+          type: boolean
+          description: Whether the predictor shares a node with other workloads
+        rpc_selection:
+          type: string
+          enum: [manual, selected, auto]
+          description: RPC Worker selection mode
+        rpc_servers:
+          type: array
+          items: { type: string }
+          description: RPC Worker endpoints the deployment is bound to
+        rpc_worker_nodes:
+          type: array
+          items: { type: string }
+          description: Node filter applied when an RPC Worker was chosen automatically
+        llama_cpp_options:
+          type: object
+          additionalProperties: true
+          description: >-
+            Validated llama.cpp advanced options. The write-only `api_key` is
+            never persisted here and its presence is not recorded either, so
+            this mapping is safe to expose to any tenant that can read the model.
+        vllm_options:
+          type: object
+          additionalProperties: true
+          description: Validated vLLM advanced options; empty for non-vLLM runtimes
 
     ModelDeploymentList:
       type: object

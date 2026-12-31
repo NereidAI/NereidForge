@@ -39,6 +39,63 @@ def is_llm_deployment(metadata: dict[str, Any], runtime: str = "") -> bool:
     )
 
 
+# DEPLOY_REQUEST_FIELDS is the user-facing subset of a deploy task's parameters:
+# the choices an operator made in the deploy dialog, minus the identifiers the
+# deployment row already carries (model, version, service, namespace, domain)
+# and minus anything derived or secret.
+#
+# Why a snapshot instead of reading the queued task back: a task row is about
+# the asynchronous run, not about the deployed object. It can be cancelled,
+# superseded, or pruned, and the worker mutates it. The version metadata row
+# shares its lifetime with the deployment itself, which is what a user asking
+# "what did I actually deploy?" wants answered.
+DEPLOY_REQUEST_FIELDS: tuple[str, ...] = (
+    "runtime_type",
+    "runtime_image",
+    "artifact_format",
+    "primary_file",
+    "model_uri",
+    "gpu",
+    "gpu_count",
+    "cpu_request",
+    "memory_request",
+    "tensor_parallel_size",
+    "max_model_len",
+    "node",
+    "nodes",
+    "colocate_predictor",
+    "rpc_selection",
+    "rpc_servers",
+    "rpc_worker_nodes",
+    "llama_cpp_options",
+    "vllm_options",
+)
+
+
+def deploy_request_snapshot(task_params: dict[str, Any]) -> dict[str, Any]:
+    """Return the deployment-time parameters worth persisting and displaying.
+
+    ``task_params`` is the fully resolved deploy request the route just built.
+    Only the operator's choices survive: identity keys are already columns or
+    list fields on the deployment row, and credentials must never be written
+    here (the caller passes already-redacted option mappings). The result is
+    deliberately shallow-copied and JSON-safe so it can be stored in a jsonb
+    metadata column without aliasing the live request.
+    """
+    snapshot: dict[str, Any] = {}
+    for key in DEPLOY_REQUEST_FIELDS:
+        if key not in task_params:
+            continue
+        value = task_params[key]
+        if isinstance(value, list):
+            snapshot[key] = list(value)
+        elif isinstance(value, dict):
+            snapshot[key] = dict(value)
+        else:
+            snapshot[key] = value
+    return snapshot
+
+
 def openai_endpoint_info(
     service: str, namespace: str, domain: str, is_llm: bool,
 ) -> dict[str, str]:
@@ -969,6 +1026,14 @@ class ModelService:
                 "model_type": "HuggingFace" if llm else ("ONNX" if is_onnx else "PT"),
                 "model_framework": model.framework,
                 "model_task_type": model.task_type,
+                # The operator's deployment choices, persisted at deploy time.
+                # None for versions deployed before snapshots existed, which
+                # response_model_exclude_none then drops, so "not recorded"
+                # stays distinguishable from "recorded and empty".
+                "deploy_request": meta.get("deploy_request") or None,
+                # The container command actually running, the ground truth for
+                # "what is deployed" as opposed to "what was requested".
+                "live_command": live.get("command") or [],
                 **openai_endpoint_info(service_name, ns, domain, llm),
             })
         return services
@@ -1269,6 +1334,7 @@ class ModelService:
         service: str, runtime: str, domain: str, task_id: str,
         *, llama_cpp_options: Optional[dict] = None,
         vllm_options: Optional[dict] = None,
+        deploy_request: Optional[dict] = None,
     ) -> None:
         """Record that an async deploy task was enqueued for a version.
 
@@ -1277,6 +1343,12 @@ class ModelService:
         advanced settings for the matching runtime. ``None`` preserves older
         callers' metadata; an empty mapping explicitly records a return to
         runtime defaults.
+
+        ``deploy_request`` is the operator-facing snapshot of every deployment
+        choice (see ``deploy_request_snapshot``). It answers "what did I
+        deploy?" from the version row itself, so the answer survives task
+        cancellation, supersession and pruning instead of depending on a task
+        that may no longer exist.
         """
         v = self._get_version_row(
             tenant_id, model_id, version, for_update=True,
@@ -1297,6 +1369,11 @@ class ModelService:
             md["llama_cpp_options"] = dict(llama_cpp_options)
         if vllm_options is not None:
             md["vllm_options"] = dict(vllm_options)
+        if deploy_request is not None:
+            # A non-None value always overwrites, including an empty mapping:
+            # a caller that deliberately records "no choices" must not silently
+            # inherit an older snapshot. Only None leaves the field untouched.
+            md["deploy_request"] = dict(deploy_request)
         md.pop("deployed_at", None)
         md.pop("deploy_live_state", None)
         md.pop("deploy_ready", None)
