@@ -1647,7 +1647,10 @@ const Models: React.FC = () => {
         </Form>
       </Modal>
 
-      <Modal title={t('pages.models.deployToKfp')} open={!!deployTarget} onCancel={() => setDeployTarget(null)} footer={null} destroyOnHidden zIndex={1200}>
+      {/* Wide dialog: the embedded ServingCapacityFields grid pairs fields in
+          two columns, so the default 520px width would cram them; maxWidth
+          keeps it inside small viewports (same pattern as the versions modal). */}
+      <Modal title={t('pages.models.deployToKfp')} open={!!deployTarget} onCancel={() => setDeployTarget(null)} footer={null} destroyOnHidden zIndex={1200} width={960} style={{ maxWidth: 'calc(100vw - 32px)' }}>
         {deployTarget && (() => {
           const v = versions.find(x => x.version === deployTarget.version);
           const fp = v?.file_path || '';
