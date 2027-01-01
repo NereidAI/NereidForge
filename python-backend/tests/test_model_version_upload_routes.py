@@ -64,6 +64,10 @@ class _RouteModel:
         self.hub: list[tuple] = []
         self.marked: list[dict] = []
         self.version: dict | None = None
+        # Version file listing returned by list_version_files (None = unset);
+        # the deploy route only consults it when the request names a primary.
+        self.version_files: list[dict] | None = None
+        self.listed: list[tuple[str, str, str]] = []
 
     def get_model(self, _tenant: str, _name: str) -> dict:
         """Resolve the test model."""
@@ -102,6 +106,16 @@ class _RouteModel:
     def list_deployed(self, _tenant: str) -> list[dict]:
         """Return no deployed rows unless a test supplies a fixture."""
         return []
+
+    def list_version_files(self, tenant_id: str, model_id: str, version: str):
+        """Return the configured version listing and record the lookup arguments.
+
+        The deploy route consults this listing to bound an explicit primary-file
+        choice inside the version, so a test can assert both the outcome and
+        that the lookup was scoped to the right tenant/model/version.
+        """
+        self.listed.append((tenant_id, model_id, version))
+        return self.version_files
 
 
 class _RouteDB:
@@ -711,6 +725,23 @@ def _gguf_version() -> tuple[_RouteModel, str]:
     return model, bundle
 
 
+def _gguf_version_with_quantizations() -> tuple[_RouteModel, str]:
+    """Build the same GGUF version, this time listing every quantization.
+
+    One model directory commonly holds several quantizations, so this is the
+    real shape the deploy dialog filters: the version row records one primary
+    while the storage listing exposes all of them.
+    """
+    model, bundle = _gguf_version()
+    model.version_files = [
+        {"name": "q4/model-q4.gguf", "size": 1024, "uri": bundle + "q4/model-q4.gguf"},
+        {"name": "q8/model-q8_0.gguf", "size": 2048, "uri": bundle + "q8/model-q8_0.gguf"},
+        {"name": "README.md", "size": 128, "uri": bundle + "README.md"},
+        {"name": "config.json", "size": 64, "uri": bundle + "config.json"},
+    ]
+    return model, bundle
+
+
 def test_gguf_deploy_enqueues_external_rpc_topology() -> None:
     """GGUF deploy carries the selected object, context, and RPC endpoints."""
     model, bundle = _gguf_version()
@@ -758,6 +789,148 @@ def test_gguf_deploy_enqueues_external_rpc_topology() -> None:
     }
     assert params["cpu_request"] == "12"
     assert params["memory_request"] == "48Gi"
+
+
+def test_gguf_deploy_omitting_the_primary_keeps_the_recorded_one() -> None:
+    """Omitting primary_file reproduces pre-feature behavior exactly.
+
+    A version may list several quantizations, so the listing must not silently
+    take over the choice: no choice was made, and the version row remains the
+    single source. The listing is therefore never consulted on this path.
+    """
+    model, bundle = _gguf_version()
+    model.version_files = [
+        {"name": "q4/model-q4.gguf", "size": 1024},
+        {"name": "q8/model-q8_0.gguf", "size": 2048},
+    ]
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy",
+        json={"gpu": "cpu", "rpc_servers": ["worker-a.lan:50052"]},
+    )
+    assert response.status_code == 200, response.text
+    assert client.app.state.route_db.tasks[0].params["primary_file"] == "q4/model-q4.gguf"
+    assert client.app.state.route_db.tasks[0].params["model_uri"] == bundle
+    assert model.listed == []
+
+
+def test_gguf_deploy_accepts_a_listed_quantization_override() -> None:
+    """A listed sibling quantization becomes the served primary.
+
+    Switching quantization must not require re-importing the model: the whole
+    directory is already mounted, so the request only narrows which entry the
+    predictor loads. Both the queued task and the persisted snapshot must carry
+    the operator's choice, because either one can outlive the other.
+    """
+    model, _bundle = _gguf_version_with_quantizations()
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy",
+        json={
+            "gpu": "cpu",
+            "rpc_servers": ["worker-a.lan:50052"],
+            "primary_file": "q8/model-q8_0.gguf",
+        },
+    )
+    assert response.status_code == 200, response.text
+    # The listing is scoped to this tenant/model/version, never to a path the
+    # caller controls.
+    assert model.listed == [("default", "model-id", "gguf-v1")]
+    task = client.app.state.route_db.tasks[0]
+    assert task.params["primary_file"] == "q8/model-q8_0.gguf"
+    # The bundle root is unchanged: selecting a file inside it must not redirect
+    # serving to a different prefix.
+    assert task.params["model_uri"].endswith("gguf-v1/")
+    assert task.params["artifact_format"] == "gguf"
+    assert model.marked[0]["deploy_request"]["primary_file"] == "q8/model-q8_0.gguf"
+
+
+def test_gguf_deploy_rejects_an_unsafe_primary_path() -> None:
+    """Traversal and absolute paths never reach the storage listing.
+
+    A primary is chosen from an already-registered bundle, so any absolute path,
+    leading parent traversal, or backslash separator is a request bug rather
+    than something to resolve. Interior traversal is deliberately not listed:
+    ``q8/../q4/model-q4.gguf`` normalizes to an in-bundle path, and the listing
+    membership check below bounds it just like a literal name would.
+    """
+    model, _bundle = _gguf_version_with_quantizations()
+    client = _client(model, _MemS3())
+    for requested in (
+        "../model-q8_0.gguf",
+        "/etc/passwd",
+        "q8\\model-q8_0.gguf",
+    ):
+        rejected = client.post(
+            "/api/v1/models/demo/versions/gguf-v1/deploy",
+            json={"gpu": "cpu", "rpc_servers": ["worker-a.lan:50052"],
+                  "primary_file": requested},
+        )
+        assert rejected.status_code == 400, requested
+        assert "relative artifact path" in rejected.json()["detail"]
+    assert client.app.state.route_db.tasks == []
+
+
+def test_gguf_deploy_rejects_a_file_the_version_does_not_list() -> None:
+    """The candidate set stays bounded by the version itself.
+
+    Without this check any syntactically valid path would become a deployable
+    URI, so serving could be pointed at an object nobody registered.
+    """
+    model, _bundle = _gguf_version_with_quantizations()
+    client = _client(model, _MemS3())
+    response = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy",
+        json={
+            "gpu": "cpu",
+            "rpc_servers": ["worker-a.lan:50052"],
+            "primary_file": "q4/model-Q4.gguf",
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "is not part of version 'gguf-v1'" in response.json()["detail"]
+    assert client.app.state.route_db.tasks == []
+
+
+def test_gguf_deploy_rejects_a_non_primary_file_in_the_version() -> None:
+    """A listed file that is not a primary cannot become the served model.
+
+    A model directory routinely carries a converter ``config.json`` and a
+    ``README.md``; accepting either would let an operator deploy a metadata file
+    as a model, so a listed name must still satisfy the format's primary rule.
+    The message names what the format does accept, because "invalid" alone
+    leaves an operator guessing.
+    """
+    model, _bundle = _gguf_version_with_quantizations()
+    client = _client(model, _MemS3())
+    for requested in ("config.json", "README.md"):
+        rejected = client.post(
+            "/api/v1/models/demo/versions/gguf-v1/deploy",
+            json={
+                "gpu": "cpu",
+                "rpc_servers": ["worker-a.lan:50052"],
+                "primary_file": requested,
+            },
+        )
+        assert rejected.status_code == 400, requested
+        detail = rejected.json()["detail"]
+        assert f"primary_file '{requested}' is not a primary artifact" in detail, detail
+        assert "GGUF model accepts *.gguf" in detail, detail
+
+    # A legacy version row without format metadata has no declared format to
+    # match, so the residual rule is that the name is a model artifact at all.
+    model.version["metadata"].pop("artifact_format")
+    legacy = client.post(
+        "/api/v1/models/demo/versions/gguf-v1/deploy",
+        json={
+            "gpu": "cpu",
+            "rpc_servers": ["worker-a.lan:50052"],
+            "primary_file": "README.md",
+        },
+    )
+    assert legacy.status_code == 400, legacy.text
+    assert "no artifact format recognizes it as a model" in legacy.json()["detail"]
+    assert client.app.state.route_db.tasks == []
 
 
 def test_gguf_deploy_persists_a_deployment_snapshot(monkeypatch) -> None:
