@@ -7,11 +7,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Optional
+from typing import Any, Optional, Union, get_args
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.api.helpers import (
     error,
@@ -376,6 +376,23 @@ _PUBLICATION_RESPONSES = {
 }
 
 
+def _llama_cpp_spec_type_json_schema(schema: dict[str, Any]) -> None:
+    """Render the spec_type field as the documented string-or-array oneOf."""
+    enum_values = list(get_args(LlamaCppSpecType))
+    schema.pop("anyOf", None)
+    schema["oneOf"] = [
+        {
+            "type": "string",
+            "enum": enum_values,
+            "description": "A single strategy token or comma-separated token list.",
+        },
+        {
+            "type": "array",
+            "items": {"type": "string", "enum": enum_values},
+        },
+    ]
+
+
 class LlamaCppDeployOptions(BaseModel):
     """Validated optional llama.cpp predictor performance and access settings.
 
@@ -440,16 +457,37 @@ class LlamaCppDeployOptions(BaseModel):
         default=None,
         description="Flash Attention mode; maps to --flash-attn auto|on|off.",
     )
-    spec_type: Optional[LlamaCppSpecType] = Field(
+    spec_type: Optional[Union[LlamaCppSpecType, list[LlamaCppSpecType]]] = Field(
         default=None,
         description=(
-            "Speculative decoding strategy. draft-mtp reuses this GGUF's own "
-            "MTP/nextn heads; draft-simple, draft-eagle3, draft-dflash, "
-            "draft-dspark, draft-dflash2, and draft-lilicorr load a separate "
-            "drafter GGUF named by spec_draft_model_file; ngram modes draft "
-            "from matching prompt text."
+            "One speculative decoding strategy, an array of strategies, or a "
+            "comma-separated strategy list. The backend canonicalizes multiple "
+            "values into one comma-separated --spec-type argument. none is "
+            "exclusive; the DFlash-family types cannot be combined with each "
+            "other; ngram modes may mix with each other and with draft-model "
+            "types. "
+            "draft-mtp reuses this GGUF's own MTP/nextn heads; draft-simple, "
+            "draft-eagle3, draft-dflash, draft-dspark, draft-dflash2, and "
+            "draft-lilicorr load a separate drafter GGUF named by "
+            "spec_draft_model_file; ngram modes draft from matching prompt text."
         ),
+        json_schema_extra=_llama_cpp_spec_type_json_schema,
     )
+
+    @field_validator("spec_type", mode="before")
+    @classmethod
+    def split_comma_separated_spec_type(cls, value: Any) -> Any:
+        """Accept the upstream CLI's comma-separated string representation.
+
+        Pydantic validates arrays against the literal enum. A scalar string is
+        split before validation so both ``"ngram-mod"`` and
+        ``"ngram-mod,ngram-map-k4v"`` reach the same enum checks as arrays. The
+        service layer remains the owner of cross-value combination rules.
+        """
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",")]
+        return value
+
     spec_draft_n_max: Optional[int] = Field(
         default=None,
         ge=1,

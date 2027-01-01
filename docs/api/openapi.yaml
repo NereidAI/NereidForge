@@ -2360,13 +2360,15 @@ components:
         retain runtime/model defaults. These flags do not guarantee that a
         particular GGUF, backend, KV layout, or VRAM/RAM configuration will
         start. NF continues to own the model path, RPC endpoints, GPU-layer
-        count, and split mode. Speculative-decoding applicability follows
-        spec_type: external-draft-model types (draft-simple, draft-eagle3,
-        draft-dflash, draft-dspark, draft-dflash2, draft-lilicorr) require
-        spec_draft_model_file and accept spec_draft_n_max, spec_draft_ngl,
-        spec_draft_threads, spec_draft_threads_batch, and the draft KV cache
-        types; draft-mtp accepts spec_draft_n_max only; ngram modes accept
-        their own sizing knobs. Cross-type values are rejected with HTTP 400.
+        count, and split mode. Speculative-decoding applicability follows the
+        union of all selected spec_type values: external-draft-model types
+        (draft-simple, draft-eagle3, draft-dflash, draft-dspark,
+        draft-dflash2, draft-lilicorr) require spec_draft_model_file and accept
+        spec_draft_n_max, spec_draft_ngl, spec_draft_threads,
+        spec_draft_threads_batch, and the draft KV cache types; draft-mtp
+        accepts spec_draft_n_max only; each ngram mode accepts its own sizing
+        knobs. none is exclusive, the DFlash-family types cannot be combined
+        with each other, and other cross-type values are rejected with HTTP 400.
         api_key is an optional opt-in access credential: when present the
         predictor requires it (Authorization: Bearer <key>) on every request
         via llama.cpp --api-key; omitted or empty keeps the endpoint
@@ -2412,27 +2414,52 @@ components:
           enum: [auto, "on", "off"]
           description: Flash Attention mode; maps to --flash-attn.
         spec_type:
-          type: string
-          enum:
-            - none
-            - draft-simple
-            - draft-eagle3
-            - draft-mtp
-            - draft-dflash
-            - draft-dspark
-            - draft-dflash2
-            - draft-lilicorr
-            - ngram-simple
-            - ngram-map-k
-            - ngram-map-k4v
-            - ngram-mod
-            - ngram-cache
           description: >-
-            Speculative decoding strategy. draft-mtp reuses the target GGUF's
+            One strategy token, a comma-separated strategy list, or an array
+            of strategy tokens. Multiple values are rendered as one
+            comma-separated --spec-type argument. none is exclusive and
+            canonicalizes a containing list to none; draft-dflash,
+            draft-dflash2, draft-dspark, and draft-lilicorr cannot be combined
+            with each other; ngram modes may be combined with each other and
+            with draft-model types. draft-mtp reuses the target GGUF's
             own MTP/nextn heads; draft-simple, draft-eagle3, draft-dflash,
             draft-dspark, draft-dflash2, and draft-lilicorr load a separate
             drafter GGUF named by spec_draft_model_file; the ngram modes draft
             from matching prompt text; none disables speculative decoding.
+          oneOf:
+            - type: string
+              enum:
+                - none
+                - draft-simple
+                - draft-eagle3
+                - draft-mtp
+                - draft-dflash
+                - draft-dspark
+                - draft-dflash2
+                - draft-lilicorr
+                - ngram-simple
+                - ngram-map-k
+                - ngram-map-k4v
+                - ngram-mod
+                - ngram-cache
+              description: A single token or comma-separated token list.
+            - type: array
+              items:
+                type: string
+                enum:
+                  - none
+                  - draft-simple
+                  - draft-eagle3
+                  - draft-mtp
+                  - draft-dflash
+                  - draft-dspark
+                  - draft-dflash2
+                  - draft-lilicorr
+                  - ngram-simple
+                  - ngram-map-k
+                  - ngram-map-k4v
+                  - ngram-mod
+                  - ngram-cache
         spec_draft_model_file:
           type: string
           maxLength: 255

@@ -100,6 +100,14 @@ _DRAFT_MODEL_SPEC_TYPES = frozenset({
     "draft-dflash2",
     "draft-lilicorr",
 })
+# The DFlash-family implementations share one draft context in llama.cpp, so
+# the runtime rejects a request that enables more than one of them.
+_DFLASH_FAMILY_SPEC_TYPES = frozenset({
+    "draft-dflash",
+    "draft-dflash2",
+    "draft-dspark",
+    "draft-lilicorr",
+})
 # Draft length maps to --spec-draft-n-max for every strategy that actually
 # drafts tokens: MTP heads and all external drafters. ngram modes size their
 # drafts with their own --spec-ngram-* knobs instead.
@@ -170,6 +178,61 @@ def normalize_spec_draft_model_file(value: Any) -> str:
     return name
 
 
+def normalize_spec_types(value: Any) -> str | None:
+    """Validate and canonicalize one or more llama.cpp speculative types.
+
+    The deploy API accepts a single enum token, a comma-separated string, or an
+    array of tokens. The manifest/metadata contract stores the canonical
+    comma-separated form consumed by one ``--spec-type`` command argument.
+    Empty input means that the operator did not select a type and returns
+    ``None``. ``none`` follows upstream parser semantics: it is exclusive and
+    canonicalizes any containing list to ``none``. The DFlash family shares a
+    runtime draft context, so selecting two family members raises
+    ``ValueError``. Other ngram/draft combinations are allowed; their option
+    applicability is checked by the caller against the returned type set.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        raw_values: list[Any] = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        raw_values = []
+        for item in value:
+            if isinstance(item, str):
+                raw_values.extend(item.split(","))
+            else:
+                raise ValueError("spec_type list entries must be strings")
+    else:
+        raise ValueError("spec_type must be a string or a list of strings")
+
+    spec_types: list[str] = []
+    for raw_value in raw_values:
+        token = raw_value.strip().lower()
+        if not token:
+            raise ValueError("spec_type values must not be empty")
+        if token not in _LLAMA_CPP_SPEC_TYPES:
+            raise ValueError(
+                "llama.cpp option spec_type must contain only: "
+                + ", ".join(sorted(_LLAMA_CPP_SPEC_TYPES))
+            )
+        if token not in spec_types:
+            spec_types.append(token)
+
+    if not spec_types:
+        return None
+    # Upstream common_speculative_types_from_names() returns immediately when
+    # it encounters none, so later entries in the same comma list are ignored.
+    if "none" in spec_types:
+        return "none"
+    selected_dflash_family = _DFLASH_FAMILY_SPEC_TYPES.intersection(spec_types)
+    if len(selected_dflash_family) > 1:
+        raise ValueError(
+            "draft-dflash, draft-dflash2, draft-dspark, and draft-lilicorr "
+            "cannot be combined"
+        )
+    return ",".join(spec_types)
+
+
 def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, Any]:
     """Validate and canonicalize customer-selected llama.cpp predictor flags.
 
@@ -177,11 +240,11 @@ def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, A
     predictor command. Numbers and enum tokens are returned unchanged in their
     canonical form so manifest construction never interpolates free-form text.
     An empty mapping means upstream/runtime defaults. Draft-option applicability
-    follows the selected ``spec_type``: ``spec_draft_n_max`` covers draft-mtp and
-    every external-draft-model type, ``spec_draft_model_file`` is required by
-    exactly those external-draft-model types, the draft KV/layer/thread options
-    belong to those types alone, and the ngram sizing knobs belong to their
-    single matching ngram mode.
+    follows the union of all selected ``spec_type`` values:
+    ``spec_draft_n_max`` covers draft-mtp and every external-draft-model type,
+    ``spec_draft_model_file`` is required by exactly those external-draft-model
+    types, the draft KV/layer/thread options belong to those types alone, and
+    each ngram sizing knob belongs to its matching ngram mode.
 
     ``api_key`` is an opt-in access credential. When present it is validated
     against a strict character whitelist and passed to llama.cpp via an
@@ -217,7 +280,6 @@ def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, A
         "spec_draft_cache_type_k": _LLAMA_CPP_CACHE_TYPES,
         "spec_draft_cache_type_v": _LLAMA_CPP_CACHE_TYPES,
         "flash_attn": _LLAMA_CPP_FLASH_ATTN,
-        "spec_type": _LLAMA_CPP_SPEC_TYPES,
     }
     for key, choices in enum_options.items():
         if key not in values or values[key] is None:
@@ -230,46 +292,60 @@ def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, A
             )
         normalized[key] = value
 
+    spec_type = normalize_spec_types(values.get("spec_type"))
+    if spec_type is not None:
+        normalized["spec_type"] = spec_type
+    selected_spec_types = (
+        frozenset(spec_type.split(",")) if spec_type is not None else frozenset()
+    )
+    draft_model_selected = bool(
+        selected_spec_types.intersection(_DRAFT_MODEL_SPEC_TYPES)
+    )
+    draft_n_max_selected = bool(
+        selected_spec_types.intersection(_DRAFT_N_MAX_SPEC_TYPES)
+    )
+
     if values.get("spec_draft_model_file") is not None:
         normalized["spec_draft_model_file"] = normalize_spec_draft_model_file(
             values["spec_draft_model_file"]
         )
 
-    spec_type = normalized.get("spec_type")
     draft_types_label = ", ".join(sorted(_DRAFT_MODEL_SPEC_TYPES))
     if "spec_draft_model_file" in normalized:
-        if spec_type not in _DRAFT_MODEL_SPEC_TYPES:
+        if not draft_model_selected:
             raise ValueError(
-                "spec_draft_model_file applies only when spec_type is one of: "
+                "spec_draft_model_file applies only when spec_type includes one of: "
                 + draft_types_label
             )
-    elif spec_type in _DRAFT_MODEL_SPEC_TYPES:
+    elif draft_model_selected:
         # Every external drafter needs its companion GGUF; failing here keeps
         # the rollout from reaching a predictor that cannot start.
         raise ValueError(
-            f"spec_draft_model_file is required when spec_type={spec_type}"
+            "spec_draft_model_file is required when spec_type includes one of: "
+            + draft_types_label
         )
 
-    # Draft-model options apply only to the spec types that actually load a
-    # separate drafter model.
+    # Draft-model options apply only when at least one selected type loads a
+    # separate drafter model. A mixed draft/ngram list therefore enables the
+    # union of both families' options.
     for key in (
         "spec_draft_ngl", "spec_draft_threads", "spec_draft_threads_batch",
         "spec_draft_cache_type_k", "spec_draft_cache_type_v",
     ):
-        if key in normalized and spec_type not in _DRAFT_MODEL_SPEC_TYPES:
+        if key in normalized and not draft_model_selected:
             raise ValueError(
-                f"{key} applies only when spec_type is one of: "
+                f"{key} applies only when spec_type includes one of: "
                 + draft_types_label
             )
 
-    if "spec_draft_n_max" in normalized and spec_type not in _DRAFT_N_MAX_SPEC_TYPES:
+    if "spec_draft_n_max" in normalized and not draft_n_max_selected:
         raise ValueError(
-            "spec_draft_n_max applies only when spec_type is draft-mtp or an "
-            "external-draft-model type"
+            "spec_draft_n_max applies only when spec_type includes draft-mtp or "
+            "an external-draft-model type"
         )
 
     if (
-        spec_type == "ngram-mod"
+        "ngram-mod" in selected_spec_types
         and "spec_ngram_mod_n_min" in normalized
         and "spec_ngram_mod_n_max" in normalized
         and normalized["spec_ngram_mod_n_min"] > normalized["spec_ngram_mod_n_max"]
@@ -280,11 +356,14 @@ def normalize_llama_cpp_options(values: Mapping[str, Any] | None) -> dict[str, A
     for key in (
         "spec_ngram_mod_n_min", "spec_ngram_mod_n_max", "spec_ngram_mod_n_match",
     ):
-        if key in normalized and spec_type != "ngram-mod":
-            raise ValueError(f"{key} applies only when spec_type=ngram-mod")
-    if "spec_ngram_simple_size_n" in normalized and spec_type != "ngram-simple":
+        if key in normalized and "ngram-mod" not in selected_spec_types:
+            raise ValueError(f"{key} applies only when spec_type includes ngram-mod")
+    if (
+        "spec_ngram_simple_size_n" in normalized
+        and "ngram-simple" not in selected_spec_types
+    ):
         raise ValueError(
-            "spec_ngram_simple_size_n applies only when spec_type=ngram-simple"
+            "spec_ngram_simple_size_n applies only when spec_type includes ngram-simple"
         )
 
     if "api_key" in values and values["api_key"] is not None:

@@ -61,6 +61,14 @@ export const DRAFT_N_MAX_SPEC_TYPES: readonly LlamaCppSpecType[] = [
   'draft-mtp', ...DRAFT_MODEL_SPEC_TYPES,
 ];
 
+/**
+ * DFLASH_FAMILY_SPEC_TYPES share one llama.cpp draft context. Upstream rejects
+ * a comma-separated selection containing more than one member of this family.
+ */
+export const DFLASH_FAMILY_SPEC_TYPES: readonly LlamaCppSpecType[] = [
+  'draft-dflash', 'draft-dflash2', 'draft-dspark', 'draft-lilicorr',
+];
+
 /** LLAMA_CPP_DRAFT_FILE_MAX_LENGTH mirrors the backend filename cap. */
 export const LLAMA_CPP_DRAFT_FILE_MAX_LENGTH = 255;
 
@@ -72,7 +80,8 @@ export interface LlamaCppDeployValues {
   cache_type_k?: LlamaCppCacheType;
   cache_type_v?: LlamaCppCacheType;
   flash_attn?: LlamaCppFlashAttn;
-  spec_type?: LlamaCppSpecType;
+  /** Selected strategies. The API also accepts a legacy/comma string. */
+  spec_type?: LlamaCppSpecType[];
   spec_draft_model_file?: string;
   spec_draft_n_max?: number;
   spec_draft_ngl?: number;
@@ -651,11 +660,51 @@ const LLAMA_CPP_INT_RANGES: Record<string, readonly [number, number]> = {
   spec_ngram_simple_size_n: [1, 256],
 };
 
-/** LLAMA_CPP_ENUM_KEYS lists the token-valued whitelist keys. */
+/** LLAMA_CPP_ENUM_KEYS lists the scalar token-valued whitelist keys. */
 const LLAMA_CPP_ENUM_KEYS = [
-  'cache_type_k', 'cache_type_v', 'flash_attn', 'spec_type',
+  'cache_type_k', 'cache_type_v', 'flash_attn',
   'spec_draft_cache_type_k', 'spec_draft_cache_type_v',
 ] as const;
+
+/**
+ * normalizeLlamaCppSpecTypes parses the multi-select array and legacy metadata
+ * representations. It lower-cases and de-duplicates known tokens, splits a
+ * comma-separated string, and mirrors upstream's exclusive handling of none.
+ * Unknown entries are dropped; combination validation is separate so the UI
+ * can show a targeted error while defensive normalization stays total.
+ */
+export const normalizeLlamaCppSpecTypes = (
+  value: unknown,
+): LlamaCppSpecType[] => {
+  const rawValues = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(',')
+      : [];
+  const types: LlamaCppSpecType[] = [];
+  for (const raw of rawValues) {
+    if (typeof raw !== 'string') continue;
+    const token = raw.trim().toLowerCase();
+    if (!LLAMA_CPP_SPEC_TYPES.includes(token as LlamaCppSpecType)) continue;
+    const specType = token as LlamaCppSpecType;
+    if (!types.includes(specType)) types.push(specType);
+  }
+  return types.includes('none') ? ['none'] : types;
+};
+
+/**
+ * llamaCppSpecTypesError returns the user-facing combination rule violated by
+ * a parsed selection, or null when upstream would accept the combination.
+ */
+export const llamaCppSpecTypesError = (
+  types: readonly LlamaCppSpecType[],
+): string | null => {
+  const dflashCount = DFLASH_FAMILY_SPEC_TYPES.filter(type => types.includes(type)).length;
+  if (dflashCount > 1) {
+    return 'DFlash, DFlash2, DSpark, and LiliCorr cannot be combined.';
+  }
+  return null;
+};
 
 /**
  * normalizeLlamaCppOptions extracts only known structured values from form
@@ -689,9 +738,6 @@ export const normalizeLlamaCppOptions = (value: unknown): LlamaCppDeployValues =
     } else if (key === 'flash_attn'
         && LLAMA_CPP_FLASH_ATTN_MODES.includes(candidate as LlamaCppFlashAttn)) {
       normalized.flash_attn = candidate as LlamaCppFlashAttn;
-    } else if (key === 'spec_type'
-        && LLAMA_CPP_SPEC_TYPES.includes(candidate as LlamaCppSpecType)) {
-      normalized.spec_type = candidate as LlamaCppSpecType;
     } else if (key === 'spec_draft_cache_type_k'
         && LLAMA_CPP_CACHE_TYPES.includes(candidate as LlamaCppCacheType)) {
       normalized.spec_draft_cache_type_k = candidate as LlamaCppCacheType;
@@ -699,6 +745,11 @@ export const normalizeLlamaCppOptions = (value: unknown): LlamaCppDeployValues =
         && LLAMA_CPP_CACHE_TYPES.includes(candidate as LlamaCppCacheType)) {
       normalized.spec_draft_cache_type_v = candidate as LlamaCppCacheType;
     }
+  }
+  const parsedSpecTypes = normalizeLlamaCppSpecTypes(raw.spec_type);
+  if (parsedSpecTypes.length > 0
+      && llamaCppSpecTypesError(parsedSpecTypes) === null) {
+    normalized.spec_type = parsedSpecTypes;
   }
   const file = raw.spec_draft_model_file;
   if (isValidDraftModelFile(file)) {
@@ -712,15 +763,17 @@ export const normalizeLlamaCppOptions = (value: unknown): LlamaCppDeployValues =
     }
   }
 
-  // Applicability: draft options belong to the spec types that load a separate
-  // drafter, draft length additionally covers MTP, and each ngram knob belongs
-  // to its single mode. Without spec_type nothing is applicable.
-  const specType = normalized.spec_type;
+  // Applicability is the union of every selected type. Draft options belong to
+  // selections containing an external drafter, draft length additionally
+  // covers MTP, and each ngram knob belongs to its matching mode. Without a
+  // valid spec_type nothing spec-specific remains applicable.
+  const specTypes = normalized.spec_type ?? [];
   const drop = (key: keyof LlamaCppDeployValues) => {
     delete (normalized as Record<string, unknown>)[key];
   };
-  const draftApplicable = specType !== undefined
-    && DRAFT_MODEL_SPEC_TYPES.includes(specType as LlamaCppSpecType);
+  const draftApplicable = specTypes.some(
+    type => DRAFT_MODEL_SPEC_TYPES.includes(type),
+  );
   if (!draftApplicable) {
     for (const key of [
       'spec_draft_model_file', 'spec_draft_ngl', 'spec_draft_threads',
@@ -730,12 +783,13 @@ export const normalizeLlamaCppOptions = (value: unknown): LlamaCppDeployValues =
       if (key in normalized) drop(key);
     }
   }
-  const nMaxApplicable = specType !== undefined
-    && DRAFT_N_MAX_SPEC_TYPES.includes(specType as LlamaCppSpecType);
+  const nMaxApplicable = specTypes.some(
+    type => DRAFT_N_MAX_SPEC_TYPES.includes(type),
+  );
   if (!nMaxApplicable && 'spec_draft_n_max' in normalized) {
     drop('spec_draft_n_max');
   }
-  if (specType !== 'ngram-mod') {
+  if (!specTypes.includes('ngram-mod')) {
     for (const key of [
       'spec_ngram_mod_n_min', 'spec_ngram_mod_n_max', 'spec_ngram_mod_n_match',
     ] as const) {
@@ -748,7 +802,8 @@ export const normalizeLlamaCppOptions = (value: unknown): LlamaCppDeployValues =
     drop('spec_ngram_mod_n_min');
     drop('spec_ngram_mod_n_max');
   }
-  if (specType !== 'ngram-simple' && 'spec_ngram_simple_size_n' in normalized) {
+  if (!specTypes.includes('ngram-simple')
+      && 'spec_ngram_simple_size_n' in normalized) {
     drop('spec_ngram_simple_size_n');
   }
   return normalized;

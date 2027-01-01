@@ -269,13 +269,13 @@ test('llama.cpp advanced options are whitelisted and only sent for GGUF', () => 
     cache_type_k: 'q8_0',
     cache_type_v: 'q4_0',
     flash_attn: 'off',
-    spec_type: 'draft-mtp',
+    spec_type: ['draft-mtp'],
     spec_draft_n_max: 2,
   });
   assert.deepEqual(normalizeLlamaCppOptions({
     spec_type: 'ngram-simple',
     spec_draft_n_max: 2,
-  }), { spec_type: 'ngram-simple' });
+  }), { spec_type: ['ngram-simple'] });
   assert.deepEqual(normalizeLlamaCppOptions({
     cache_type_k: 'q4_0 --evil',
     flash_attn: 'sometimes',
@@ -288,7 +288,7 @@ test('llama.cpp advanced options are whitelisted and only sent for GGUF', () => 
   }, 'llama-rpc');
   assert.deepEqual(gguf.llama_cpp_options, {
     parallel: 8,
-    spec_type: 'draft-mtp',
+    spec_type: ['draft-mtp'],
     spec_draft_n_max: 2,
   });
   const vllm = buildServingDeployOptions({
@@ -362,7 +362,7 @@ test('speculative-decoding options follow the 13-type contract', () => {
     spec_draft_cache_type_k: 'q8_0',
     spec_draft_cache_type_v: 'q4_0',
   }), {
-    spec_type: 'draft-dflash2',
+    spec_type: ['draft-dflash2'],
     spec_draft_model_file: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',
     spec_draft_n_max: 15,
     spec_draft_ngl: 999,
@@ -378,7 +378,7 @@ test('speculative-decoding options follow the 13-type contract', () => {
     spec_draft_model_file: 'x.gguf',
     spec_draft_ngl: 10,
     spec_draft_cache_type_k: 'q8_0',
-  }), { spec_type: 'draft-mtp' });
+  }), { spec_type: ['draft-mtp'] });
   assert.deepEqual(normalizeLlamaCppOptions({
     spec_type: 'ngram-mod',
     spec_draft_n_max: 4,
@@ -387,7 +387,7 @@ test('speculative-decoding options follow the 13-type contract', () => {
     spec_ngram_mod_n_max: 64,
     spec_ngram_mod_n_match: 24,
   }), {
-    spec_type: 'ngram-mod',
+    spec_type: ['ngram-mod'],
     spec_ngram_mod_n_min: 48,
     spec_ngram_mod_n_max: 64,
     spec_ngram_mod_n_match: 24,
@@ -397,14 +397,14 @@ test('speculative-decoding options follow the 13-type contract', () => {
   assert.deepEqual(normalizeLlamaCppOptions({
     spec_type: 'draft-mtp',
     spec_draft_n_max: 2,
-  }), { spec_type: 'draft-mtp', spec_draft_n_max: 2 });
+  }), { spec_type: ['draft-mtp'], spec_draft_n_max: 2 });
 
   // ngram-mod requires min <= max.
   assert.deepEqual(normalizeLlamaCppOptions({
     spec_type: 'ngram-mod',
     spec_ngram_mod_n_min: 64,
     spec_ngram_mod_n_max: 32,
-  }), { spec_type: 'ngram-mod' });
+  }), { spec_type: ['ngram-mod'] });
 
   // Out-of-range integers are dropped, keeping submissions within API bounds.
   assert.deepEqual(normalizeLlamaCppOptions({
@@ -414,7 +414,7 @@ test('speculative-decoding options follow the 13-type contract', () => {
     spec_draft_ngl: 1000,
     spec_draft_threads: 0,
   }), {
-    spec_type: 'draft-dflash2',
+    spec_type: ['draft-dflash2'],
     spec_draft_model_file: 'a.gguf',
   });
 
@@ -438,6 +438,61 @@ test('speculative-decoding options follow the 13-type contract', () => {
   assert.equal(isValidDraftModelFile(42), false);
   assert.equal(isValidDraftModelFile('a'.repeat(256) + '.gguf'), false);
   assert.equal(isValidDraftModelFile('a'.repeat(250) + '.gguf'), true);
+});
+
+test('speculative type lists parse legacy strings and use union applicability', () => {
+  const {
+    normalizeLlamaCppOptions,
+    normalizeLlamaCppSpecTypes,
+    llamaCppSpecTypesError,
+  } = loadServingUtils();
+
+  assert.deepEqual(
+    normalizeLlamaCppSpecTypes('ngram-mod,ngram-map-k4v'),
+    ['ngram-mod', 'ngram-map-k4v'],
+  );
+  assert.deepEqual(
+    normalizeLlamaCppSpecTypes(['Ngram-Mod', 'ngram-mod', 'none', 'draft-mtp']),
+    ['none'],
+  );
+  assert.equal(
+    llamaCppSpecTypesError(['draft-dflash', 'draft-dflash2']),
+    'DFlash, DFlash2, DSpark, and LiliCorr cannot be combined.',
+  );
+  assert.equal(
+    llamaCppSpecTypesError(['ngram-mod', 'ngram-map-k4v', 'draft-mtp']),
+    null,
+  );
+
+  assert.deepEqual(normalizeLlamaCppOptions({
+    spec_type: ['ngram-mod', 'ngram-simple'],
+    spec_ngram_mod_n_match: 24,
+    spec_ngram_simple_size_n: 12,
+    spec_draft_n_max: 3,
+  }), {
+    spec_type: ['ngram-mod', 'ngram-simple'],
+    spec_ngram_mod_n_match: 24,
+    spec_ngram_simple_size_n: 12,
+  });
+
+  assert.deepEqual(normalizeLlamaCppOptions({
+    spec_type: 'draft-simple,ngram-mod',
+    spec_draft_model_file: 'drafter.gguf',
+    spec_draft_threads: 4,
+    spec_ngram_mod_n_match: 24,
+    spec_ngram_simple_size_n: 8,
+  }), {
+    spec_type: ['draft-simple', 'ngram-mod'],
+    spec_draft_model_file: 'drafter.gguf',
+    spec_draft_threads: 4,
+    spec_ngram_mod_n_match: 24,
+  });
+
+  // A forbidden DFlash-family combination is not emitted as a safe payload.
+  assert.deepEqual(normalizeLlamaCppOptions({
+    spec_type: ['draft-dflash', 'draft-dflash2'],
+    spec_draft_model_file: 'drafter.gguf',
+  }), {});
 });
 
 test('managed Worker selection defaults and enforces availability and one per node', () => {

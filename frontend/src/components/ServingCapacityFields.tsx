@@ -23,11 +23,13 @@ import type { ModelVersionFile } from '../types/api';
 import { modelApi } from '@api/endpoints';
 import { formatBytes } from '../utils/format';
 import {
+  DFLASH_FAMILY_SPEC_TYPES,
   DRAFT_MODEL_SPEC_TYPES,
   DRAFT_N_MAX_SPEC_TYPES,
   LLAMA_CPP_CACHE_TYPES,
   LLAMA_CPP_FLASH_ATTN_MODES,
   LLAMA_CPP_SPEC_TYPES,
+  normalizeLlamaCppSpecTypes,
   RPC_BACKEND_LABELS,
   RPC_VENDOR_LABELS,
   VLLM_DISTRIBUTED_BACKEND_VALUES,
@@ -47,7 +49,6 @@ import {
   validateSelectedRpcWorkers,
 } from '../utils/serving';
 import type {
-  LlamaCppSpecType,
   RpcWorkerBackend,
   RpcWorkerLike,
   RpcWorkerVendor,
@@ -155,9 +156,69 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
   const hasManagedRpcWorker = selectableManagedRpcWorkers.length > 0;
   const defaultRpcSelection = defaultRpcSelectionForWorkers(rpcWorkers);
   const rpcSelection = Form.useWatch('rpc_selection', form) || defaultRpcSelection;
-  const llamaSpecType = Form.useWatch(
+  const llamaSpecTypeValue = Form.useWatch(
     ['llama_cpp_options', 'spec_type'], form,
-  ) as LlamaCppSpecType | undefined;
+  ) as unknown;
+  const llamaSpecTypes = normalizeLlamaCppSpecTypes(llamaSpecTypeValue);
+  const llamaDraftModelSelected = llamaSpecTypes.some(
+    type => DRAFT_MODEL_SPEC_TYPES.includes(type),
+  );
+  const llamaDraftNMaxSelected = llamaSpecTypes.some(
+    type => DRAFT_N_MAX_SPEC_TYPES.includes(type),
+  );
+
+  /**
+   * Enforce upstream list semantics in the multi-select before stale knobs can
+   * be submitted. Selecting none replaces every other token; selecting a new
+   * DFlash-family member replaces any previous family member because the
+   * runtime allows only one shared DFlash context. Hidden option values are
+   * cleared only when their applicability union becomes empty.
+   */
+  const handleLlamaSpecTypesChange = (nextValue: unknown) => {
+    let nextTypes = normalizeLlamaCppSpecTypes(nextValue);
+    const addedType = nextTypes.find(type => !llamaSpecTypes.includes(type));
+    if (nextTypes.includes('none')) {
+      nextTypes = addedType === 'none'
+        ? ['none']
+        : nextTypes.filter(type => type !== 'none');
+    }
+    if (addedType && DFLASH_FAMILY_SPEC_TYPES.includes(addedType)) {
+      nextTypes = nextTypes.filter(type => (
+        !DFLASH_FAMILY_SPEC_TYPES.includes(type) || type === addedType
+      ));
+    }
+    form.setFieldValue(
+      ['llama_cpp_options', 'spec_type'],
+      nextTypes.length > 0 ? nextTypes : undefined,
+    );
+
+    const clearSpecOption = (key: string) => {
+      form.setFieldValue(['llama_cpp_options', key], undefined);
+    };
+    if (!nextTypes.some(type => DRAFT_MODEL_SPEC_TYPES.includes(type))) {
+      for (const key of [
+        'spec_draft_model_file', 'spec_draft_ngl', 'spec_draft_threads',
+        'spec_draft_threads_batch', 'spec_draft_cache_type_k',
+        'spec_draft_cache_type_v',
+      ]) {
+        clearSpecOption(key);
+      }
+    }
+    if (!nextTypes.some(type => DRAFT_N_MAX_SPEC_TYPES.includes(type))) {
+      clearSpecOption('spec_draft_n_max');
+    }
+    if (!nextTypes.includes('ngram-mod')) {
+      for (const key of [
+        'spec_ngram_mod_n_min', 'spec_ngram_mod_n_max', 'spec_ngram_mod_n_match',
+      ]) {
+        clearSpecOption(key);
+      }
+    }
+    if (!nextTypes.includes('ngram-simple')) {
+      clearSpecOption('spec_ngram_simple_size_n');
+    }
+  };
+
   // Opt-in llama.cpp API-key switch. Checked state is derived from the nested
   // form value so reset/prefill keeps the form as the single source of truth:
   // a non-empty generated key means enabled. Enabling always mints a fresh
@@ -235,9 +296,11 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
       .then((res) => {
         if (!alive) return;
         setSpecHint(res.data);
-        const current = form.getFieldValue(['llama_cpp_options', 'spec_type']);
-        if (res.data.available && res.data.has_mtp && !current) {
-          form.setFieldValue(['llama_cpp_options', 'spec_type'], 'draft-mtp');
+        const current = normalizeLlamaCppSpecTypes(
+          form.getFieldValue(['llama_cpp_options', 'spec_type']),
+        );
+        if (res.data.available && res.data.has_mtp && current.length === 0) {
+          form.setFieldValue(['llama_cpp_options', 'spec_type'], ['draft-mtp']);
         }
       })
       .catch(() => { if (alive) setSpecHint(null); });
@@ -950,25 +1013,11 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                       extra={t('pages.models.llamaSpecTypeHint')}
                     >
                       <Select
+                        mode="multiple"
                         allowClear
+                        maxTagCount="responsive"
                         placeholder={t('pages.models.llamaSpecDisabled')}
-                        onChange={() => {
-                          // Draft and ngram knobs only apply to specific spec
-                          // types; drop stale values when switching so a
-                          // submission never carries an inapplicable option.
-                          for (const key of [
-                            'spec_draft_model_file', 'spec_draft_n_max',
-                            'spec_draft_ngl', 'spec_draft_threads',
-                            'spec_draft_threads_batch', 'spec_draft_cache_type_k',
-                            'spec_draft_cache_type_v', 'spec_ngram_mod_n_min',
-                            'spec_ngram_mod_n_max', 'spec_ngram_mod_n_match',
-                            'spec_ngram_simple_size_n',
-                          ]) {
-                            form.setFieldValue(
-                              ['llama_cpp_options', key], undefined,
-                            );
-                          }
-                        }}
+                        onChange={handleLlamaSpecTypesChange}
                         options={enumOptions(LLAMA_CPP_SPEC_TYPES, {
                           none: t('pages.models.llamaSpecNone'),
                           'draft-simple': t('pages.models.llamaSpecDraftSimple'),
@@ -987,8 +1036,7 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                       />
                     </Form.Item>
                   </Col>
-                  {llamaSpecType !== undefined
-                    && DRAFT_MODEL_SPEC_TYPES.includes(llamaSpecType) && (
+                  {llamaDraftModelSelected && (
                     <>
                       <Col xs={24} sm={12}>
                         <Form.Item
@@ -1091,8 +1139,7 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                       </Col>
                     </>
                   )}
-                  {llamaSpecType !== undefined
-                    && DRAFT_N_MAX_SPEC_TYPES.includes(llamaSpecType) && (
+                  {llamaDraftNMaxSelected && (
                     <Col xs={24} sm={12}>
                       <Form.Item
                         name={['llama_cpp_options', 'spec_draft_n_max']}
@@ -1110,7 +1157,7 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                       </Form.Item>
                     </Col>
                   )}
-                  {llamaSpecType === 'ngram-mod' && (
+                  {llamaSpecTypes.includes('ngram-mod') && (
                     <>
                       <Col xs={24} sm={12}>
                         <Form.Item
@@ -1179,7 +1226,7 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
                       </Col>
                     </>
                   )}
-                  {llamaSpecType === 'ngram-simple' && (
+                  {llamaSpecTypes.includes('ngram-simple') && (
                     <Col xs={24} sm={12}>
                       <Form.Item
                         name={['llama_cpp_options', 'spec_ngram_simple_size_n']}
