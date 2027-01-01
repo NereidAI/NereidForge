@@ -557,13 +557,30 @@ spec:
         - name: rpc-agent
           image: ghcr.io/nereidai/inference-rpc-vulkan:0.0.0-dev
           imagePullPolicy: IfNotPresent
+          # Pool BOTH Arc B580s behind this single endpoint (one RPC server
+          # exposes them to the llama.cpp client as RPC0/RPC1). The Intel
+          # device plugin's balanced policy turns xe: "2" into one shared slot
+          # on each physical card (verified allocation ["card1-0" "card2-0"],
+          # 2027-01-01); inside this container the two permitted render nodes
+          # enumerate as Vulkan0/Vulkan1, while the iGPU renderD128 stays
+          # cgroup-denied. Omitting -d would let the server pick only the
+          # first device and silently lose the second card. See pit #498.
+          command: ["/opt/rpc/ggml-rpc-server"]
+          args:
+            - "-H"
+            - "0.0.0.0"
+            - "-p"
+            - "50052"
+            - "-c"
+            - "-d"
+            - "Vulkan0,Vulkan1"
           ports:
             - name: rpc
               containerPort: 50052
               protocol: TCP
           resources:
             limits:
-              gpu.intel.com/xe: "1"
+              gpu.intel.com/xe: "2"
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

@@ -137,6 +137,16 @@ profile is staged at `replicas: 0` with `strategy: Recreate`; its Service is
 `ClusterIP`, omits `clusterIP`, and exposes the named `rpc` port on
 `50052/TCP`.
 
+The `rpc-xpu-vulkan` profile is the dual-card exception: it claims
+`gpu.intel.com/xe: "2"` and pins the server with
+`-d Vulkan0,Vulkan1`, so one endpoint pools both Arc B580s (the Intel device
+plugin balanced policy allocates one shared slot per physical card; inside the
+container the two permitted render nodes enumerate as `Vulkan0`/`Vulkan1`).
+A client `llama-cli --rpc rpc-xpu-vulkan.<ns>.svc:50052 --list-devices` then
+lists `RPC0` and `RPC1` for the same Service. Keep the explicit `-d` list:
+without it the server registers only the first enumerated device. See pit
+#498 for the 2026-12 single-card regression this restores.
+
 **Selector isolation and coexistence.** The legacy pools select
 `app=llm-rpc-agent, vendor=<vendor>`. Profile objects instead carry
 `app: llm-rpc-profile` plus the unique label
@@ -360,7 +370,9 @@ kubectl -n llm-serving wait --for=condition=Available deploy/rpc-xpu-vulkan --ti
 kubectl -n llm-serving exec deploy/rpc-xpu-vulkan -- \
   /opt/rpc/llama-cli --list-devices
 # Expect a Vulkan0: line for the Vulkan profiles, ROCm0:/CUDA0:/SYCL0: for the
-# native ones. On failure read the probe output, then always return to zero:
+# native ones. rpc-xpu-vulkan intentionally prints BOTH Vulkan0 and Vulkan1
+# (dual B580); with --rpc <its-endpoint> --list-devices the client additionally
+# shows RPC0 and RPC1. On failure read the probe output, then always return to zero:
 kubectl -n llm-serving scale deploy/rpc-xpu-vulkan --replicas=0
 ```
 
