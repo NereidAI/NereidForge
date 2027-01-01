@@ -1022,6 +1022,33 @@ def test_gguf_deploy_accepts_external_drafter_spec() -> None:
     }
 
 
+def test_gguf_deploy_accepts_spec_type_array_and_comma_string() -> None:
+    """Both API input shapes canonicalize to the same comma-list task value."""
+    for spec_type in (
+        ["ngram-mod", "ngram-map-k4v"],
+        "ngram-mod,ngram-map-k4v",
+    ):
+        model, _bundle = _gguf_version()
+        client = _client(model, _MemS3())
+        response = client.post(
+            "/api/v1/models/demo/versions/gguf-v1/deploy",
+            json={
+                "gpu": "cpu",
+                "rpc_servers": ["worker-a.lan:50052"],
+                "llama_cpp_options": {
+                    "spec_type": spec_type,
+                    "spec_ngram_mod_n_match": 24,
+                },
+            },
+        )
+        assert response.status_code == 200, response.text
+        params = client.app.state.route_db.tasks[-1].params
+        assert params["llama_cpp_options"] == {
+            "spec_type": "ngram-mod,ngram-map-k4v",
+            "spec_ngram_mod_n_match": 24,
+        }
+
+
 def test_gguf_deploy_rejects_spec_contract_violations() -> None:
     """Cross-type draft/ngram rules fail with 400 before any task is queued."""
     model, _bundle = _gguf_version()
@@ -1029,6 +1056,11 @@ def test_gguf_deploy_rejects_spec_contract_violations() -> None:
     cases = [
         # External drafters require their companion GGUF.
         ({"spec_type": "draft-dflash2"}, "spec_draft_model_file is required"),
+        # DFlash-family members share one runtime draft context.
+        (
+            {"spec_type": ["draft-dflash", "draft-dflash2"]},
+            "cannot be combined",
+        ),
         # draft-mtp never takes a drafter file.
         (
             {"spec_type": "draft-mtp", "spec_draft_model_file": "a.gguf"},

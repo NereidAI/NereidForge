@@ -1009,7 +1009,7 @@ const en = {
       llamaCacheV: 'V-cache type',
       llamaCacheVHint: 'Maps to --cache-type-v. V-cache quantization may be unsupported for some attention paths; validate quality and stability for your model.',
       llamaSpecType: 'Speculative decoding',
-      llamaSpecTypeHint: 'MTP reuses this GGUF’s own nextn/MTP heads. External-draft types load a separate drafter GGUF selected below. Ngram modes draft from matching prompt text; ngram-cache extends the cached ngram lookup. Any mode can reduce concurrent throughput.',
+      llamaSpecTypeHint: 'Select one or more strategies; they are sent as one comma-separated --spec-type value. none is exclusive, DFlash-family types cannot be combined with each other, and ngram modes may be combined with each other or with draft-model types. MTP reuses this GGUF’s own nextn/MTP heads; external-draft types load a separate drafter GGUF below. Any mode can reduce concurrent throughput.',
       llamaSpecHintMtpFound: 'Header probe found this model’s own MTP/nextn heads — draft-mtp is pre-selected. It reuses those heads, so no drafter GGUF is needed.',
       llamaSpecHintNoMtp: 'No MTP/nextn heads were detected in this GGUF. For code/math workloads with a matching drafter, DFlash2 usually gives the highest per-token gain; otherwise ngram-mod is the universal fallback.',
       llamaSpecDisabled: 'Disabled / runtime default',

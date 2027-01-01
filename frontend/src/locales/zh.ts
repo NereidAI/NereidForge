@@ -1005,7 +1005,7 @@ const zh: Translation = {
       llamaCacheV: 'V Cache 类型',
       llamaCacheVHint: '对应 --cache-type-v。部分 attention 路径可能不支持 V Cache 量化；请验证模型质量和稳定性。',
       llamaSpecType: '投机解码',
-      llamaSpecTypeHint: 'MTP 复用当前 GGUF 自带的 nextn/MTP 头。外部草稿类型需要选择一个独立的 drafter GGUF。Ngram 模式根据 prompt 中的匹配文本生成草稿，ngram-cache 扩展缓存 ngram 查找；任何模式都可能降低并发吞吐。',
+      llamaSpecTypeHint: '可选择一个或多个策略，提交时合并为一个逗号分隔的 --spec-type 值。none 不能与其他策略组合；DFlash 系列彼此不能组合；ngram 模式之间可组合，也可与草稿模型策略组合。MTP 复用当前 GGUF 自带的 nextn/MTP 头，外部草稿类型需要在下方选择独立 drafter GGUF。任何模式都可能降低并发吞吐。',
       llamaSpecHintMtpFound: '头部探测发现该模型自带 MTP/nextn 头——已预选 draft-mtp。它直接复用这些头，无需额外的 drafter GGUF。',
       llamaSpecHintNoMtp: '未在该 GGUF 中检测到 MTP/nextn 头。若为代码/数学类任务且有匹配的 drafter，DFlash2 通常单 token 收益最高；否则 ngram-mod 是通用兜底。',
       llamaSpecDisabled: '关闭 / 运行时默认',

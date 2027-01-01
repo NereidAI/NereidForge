@@ -793,6 +793,63 @@ def test_llama_cpp_spec_contract_covers_all_draft_and_ngram_types() -> None:
             normalize_llama_cpp_options(options)
 
 
+def test_llama_cpp_spec_type_lists_follow_upstream_combination_rules() -> None:
+    """Arrays and comma strings canonicalize to one upstream --spec-type list."""
+    from app.services.serving import normalize_llama_cpp_options
+
+    assert normalize_llama_cpp_options({
+        "spec_type": ["ngram-mod", "ngram-map-k4v"],
+        "spec_ngram_mod_n_min": 48,
+        "spec_ngram_mod_n_max": 64,
+        "spec_ngram_mod_n_match": 24,
+    }) == {
+        "spec_type": "ngram-mod,ngram-map-k4v",
+        "spec_ngram_mod_n_min": 48,
+        "spec_ngram_mod_n_max": 64,
+        "spec_ngram_mod_n_match": 24,
+    }
+    assert normalize_llama_cpp_options({
+        "spec_type": "ngram-mod,ngram-simple",
+        "spec_ngram_mod_n_match": 24,
+        "spec_ngram_simple_size_n": 12,
+    }) == {
+        "spec_type": "ngram-mod,ngram-simple",
+        "spec_ngram_mod_n_match": 24,
+        "spec_ngram_simple_size_n": 12,
+    }
+    assert normalize_llama_cpp_options({
+        "spec_type": ["draft-simple", "ngram-mod"],
+        "spec_draft_model_file": "drafter.gguf",
+        "spec_draft_threads": 4,
+        "spec_ngram_mod_n_match": 24,
+    }) == {
+        "spec_type": "draft-simple,ngram-mod",
+        "spec_draft_model_file": "drafter.gguf",
+        "spec_draft_threads": 4,
+        "spec_ngram_mod_n_match": 24,
+    }
+
+    # Upstream short-circuits to none when it encounters the exclusive token.
+    assert normalize_llama_cpp_options({
+        "spec_type": ["ngram-mod", "none"],
+    }) == {"spec_type": "none"}
+
+    invalid_cases = [
+        {"spec_type": ["draft-dflash", "draft-dflash2"]},
+        {"spec_type": "draft-dspark,draft-lilicorr"},
+        {
+            "spec_type": ["none", "ngram-mod"],
+            "spec_ngram_mod_n_match": 24,
+        },
+        {"spec_type": ["ngram-mod", 3]},
+        {"spec_type": 42},
+        {"spec_type": ["ngram-mod", "draft-gptj"]},
+    ]
+    for options in invalid_cases:
+        with pytest.raises(ValueError):
+            normalize_llama_cpp_options(options)
+
+
 def test_spec_draft_model_file_validation_rejects_paths_and_non_gguf() -> None:
     """The standalone filename validator mirrors the deploy whitelist."""
     from app.services.serving import normalize_spec_draft_model_file
@@ -1041,11 +1098,12 @@ def test_gguf_rpc_manifest_passes_drafter_file_through_environment(monkeypatch) 
         artifact_format="gguf",
         rpc_servers=["worker-a.lan:50052"],
         llama_cpp_options={
-            "spec_type": "draft-dflash2",
+            "spec_type": ["draft-dflash2", "ngram-simple"],
             "spec_draft_model_file": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
             "spec_draft_n_max": 15,
             "spec_draft_ngl": 999,
             "spec_draft_cache_type_k": "q4_0",
+            "spec_ngram_simple_size_n": 12,
         },
         cpu_request="8",
         memory_request="32Gi",
@@ -1063,10 +1121,11 @@ def test_gguf_rpc_manifest_passes_drafter_file_through_environment(monkeypatch) 
     )
     script = model["command"][2]
     assert '--spec-draft-model "/mnt/models/$NF_SPEC_DRAFT_MODEL_FILE"' in script
-    assert "--spec-type draft-dflash2" in script
+    assert "--spec-type draft-dflash2,ngram-simple" in script
     assert "--spec-draft-n-max 15" in script
     assert "--spec-draft-ngl 999" in script
     assert "--spec-draft-type-k q4_0" in script
+    assert "--spec-ngram-simple-size-n 12" in script
     # The filename never appears raw in the shell command text.
     assert "dflash-Muse" not in script
     assert "--tensor-parallel-size" not in script
