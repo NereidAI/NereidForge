@@ -603,6 +603,11 @@ export interface RpcWorkerDirectoryEntry {
    * GPU, allowing NF to enforce exclusive use across those profiles.
    */
   device_group?: string;
+  /**
+   * Administrator-declared GPU device count; the bound Worker container is
+   * scaled to this count on scale-up.
+   */
+  gpu_count?: number;
   /** Computed by GET /system/compute-resources; never persisted by settings. */
   managed?: boolean;
   enabled?: boolean;

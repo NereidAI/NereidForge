@@ -109,9 +109,12 @@ metadata:
   labels:
     {{- include "nereidforge.labels" $ | nindent 4 }}
 rules:
+  # Scale-only ownership of administrator-managed Worker Deployments. NF
+  # additionally updates the container resource limit to the directory's
+  # gpu_count when a bound Worker scales up.
   - apiGroups: ["apps"]
     resources: ["deployments"]
-    verbs: ["get"]
+    verbs: ["get", "update"]
   - apiGroups: ["apps"]
     resources: ["deployments/scale"]
     verbs: ["get", "update"]

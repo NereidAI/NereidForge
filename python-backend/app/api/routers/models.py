@@ -784,7 +784,7 @@ class DeployRequest(BaseModel):
             "ggml-rpc Worker host:port endpoints for llama.cpp. Directory entries "
             "bound to an existing Deployment are exclusively leased and scaled by "
             "NF; unbound endpoints remain externally managed. NF never creates "
-            "Worker Pod templates."
+            "Worker Deployments; for a bound Worker it may set the bound Deployment's container resource limit to the entry's gpu_count (one by default)."
         ),
     )
     rpc_selection: Optional[str] = Field(

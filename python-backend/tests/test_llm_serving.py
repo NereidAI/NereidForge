@@ -1464,6 +1464,7 @@ def test_rpc_worker_directory_is_normalized_and_validated() -> None:
         "vendor": "nvidia",
         "backend": "cuda",
         "device_group": "worker-a.lan:50052",
+        "gpu_count": 1,
     }]
     # Both entries must be otherwise valid, otherwise the first entry's own
     # profile validation fails before the duplicate is ever reached.
@@ -1474,6 +1475,25 @@ def test_rpc_worker_directory_is_normalized_and_validated() -> None:
         ])
     with pytest.raises(ValueError, match="must be a list"):
         normalize_rpc_worker_directory("worker:50052")
+
+
+def test_rpc_worker_gpu_count_defaults_and_validates() -> None:
+    """gpu_count defaults to one and must be a positive integer for GPU vendors."""
+    from app.services.serving import normalize_rpc_worker_directory
+
+    base = {"endpoint": "worker:50052", "vendor": "amd", "backend": "hip"}
+    assert normalize_rpc_worker_directory([base])[0]["gpu_count"] == 1
+    entry = normalize_rpc_worker_directory([{**base, "gpu_count": 2}])[0]
+    assert entry["gpu_count"] == 2
+    invalid = [
+        ({"gpu_count": 0}, "at least 1"),
+        ({"gpu_count": "2"}, "must be an integer"),
+        ({"gpu_count": True}, "must be an integer"),
+        ({"vendor": "cpu", "backend": "cpu", "gpu_count": 2}, "only valid for GPU vendors"),
+    ]
+    for fields, expected in invalid:
+        with pytest.raises(ValueError, match=expected):
+            normalize_rpc_worker_directory([{**base, **fields}])
 
 
 def test_rpc_worker_profile_metadata_is_normalized_and_validated() -> None:
@@ -1563,6 +1583,7 @@ def test_rpc_worker_deployment_bindings_are_normalized_and_validated() -> None:
         "vendor": "amd",
         "backend": "hip",
         "device_group": "rpc-a.llm-serving.svc:50052",
+        "gpu_count": 1,
         "deployment_namespace": "llm-serving",
         "deployment_name": "rpc-a",
         "service": "rpc-a",

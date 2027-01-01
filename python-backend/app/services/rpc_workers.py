@@ -136,6 +136,7 @@ class RpcWorkerLeaseService:
                 vendor=identity["vendor"],
                 backend=identity["backend"],
                 device_group=identity["device_group"],
+                gpu_count=binding.get("gpu_count", 1),
                 owner_task_id=task_id,
                 tenant_id=tenant_id,
                 model_id=model_id,

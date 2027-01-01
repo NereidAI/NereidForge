@@ -7,7 +7,10 @@ The API, worker, manifest builder, and deployment-status serializer share this
 contract so a runtime label cannot acquire different behavior at each layer.
 RPC endpoints are limited to literal ``host:port`` values. An optional directory
 entry may bind an endpoint to an existing Deployment; NF then scales that object
-under an exclusive lease but never creates or modifies its Pod template.
+under an exclusive lease. NF does not create Deployments, but it does set the
+bound Deployment's container resource limit to the entry's gpu_count (one by
+default) before the zero-to-one scale, so the scaled Worker allocates the
+configured number of GPU devices.
 Unbound entries retain the legacy external-Worker behavior. Directory data is
 administrator configuration, not live health evidence.
 """
@@ -684,17 +687,38 @@ def normalize_rpc_device_group(value: object, endpoint: str) -> str:
     return group
 
 
-def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
+def _normalize_gpu_count(value: object, endpoint: str, vendor: RpcWorkerVendor) -> int:
+    """Normalize the administrator-declared GPU device count for one Worker.
+
+    An absent value defaults to one so legacy directory entries keep their
+    historical behavior. A present value must be an integer of at least one,
+    and only a GPU vendor may request more than one because only a GPU
+    vendor has a container extended resource to allocate.
+    """
+    if value is None:
+        return 1
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"RPC Worker {endpoint} gpu_count must be an integer")
+    if value < 1:
+        raise ValueError(f"RPC Worker {endpoint} gpu_count must be at least 1")
+    if vendor == "cpu" and value != 1:
+        raise ValueError(
+            f"RPC Worker {endpoint} gpu_count is only valid for GPU vendors"
+        )
+    return value
+
+
+def normalize_rpc_worker_directory(values: object) -> list[dict[str, Any]]:
     """Validate RPC suggestions and optional existing-Deployment bindings.
 
-    Each entry contains an RPC endpoint, optional descriptive label/node, and
-    either no Kubernetes binding or both ``deployment_namespace`` and
-    ``deployment_name``. ``service`` defaults to the Deployment name and names
-    the pre-existing Service used for ready-endpoint verification. Every entry
-    must also declare a ``vendor`` and a ``backend`` that form a legal pairing
-    (see ``RPC_BACKEND_BY_VENDOR``); both are required, never defaulted.
-    Endpoints and Deployment bindings are unique. No network probe or topology
-    discovery is performed here.
+    Each entry contains an RPC endpoint, optional descriptive label/node,
+    gpu_count (default one), and either no Kubernetes binding or both
+    ``deployment_namespace`` and ``deployment_name``. ``service`` defaults to
+    the Deployment name and names the pre-existing Service used for
+    ready-endpoint verification. Every entry must also declare a ``vendor``
+    and a ``backend`` that form a legal pairing (see ``RPC_BACKEND_BY_VENDOR``);
+    both are required, never defaulted. Endpoints and Deployment bindings are
+    unique. No network probe or topology discovery is performed here.
     """
     if values is None:
         return []
@@ -705,7 +729,7 @@ def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
             f"model_rpc_workers cannot contain more than {RPC_WORKER_DIRECTORY_LIMIT} entries"
         )
 
-    workers: list[dict[str, str]] = []
+    workers: list[dict[str, Any]] = []
     seen: set[str] = set()
     seen_deployments: set[tuple[str, str]] = set()
     for index, raw in enumerate(values):
@@ -730,6 +754,7 @@ def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
         # validated here so an impossible combination can never reach the
         # directory, drift checks, or the deploy selector.
         validate_rpc_vendor_backend(vendor, backend)
+        gpu_count = _normalize_gpu_count(raw.get("gpu_count"), endpoint, vendor)
         device_group = normalize_rpc_device_group(raw.get("device_group"), endpoint)
         deployment_namespace = normalize_k8s_label(
             raw.get("deployment_namespace"), field_name="deployment_namespace",
@@ -768,6 +793,7 @@ def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
             "vendor": vendor,
             "backend": backend,
             "device_group": device_group,
+            "gpu_count": gpu_count,
         }
         if deployment_name:
             entry.update({
@@ -779,7 +805,7 @@ def normalize_rpc_worker_directory(values: object) -> list[dict[str, str]]:
     return workers
 
 
-def managed_rpc_workers(values: object) -> dict[str, dict[str, str]]:
+def managed_rpc_workers(values: object) -> dict[str, dict[str, Any]]:
     """Return normalized directory entries that NF may scale, keyed by endpoint."""
     return {
         entry["endpoint"]: entry

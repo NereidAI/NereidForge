@@ -7,7 +7,9 @@
  * The API runtime labels in this module are not Kubernetes ServingRuntime
  * object names. llama.cpp RPC Workers may be administrator-bound existing
  * Deployments (NF leases and scales them) or externally managed endpoints;
- * NF validates host:port coordinates and never creates Worker Pod templates.
+ * NF validates host:port coordinates; it never creates Worker Pod templates,
+ * but for a bound Worker it may set the bound Deployment's container resource
+ * limit to the entry's gpu_count (one by default) when it scales up.
  */
 
 /** ServingMode selects the resource controls required by each artifact family. */
@@ -402,6 +404,8 @@ export interface RpcWorkerLike {
   backend?: RpcWorkerBackend | string;
   /** Stable group linking alternative profiles on the same physical GPU. */
   device_group?: string;
+  /** Administrator-declared GPU device count; the bound Worker container is scaled to it on scale-up. */
+  gpu_count?: number;
   /** True when any active lease shares this entry's physical device group. */
   device_group_in_use?: boolean;
   /** Endpoint owning a conflicting device-group lease; empty for self/group-free. */

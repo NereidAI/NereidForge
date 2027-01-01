@@ -248,8 +248,10 @@ config:
   serving:
     namespace: "nereidforge"
     # Namespaces containing existing administrator-owned RPC Deployments that
-    # model_rpc_workers may bind by endpoint. NF gets Deployment read plus scale
-    # update and Pod/Endpoint read in each namespace; it cannot edit Pod templates.
+    # model_rpc_workers may bind by endpoint. NF gets Deployment read plus
+    # scale and object update, plus Pod/Endpoint read in each namespace; the
+    # only object edit it may perform is setting the container resource
+    # limit to the entry's gpu_count when a bound Worker scales up.
     # Example: ["llm-serving"]. Tenant predictor namespaces still need the
     # read-only ISVC/Pod Role/Binding supplied by their profile provisioning.
     rpc_worker_namespaces: []
