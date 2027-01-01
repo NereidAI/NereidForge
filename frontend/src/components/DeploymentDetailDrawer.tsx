@@ -92,6 +92,22 @@ const DeploymentDetailDrawer: React.FC<DeploymentDetailDrawerProps> = ({ service
     >
       {service && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
+          {/* Rollout failure first: this is the reason someone opened the
+              drawer, and the list's status column only carries it as a tooltip
+              since the dedicated error column was folded into here. */}
+          {service.error && (
+            <Alert
+              type="error"
+              showIcon
+              message={t('pages.deployments.error')}
+              description={
+                <Typography.Paragraph style={{ whiteSpace: 'pre-wrap', fontSize: 12, margin: 0 }}>
+                  {service.error}
+                </Typography.Paragraph>
+              }
+            />
+          )}
+
           {/* Identity: which object this deployment is and where it landed. */}
           <section>
             <Typography.Title level={5} style={{ marginBottom: 8 }}>{t('pages.deployments.detailIdentity')}</Typography.Title>
@@ -142,6 +158,15 @@ const DeploymentDetailDrawer: React.FC<DeploymentDetailDrawerProps> = ({ service
               items={[
                 { key: 'format', label: t('pages.models.artifactFormat'), children: value(snapshot?.artifact_format) },
                 { key: 'primary', label: t('pages.models.primaryFile'), children: value(snapshot?.primary_file) },
+                {
+                  key: 'image',
+                  label: t('pages.deployments.image'),
+                  children: (
+                    <Typography.Text style={{ wordBreak: 'break-all', fontSize: 12 }}>
+                      {value(snapshot?.runtime_image || service.image)}
+                    </Typography.Text>
+                  ),
+                },
                 {
                   key: 'uri',
                   label: t('pages.deployments.modelUri'),
