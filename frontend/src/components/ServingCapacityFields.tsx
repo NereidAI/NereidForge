@@ -224,8 +224,13 @@ const ServingCapacityFields: React.FC<ServingCapacityFieldsProps> = ({
   // a non-empty generated key means enabled. Enabling always mints a fresh
   // strong key in the browser; disabling clears the nested field so a stale
   // secret can never be submitted with an otherwise unauthenticated deploy.
+  // preserve:true reads the complete store rather than only mounted fields.
+  // The named api_key field is itself conditionally mounted only after this
+  // value becomes truthy, so the default registered-fields snapshot would
+  // hide the key just written by the Switch and prevent the field mounting.
   const llamaApiKey = Form.useWatch(
-    ['llama_cpp_options', 'api_key'], form,
+    ['llama_cpp_options', 'api_key'],
+    { form, preserve: true },
   ) as string | undefined;
   const llamaApiKeyEnabled = typeof llamaApiKey === 'string' && llamaApiKey.length > 0;
   const setLlamaApiKeyEnabled = (enabled: boolean) => {
