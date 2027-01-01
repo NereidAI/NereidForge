@@ -463,6 +463,13 @@ export const modelApi = {
     rpc_worker_nodes?: string[];
     domain?: string;
     model_uri?: string;
+    /**
+     * Which primary artifact of the version to serve. A version may list several
+     * (one model directory holding several quantizations), so this narrows the
+     * recorded primary rather than replacing the bundle. Omit it to keep the
+     * version's recorded primary.
+     */
+    primary_file?: string;
   }) => {
     // Optional controls are omitted rather than serialized as null/undefined so
     // runtime-specific exclusions (for example TP on llama.cpp RPC) stay absent
@@ -492,6 +499,9 @@ export const modelApi = {
         : {}),
       ...(opts?.domain ? { domain: opts.domain } : {}),
       ...(opts?.model_uri ? { model_uri: opts.model_uri } : {}),
+      // Optional so an unchosen deploy stays byte-for-byte the request it has
+      // always been, instead of sending an explicit null.
+      ...(opts?.primary_file ? { primary_file: opts.primary_file } : {}),
     };
     return apiClient.post<DeployResponse>(
       `/models/${modelId}/versions/${version}/deploy`,

@@ -33,6 +33,7 @@ import { useServerTable } from '@hooks/useServerTable';
 import { useDebounce } from '@hooks/useDebounce';
 import TryModelModal from '../components/TryModelModal';
 import EdgePackageModal from '../components/EdgePackageModal';
+import DeployPrimaryFileField from '../components/DeployPrimaryFileField';
 import ServingCapacityFields, { showDeployWarnings } from '@components/ServingCapacityFields';
 import EndpointLinks from '@components/EndpointLinks';
 import { apiErrorMessage, primaryCandidatesFromError } from '../utils/apiErrors';
@@ -201,6 +202,12 @@ const Models: React.FC = () => {
   const selectedArtifactDescriptor = artifactCatalog?.formats.find(
     format => format.id === uploadArtifactFormat,
   );
+  // Primary-artifact rule for the version being deployed. The catalog is the
+  // single source of the backend's primary contract, so the dialog offers the
+  // same candidates the deploy route will accept instead of re-deriving them.
+  const deployFormatDescriptor = artifactCatalog?.formats.find(
+    format => format.id === deployVersion?.metadata?.artifact_format,
+  ) ?? null;
   // Offer only exact root primary names and primary suffixes recognized by the
   // backend; free-form entry remains available when an ambiguous preview fails.
   const selectedPrimaryFormats = uploadArtifactFormat && uploadArtifactFormat !== 'auto'
@@ -738,6 +745,9 @@ const Models: React.FC = () => {
         runtime_type: values.runtime_type,
         ...buildServingDeployOptions(values, deployMode),
         domain: values.domain || undefined,
+        // Absent when the version offered no choice: the backend then keeps the
+        // primary recorded at import, which is the pre-existing behavior.
+        ...(values.primary_file ? { primary_file: String(values.primary_file).trim() } : {}),
       });
       // Async: the request only enqueues the conversion + rollout task.
       message.success(t('pages.models.deployStarted'));
@@ -1757,6 +1767,16 @@ const Models: React.FC = () => {
           layout="vertical"
           preserve={false}
         >
+          {/* One version may hold several primary artifacts (several quantizations
+              of one model directory); this renders the choice only when there is
+              one to make, and the backend keeps the recorded primary otherwise. */}
+          {deployTarget && (
+            <DeployPrimaryFileField
+              modelId={deployTarget.modelId}
+              version={deployTarget.version}
+              formatDescriptor={deployFormatDescriptor}
+            />
+          )}
           {(() => {
             const dv = deployTarget ? versions.find(x => x.version === deployTarget.version) : undefined;
             const isIR = dv?.metadata?.artifact_format === 'openvino-ir'

@@ -37,6 +37,9 @@ from app.services.model_format import (
     FORMAT_TENSORRT_PLAN,
     artifact_capability_permitted,
     artifact_format_catalog,
+    artifact_format_definition,
+    artifact_format_for_primary,
+    normalize_artifact_relative_path,
     serving_format,
 )
 from app.services.model_upload import (
@@ -815,6 +818,22 @@ class DeployRequest(BaseModel):
     )
     # Optional: override the model URI (e.g., for deploying a specific artifact URI directly)
     model_uri: Optional[str] = None
+    primary_file: Optional[str] = Field(
+        default=None,
+        max_length=4096,
+        description=(
+            "Which primary artifact of this version the deployment serves. One "
+            "version may list several primaries — a single model directory "
+            "commonly holds every GGUF quantization — while the version row "
+            "records only the one chosen at import, so omitting this field "
+            "keeps that recorded primary. A supplied value must already appear "
+            "in the version's own file listing and must be a primary for the "
+            "version's artifact format, which keeps a request from pointing "
+            "serving at an object the operator never registered (a "
+            "tokenizer's config.json, a stray .txt, or a path outside the "
+            "bundle)."
+        ),
+    )
 
 
 class VersionUndeployResponse(BaseModel):
@@ -2184,6 +2203,109 @@ async def gguf_spec_hint(
     }
 
 
+def _primary_artifact_acceptance(definition: Optional[dict]) -> str:
+    """_primary_artifact_acceptance renders one format's primary-artifact contract.
+
+    A rejected choice must say what *is* accepted instead of merely that it was
+    wrong. ``primary_names`` are exact bundle-relative paths, ``primary_extensions``
+    are suffixes, and a format with neither has no single-file primary contract.
+    """
+    if definition is None:
+        return "no recognized model artifact"
+    accepted = [
+        f"*{extension}"
+        for extension in definition.get("primary_extensions", ())
+    ] + list(definition.get("primary_names", ()))
+    return ", ".join(accepted) if accepted else "a model directory"
+
+
+def _resolve_deploy_primary_file(
+    requested: Optional[str],
+    recorded: str,
+    declared_format: str,
+    svc: Services,
+    tenant: str,
+    model_id: str,
+    version: str,
+) -> str:
+    """_resolve_deploy_primary_file picks the primary artifact one deployment serves.
+
+    A version can hold several primary artifacts — one model directory commonly
+    carries every GGUF quantization — while the version row records only the one
+    chosen at import, so switching quantization used to mean re-importing the
+    whole model. An explicit request therefore overrides that record, bounded so
+    it stays an operator's choice rather than a path injection: the candidate must
+    already appear in the version's own live listing, and it must still be a
+    primary for the version's artifact format, so a tokenizer's ``config.json``
+    or a stray ``.txt`` can never become the served model.
+
+    Args:
+        requested: the request's ``primary_file``; None or empty keeps ``recorded``.
+        recorded: the primary the version row already records (may be empty).
+        declared_format: the version's ``artifact_format``. Empty means a legacy
+            row without format metadata, where any recognized primary is accepted
+            instead of a specific one.
+        svc: resolved services; only ``svc.model`` is touched.
+        tenant: tenant id owning the model.
+        model_id: stable PostgreSQL model id.
+        version: version label being deployed.
+
+    Returns:
+        The bundle-relative path serving loads, or ``""`` when the version records
+        no primary at all — the worker then resolves the bundle root or the URI's
+        own file name, exactly as before.
+
+    Raises:
+        HTTPException: 404 when the version disappeared mid-request; 400 when the
+            requested path is unsafe, absent from the version's listing, or not a
+            primary for ``declared_format``.
+    """
+    if requested is None or not str(requested).strip():
+        # No choice was made, so the version row remains the single source and
+        # this request behaves exactly as it did before the field existed.
+        return recorded
+
+    try:
+        wanted = normalize_artifact_relative_path(requested)
+    except ValueError:
+        raise error(
+            400,
+            "primary_file must be a relative artifact path inside the version "
+            "(no absolute path, parent traversal, or backslashes)",
+        ) from None
+
+    listed = svc.model.list_version_files(tenant, model_id, version)
+    if listed is None:
+        # get_version succeeded above, so a missing listing means the version was
+        # deleted concurrently; report it as gone rather than as a bad path.
+        raise not_found()
+    if wanted not in {str(item.get("name", "")) for item in listed}:
+        raise error(
+            400,
+            f"primary_file '{wanted}' is not part of version '{version}'",
+        )
+
+    definition = artifact_format_for_primary(wanted)
+    expected = artifact_format_definition(declared_format)
+    if expected is None:
+        # Legacy rows carry no format metadata, so the only defensible rule left
+        # is "recognized as a model artifact at all".
+        if definition is None:
+            raise error(
+                400,
+                f"primary_file '{wanted}' is not a primary artifact of version "
+                f"'{version}'; no artifact format recognizes it as a model",
+            )
+    elif definition is None or definition["id"] != expected["id"]:
+        raise error(
+            400,
+            f"primary_file '{wanted}' is not a primary artifact of version "
+            f"'{version}'; {expected['label']} accepts "
+            f"{_primary_artifact_acceptance(expected)}",
+        )
+    return wanted
+
+
 @router.post(
     "/models/{model_name}/versions/{version}/deploy",
     response_model=DeployResponse,
@@ -2212,6 +2334,12 @@ async def deploy_model_version(
     reserved before commit and rejected while busy or while an old predictor
     may still consume them; their scale-down is reconciled after the consumer
     is confirmed absent.
+
+    A version may list several primary artifacts, and ``primary_file`` selects
+    which one is served. Omitting it keeps the primary the version recorded at
+    import; a supplied value must be one of the files that version already lists
+    and must be a primary for its artifact format, so it can only narrow the
+    choice within the version rather than redirect serving anywhere.
     """
     import logging
     from app.clients.k8s import (
@@ -2254,7 +2382,18 @@ async def deploy_model_version(
         )
 
     declared_format = str(md.get("artifact_format", "") or "")
-    primary_file = str(md.get("primary_file", "") or "")
+    # Resolve the served primary before anything else reads it: runtime binding,
+    # the queued task params, the persisted deploy snapshot, and (for NFS) the
+    # worker's file resolution all key off this one value.
+    primary_file = _resolve_deploy_primary_file(
+        req.primary_file,
+        str(md.get("primary_file", "") or ""),
+        declared_format,
+        svc,
+        tenant,
+        m["id"],
+        version,
+    )
     nfs_bundle_uri = str(md.get("bundle_uri", "") or "")
     if nfs_bundle_uri.startswith("nfs://"):
         # Direct NFS versions always deploy from their registered model root;

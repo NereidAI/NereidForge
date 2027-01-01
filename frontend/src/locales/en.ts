@@ -790,6 +790,11 @@ const en = {
       artifactFile: 'File',
       artifactFormat: 'Format',
       artifactSize: 'Size',
+      // Primary-artifact choice in the deploy dialog: a version may hold several
+      // quantizations, so the operator picks which one is served.
+      primaryArtifact: 'Primary artifact',
+      primaryArtifactHint: 'Which file of this version the predictor loads. Only artifacts recognized as a primary for the version\'s format are offered; leave it alone when only one exists.',
+      primaryArtifactRequired: 'Select the primary artifact to serve',
       createdAt: 'Created At',
       createdBy: 'Created By',
       deployToKfp: 'Deploy to KServe',

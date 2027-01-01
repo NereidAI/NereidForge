@@ -1518,6 +1518,9 @@ paths:
         Enqueues asynchronous conversion and KServe rollout. Newly uploaded versions
         whose artifact_capabilities omit deploy are rejected before task creation.
         Legacy versions without that metadata retain their existing behavior.
+        A version may hold several primary artifacts, and primary_file selects
+        which one is served; omitting it keeps the primary recorded at import, so
+        switching quantization is a request field rather than a re-import.
         HuggingFace bundles deploy only through the NVIDIA-oriented vLLM path;
         AMD, Intel, and CPU HuggingFace serving are rejected as unvalidated.
         GGUF bundles deploy through llama.cpp RPC: the main predictor is CPU-only,
@@ -1586,8 +1589,10 @@ paths:
             vllm_options sent for a non-HuggingFace runtime),
             invalid node/nodes/colocate_predictor/rpc_worker_nodes placement,
             invalid rpc_selection, selected RPC mode with unmanaged/disabled/
-            node-less/duplicate-node Workers, or automatic RPC selection with no
-            matching enabled NF-managed Worker binding
+            node-less/duplicate-node Workers, automatic RPC selection with no
+            matching enabled NF-managed Worker binding, or a primary_file that is
+            not a safe bundle-relative path, not listed by the version, or not a
+            primary for the version's artifact format
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ModelUploadError' }
@@ -2718,6 +2723,9 @@ components:
         Other runtimes retain gpu_count=1, reject node/nodes for CPU placement,
         tensor_parallel_size/max_model_len/llama_cpp_options/rpc_servers, and
         use CPU/memory defaults 1 and 2Gi.
+        primary_file narrows which of a version's primary artifacts is served
+        (several quantizations of one model directory, for example); omitting it
+        keeps the primary recorded at import.
       properties:
         target: { type: string, default: cpu, description: Deployment flavor; not the accelerator vendor }
         runtime: { type: string, description: Alias for runtime_type }
@@ -2855,6 +2863,23 @@ components:
           description: >-
             Legacy single-artifact override; ignored for HuggingFace and GGUF
             bundles, whose metadata.bundle_uri and primary_file are authoritative.
+        primary_file:
+          type: string
+          maxLength: 4096
+          description: >-
+            Which primary artifact of the version the deployment serves. A
+            version may list several primaries — one model directory commonly
+            holds every GGUF quantization — while the version row records only
+            the one chosen at import, so omitting this field keeps that recorded
+            primary and reproduces pre-feature behavior exactly. A supplied
+            value must be a bundle-relative path that already appears in the
+            version's file listing (GET .../versions/{version}/files) and must
+            be a primary for the version's artifact format, so a request can
+            only narrow the choice within the version: absolute paths, parent
+            traversal, and backslashes are rejected, as is a listed file that is
+            not a model primary such as a converter config.json or README.md.
+            The bundle root itself is never redirected by this field.
+          example: q8/model-q8_0.gguf
 
     DeployModelVersionResponse:
       type: object
