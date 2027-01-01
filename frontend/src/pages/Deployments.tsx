@@ -3,7 +3,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { Card, Table, Tag, Button, Space, message, Popconfirm, Modal, Form, Select, Input, Alert } from 'antd';
-import { ReloadOutlined, StopOutlined, PlusOutlined, CloudServerOutlined, InfoCircleOutlined } from '@ant-design/icons';
+import { ReloadOutlined, StopOutlined, PlusOutlined, CloudServerOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { modelApi, settingsApi } from '@api/endpoints';
 import type { ComputeResource, RpcWorkerDirectoryEntry } from '@api/endpoints';
@@ -15,7 +15,6 @@ import EndpointLinks from '@components/EndpointLinks';
 import DeploymentDetailDrawer from '@components/DeploymentDetailDrawer';
 import type { DeployedService, Model, ModelVersion, ServingRuntime } from '@nftypes/api';
 import { apiErrorMessage } from '../utils/apiErrors';
-import { formatDateTime } from '../utils/format';
 import {
   VLLM_GPU_VENDORS,
   buildServingDeployOptions,
@@ -37,7 +36,6 @@ const Deployments: React.FC = () => {
   const [undeployingName, setUndeployingName] = useState<string | null>(null);
   const [computeResources, setComputeResources] = useState<ComputeResource[]>([]);
   const [rpcWorkers, setRpcWorkers] = useState<RpcWorkerDirectoryEntry[]>([]);
-  const [errorDetail, setErrorDetail] = useState<DeployedService | null>(null);
   // Keep only the name so the drawer always describes the freshest row: the
   // list refreshes every 10s while any service is busy, and a captured row
   // object would silently go stale underneath an open drawer.
@@ -223,11 +221,20 @@ const Deployments: React.FC = () => {
     }
   };
 
+  // The table is a scanning surface, not a detail surface: a row click opens
+  // the drawer, which already carries every column this list used to show
+  // (namespace, runtime, node, age) plus the deployment-time parameters.
+  // Everything here is either how the service looks or what you can do to it.
+  //
+  // The name column gets a FIXED width deliberately. Under
+  // scroll={{x:'max-content'}} an `ellipsis` column with no width grows to its
+  // content instead of truncating, and a 36-character service name alone
+  // pushed the table past ~1700px — that was the whole width complaint.
   const columns = [
     {
       title: t('pages.deployments.status'),
       key: 'status',
-      width: 100,
+      width: 92,
       render: (_: unknown, r: DeployedService) => (
         r.state === 'cancelled'
           ? <Tag title={r.error}>{t('pages.models.deployCancelled')}</Tag>
@@ -240,64 +247,35 @@ const Deployments: React.FC = () => {
                 : <Tag color="orange">{t('pages.models.deploying')}</Tag>
       ),
     },
-    { title: t('pages.deployments.service'), dataIndex: 'name', key: 'name', ellipsis: true },
-    { title: t('pages.deployments.namespace'), dataIndex: 'namespace', key: 'namespace', width: 180 },
+    {
+      title: t('pages.deployments.service'),
+      dataIndex: 'name',
+      key: 'name',
+      width: 300,
+      ellipsis: true,
+    },
     {
       title: t('pages.models.endpoint'),
       key: 'endpoint',
+      width: 300,
       render: (_: unknown, r: DeployedService) => (
-        <EndpointLinks
-          openaiBaseUrl={r.openai_base_url}
-          openaiClusterUrl={r.openai_cluster_url}
-          serviceUrl={r.domain ? `http://${r.domain}` : r.url}
-        />
+        // Stop propagation so copying a URL or clicking a link never opens the
+        // row's drawer.
+        <div onClick={(e) => e.stopPropagation()}>
+          <EndpointLinks
+            openaiBaseUrl={r.openai_base_url}
+            openaiClusterUrl={r.openai_cluster_url}
+            serviceUrl={r.domain ? `http://${r.domain}` : r.url}
+          />
+        </div>
       ),
-    },
-    {
-      title: t('pages.deployments.runtime'),
-      dataIndex: 'runtime',
-      key: 'runtime',
-      width: 110,
-      render: (v: string) => v || '-',
-    },
-    {
-      title: t('pages.deployments.node'),
-      dataIndex: 'node',
-      key: 'node',
-      width: 140,
-      render: (v: string) => v || '-',
-    },
-    {
-      title: t('pages.deployments.detail'),
-      key: 'detail',
-      width: 100,
-      render: (_: unknown, r: DeployedService) => (
-        <Button size="small" type="link" icon={<InfoCircleOutlined />} onClick={() => setDetailName(r.name)}>{t('common.view')}</Button>
-      ),
-    },
-    {
-      title: t('pages.deployments.error'),
-      key: 'error',
-      width: 120,
-      render: (_: unknown, r: DeployedService) => (
-        r.error
-          ? <Button size="small" danger type="link" icon={<CloudServerOutlined />} onClick={() => setErrorDetail(r)}>{t('pages.deployments.viewError')}</Button>
-          : <span style={{ color: '#ccc' }}>-</span>
-      ),
-    },
-    {
-      title: t('pages.deployments.createdAt'),
-      dataIndex: 'age',
-      key: 'age',
-      width: 170,
-      render: (v: string) => (v ? formatDateTime(v) : '-'),
     },
     {
       title: t('common.actions'),
       key: 'actions',
-      width: 120,
+      width: 104,
       render: (_: unknown, r: DeployedService) => (
-        <Space>
+        <Space onClick={(e) => e.stopPropagation()}>
           <Popconfirm title={t('pages.models.undeploy')} onConfirm={() => handleUndeploy(r.name, r.namespace)}>
             <Button size="small" danger icon={<StopOutlined />} loading={undeployingName === r.name} disabled={!!undeployingName || r.state === 'terminating'}>{r.state === 'terminating' ? t('pages.models.undeploying') : t('pages.models.undeploy')}</Button>
           </Popconfirm>
@@ -338,30 +316,13 @@ const Deployments: React.FC = () => {
         loading={loading}
         pagination={{ pageSize: 10, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100] }}
         scroll={{ x: 'max-content' }}
+        onRow={(record) => ({
+          // The whole row is the affordance now that the View button is gone,
+          // so it needs to look like one.
+          onClick: () => setDetailName(record.name),
+          style: { cursor: 'pointer' },
+        })}
       />
-
-      <Modal
-        title={`${t('pages.deployments.viewError')} - ${errorDetail?.name || ''}`}
-        open={!!errorDetail}
-        onCancel={() => setErrorDetail(null)}
-        footer={<Button onClick={() => setErrorDetail(null)}>{t('common.close')}</Button>}
-      >
-        {errorDetail && (
-          <div>
-            <p><strong>Namespace:</strong> {errorDetail.namespace}</p>
-            <p><strong>Runtime:</strong> {errorDetail.runtime || '-'}</p>
-            <p><strong>Node:</strong> {errorDetail.node || '-'}</p>
-            <p><strong>Model URI:</strong> <span style={{ wordBreak: 'break-all', fontSize: 12 }}>{errorDetail.model_uri || '-'}</span></p>
-            <p><strong>Image:</strong> <span style={{ wordBreak: 'break-all', fontSize: 12 }}>{errorDetail.image || '-'}</span></p>
-            <Alert
-              type="error"
-              showIcon
-              message={t('pages.deployments.error')}
-              description={<pre style={{ whiteSpace: 'pre-wrap', fontSize: 12, margin: 0 }}>{errorDetail.error || 'Unknown error'}</pre>}
-            />
-          </div>
-        )}
-      </Modal>
 
       <DeploymentDetailDrawer service={detailService} onClose={() => setDetailName(null)} />
 
