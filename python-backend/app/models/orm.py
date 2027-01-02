@@ -228,6 +228,11 @@ class RpcWorkerLease(Base):
         String, nullable=False, default="unknown", server_default=text("'unknown'"),
     )
     device_group: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Administrator-declared GPU device count snapshotted at reservation
+    # time; the bound Worker container is scaled to this count on scale-up.
+    gpu_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1"),
+    )
     owner_task_id: Mapped[str] = mapped_column(String, nullable=False)
     tenant_id: Mapped[str] = mapped_column(String, nullable=False)
     model_id: Mapped[str] = mapped_column(String, nullable=False)

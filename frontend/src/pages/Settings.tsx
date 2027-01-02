@@ -36,6 +36,8 @@ interface RpcWorkerFormValues {
   endpoint: string;
   label?: string;
   node?: string;
+  /** Administrator-declared GPU device count for a bound Worker; one by default. */
+  gpu_count?: number;
   /** '' means the administrator has not chosen a silicon vendor yet. */
   vendor?: RpcWorkerVendor | '';
   /** '' means no userspace stack is chosen yet; it is derived from the vendor. */
@@ -85,6 +87,9 @@ const Settings: React.FC = () => {
               endpoint: String(worker.endpoint || ''),
               label: typeof worker.label === 'string' ? worker.label : '',
               node: typeof worker.node === 'string' ? worker.node : '',
+              gpu_count: typeof worker.gpu_count === 'number'
+                ? worker.gpu_count
+                : 1,
               vendor: normalizeRpcWorkerVendor(worker.vendor),
               backend: normalizeRpcWorkerBackend(worker.backend),
               // The backend normalizes an omitted group to the endpoint as an
@@ -178,6 +183,9 @@ const Settings: React.FC = () => {
       endpoint: worker.endpoint.trim(),
       label: worker.label?.trim() || '',
       node: worker.node?.trim() || '',
+      gpu_count: typeof worker.gpu_count === 'number'
+        ? worker.gpu_count
+        : 1,
       // The vendor selects the backend list, so both tokens are always concrete.
       vendor: normalizeRpcWorkerVendor(worker.vendor),
       backend: normalizeRpcWorkerBackend(worker.backend),
@@ -377,6 +385,13 @@ const Settings: React.FC = () => {
                         <Form.Item name={[field.name, 'node']} label={t('pages.settings.rpcWorkers.node')}>
                           <Input placeholder="amd-9060xt" autoComplete="off" />
                         </Form.Item>
+                        <Form.Item
+                          name={[field.name, 'gpu_count']}
+                          label={t('pages.settings.rpcWorkers.gpuCount')}
+                          extra={t('pages.settings.rpcWorkers.gpuCountHint')}
+                        >
+                          <InputNumber min={1} max={64} style={{ width: '100%' }} />
+                        </Form.Item>
                         <Row gutter={16}>
                           <Col xs={24} sm={12}>
                             <Form.Item
@@ -497,7 +512,7 @@ const Settings: React.FC = () => {
                       </Card>
                     ))}
                     <Button onClick={() => add({
-                      endpoint: '', label: '', node: '',
+                      endpoint: '', label: '', node: '', gpu_count: 1,
                       vendor: '', backend: '', device_group: '',
                       deployment_namespace: '', deployment_name: '', service: '',
                     })}>

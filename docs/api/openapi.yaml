@@ -1540,8 +1540,8 @@ paths:
         node (requires all selected Workers on one host). Directory entries bound to an
         existing Deployment are exclusively leased before task commit, scaled from
         zero to one, and readiness-gated through their pre-existing Service. Unbound
-        endpoints remain externally managed. NF never creates Worker Pod templates
-        or verifies GPU memory/model fit. Managed deployment requires a confirmed
+        endpoints remain externally managed. NF never creates Deployments or
+        verifies GPU memory/model fit. Managed deployment requires a confirmed
         absent prior ISVC and predictor Pods; a busy endpoint or overlapping service
         fails with 409 before task enqueue, and an uncertain absence fails with 503.
         Failed/cancelled/undeployed consumers release their Workers only after the
@@ -2821,8 +2821,8 @@ components:
             one selected Worker may be placed on each node. Any endpoint matching a
             managed directory entry is leased exclusively and may only be acquired
             while its existing Deployment has zero desired replicas. Unbound
-            endpoints remain externally managed. NF never creates Worker Pod
-            templates. The upstream RPC protocol is unauthenticated and unencrypted,
+            endpoints remain externally managed. NF never creates Deployments.
+            The upstream RPC protocol is unauthenticated and unencrypted,
             so use a trusted private network.
           items: { type: string, example: worker-a.lan:50052 }
         rpc_selection:
@@ -3205,7 +3205,9 @@ components:
             list when supplied. Entries are not live discoveries or proof of GPU/model
             capacity. Optional Deployment bindings enable exclusive scale-only
             lifecycle management and require the same namespace in the Helm
-            serving.rpc_worker_namespaces allowlist and RBAC.
+            serving.rpc_worker_namespaces allowlist and RBAC. For a bound Worker
+            the scale-up may set the bound Deployment's container resource limit
+            to the entry's gpu_count.
           items: { $ref: '#/components/schemas/RpcWorkerDirectoryEntry' }
 
     RpcWorkerDirectoryEntry:
@@ -3257,6 +3259,18 @@ components:
             Vulkan and native Profiles for one GPU from running concurrently.
             Defaults to the endpoint when omitted, preserving legacy behavior.
           example: amd-rx9060xt-0
+        gpu_count:
+          type: integer
+          minimum: 1
+          default: 1
+          description: >-
+            Administrator-declared GPU device count for a bound Worker. NF
+            scales the bound Deployment's container resource limit to this
+            count when the Worker scales up; one by default. An integer of
+            at least one; only a GPU vendor may request more than one.
+            The value is snapshotted by the lease, so later directory edits
+            do not change an already leased Worker.
+          example: 1
         deployment_namespace:
           type: string
           maxLength: 63
@@ -3271,7 +3285,9 @@ components:
           default: ''
           description: >-
             Existing Deployment whose replica count NF may scale. NF never creates
-            or modifies its Pod template. Empty means an unmanaged external Worker.
+            the Deployment; it may adjust the container resource limit to the
+            entry's gpu_count (one by default). Empty means an unmanaged
+            external Worker.
           example: rpc-rx9060xt
         service:
           type: string

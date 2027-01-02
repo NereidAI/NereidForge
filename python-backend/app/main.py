@@ -253,6 +253,8 @@ def _ensure_rpc_worker_device_groups(engine) -> None:
     unique index is valid on both PostgreSQL and SQLite. This expand-only
     phase leaves the column nullable so a rolling API update cannot break
     inserts from an old replica; current code always supplies a value.
+    The gpu_count column follows the same expand-only pattern with a
+    constant default of one.
     """
     from sqlalchemy import inspect, text
 
@@ -281,6 +283,12 @@ def _ensure_rpc_worker_device_groups(engine) -> None:
                 "ALTER TABLE rpc_worker_leases ADD COLUMN device_group VARCHAR"
             ))
             log.info("applied lightweight migration: rpc_worker_leases.device_group added")
+        if "gpu_count" not in present:
+            conn.execute(text(
+                "ALTER TABLE rpc_worker_leases "
+                "ADD COLUMN gpu_count INTEGER NOT NULL DEFAULT 1"
+            ))
+            log.info("applied lightweight migration: rpc_worker_leases.gpu_count added")
         conn.execute(text(
             "UPDATE rpc_worker_leases SET device_group = endpoint "
             "WHERE device_group IS NULL OR device_group = ''"

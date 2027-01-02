@@ -976,6 +976,38 @@ def test_selected_mode_leases_every_worker_with_its_declared_backend(
         assert lease.backend == backend
 
 
+def test_selected_mode_leases_directory_gpu_count_snapshot(db, monkeypatch) -> None:
+    """A directory entry's gpu_count is snapshotted into the lease."""
+    monkeypatch.setattr(
+        "app.core.config.config.serving.rpc_worker_namespaces", ["llm-serving"],
+    )
+    _patch_presence(monkeypatch, False)
+    entry = {
+        "endpoint": _ENDPOINT,
+        **_BINDING,
+        "node": "amd-9060xt",
+        "gpu_count": 2,
+    }
+    svc = _deploy_service_ok(db, [entry])
+    request = DeployRequest(
+        runtime_type="kserve-llama-cpp-rpc",
+        gpu="cpu",
+        rpc_selection="selected",
+        rpc_servers=[_ENDPOINT],
+    )
+    response = asyncio.run(
+        deploy_model_version(
+            "demo", "v1", request, SimpleNamespace(headers={}), svc,
+            tenant_scope="default",
+        ),
+    )
+    task = db.get(AsyncTask, response["task_id"])
+    assert task is not None
+    lease = db.get(RpcWorkerLease, _ENDPOINT)
+    assert lease is not None
+    assert lease.gpu_count == 2
+
+
 def test_selected_mode_leases_multiple_managed_workers_on_distinct_nodes(
     db, monkeypatch,
 ) -> None:
@@ -1672,6 +1704,112 @@ def test_successful_scale_marks_ownership_after_kubernetes_accepts_it() -> None:
     client.wait_for_ready(_cluster_lease(), timeout=1, interval=0)
 
     assert calls == ["scale:1"]
+
+
+def test_scale_up_applies_lease_gpu_count_to_deployment_container_limit() -> None:
+    """A lease with gpu_count > 1 patches the stopped Deployment's container limit."""
+    calls: list[str] = []
+    container: SimpleNamespace = SimpleNamespace(
+        resources=SimpleNamespace(limits={"amd.com/gpu": "1"}),
+    )
+
+    class _Apps:
+        @staticmethod
+        def read_namespaced_deployment_scale(*_args, **kwargs):
+            """Return zero desired replicas before the scale write."""
+            return SimpleNamespace(spec=SimpleNamespace(replicas=0))
+
+        @staticmethod
+        def read_namespaced_deployment(*_args, **kwargs):
+            """Return one stopped Deployment with a one-device AMD container limit."""
+            return SimpleNamespace(
+                metadata=SimpleNamespace(namespace="llm-serving", name="rpc-a"),
+                status=SimpleNamespace(
+                    replicas=0, ready_replicas=0, observed_generation=1,
+                ),
+                spec=SimpleNamespace(template=SimpleNamespace(
+                    spec=SimpleNamespace(containers=[container]),
+                )),
+            )
+
+        @staticmethod
+        def replace_namespaced_deployment(*_args, **kwargs):
+            """Record the container limit update."""
+            calls.append("deploy-replace")
+
+        @staticmethod
+        def replace_namespaced_deployment_scale(_name, _namespace, *, body, **kwargs):
+            """Record the accepted scale write."""
+            calls.append(f"scale:{body.spec.replicas}")
+
+    lease = SimpleNamespace(
+        endpoint=_ENDPOINT,
+        deployment_namespace="llm-serving",
+        deployment_name="rpc-a",
+        service_name="rpc-a",
+        vendor="amd",
+        backend="unknown",
+        device_group="amd-9060xt",
+        gpu_count=2,
+    )
+    client = _cluster_client(_Apps())
+    client.scale_up(lease)
+
+    assert calls == ["deploy-replace", "scale:1"]
+    assert container.resources.limits["amd.com/gpu"] == "2"
+
+
+def test_scale_up_aligns_container_limit_down_to_one() -> None:
+    """A container limit above the lease's gpu_count is lowered on scale-up."""
+    calls: list[str] = []
+    container: SimpleNamespace = SimpleNamespace(
+        resources=SimpleNamespace(limits={"amd.com/gpu": "2"}),
+    )
+
+    class _Apps:
+        @staticmethod
+        def read_namespaced_deployment_scale(*_args, **kwargs):
+            """Return zero desired replicas before the scale write."""
+            return SimpleNamespace(spec=SimpleNamespace(replicas=0))
+
+        @staticmethod
+        def read_namespaced_deployment(*_args, **kwargs):
+            """Return one stopped Deployment with a two-device AMD container limit."""
+            return SimpleNamespace(
+                metadata=SimpleNamespace(namespace="llm-serving", name="rpc-a"),
+                status=SimpleNamespace(
+                    replicas=0, ready_replicas=0, observed_generation=1,
+                ),
+                spec=SimpleNamespace(template=SimpleNamespace(
+                    spec=SimpleNamespace(containers=[container]),
+                )),
+            )
+
+        @staticmethod
+        def replace_namespaced_deployment(*_args, **kwargs):
+            """Record the container limit update."""
+            calls.append("deploy-replace")
+
+        @staticmethod
+        def replace_namespaced_deployment_scale(_name, _namespace, *, body, **kwargs):
+            """Record the accepted scale write."""
+            calls.append(f"scale:{body.spec.replicas}")
+
+    lease = SimpleNamespace(
+        endpoint=_ENDPOINT,
+        deployment_namespace="llm-serving",
+        deployment_name="rpc-a",
+        service_name="rpc-a",
+        vendor="amd",
+        backend="unknown",
+        device_group="amd-9060xt",
+        gpu_count=1,
+    )
+    client = _cluster_client(_Apps())
+    client.scale_up(lease)
+
+    assert calls == ["deploy-replace", "scale:1"]
+    assert container.resources.limits["amd.com/gpu"] == "1"
 
 
 def test_scale_up_rejects_live_backend_drift() -> None:

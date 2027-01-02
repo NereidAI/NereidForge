@@ -3,12 +3,15 @@
 
 """Scale-only Kubernetes client for administrator-managed RPC Deployments.
 
-NF never creates or patches Worker Pod templates. The privileged/hostNetwork
+NF never creates Worker Deployments. The privileged/hostNetwork
 definition remains owned by cluster operators; this client changes replicas
 through the Deployment scale subresource and reads the pre-existing Service
 Endpoints. Optimistic resource versions prevent a delayed scale write from
 overwriting a newer owner. A ready Endpoints subset proves only TCP endpoint
 readiness, not GPU health, protocol compatibility, VRAM capacity, or model fit.
+The only object edit this client performs is setting the bound Deployment's
+container resource limit to the lease's snapshotted gpu_count, applied before
+the zero-to-one scale so the new replica allocates that count.
 """
 from __future__ import annotations
 
@@ -25,6 +28,20 @@ from app.services.rpc_workers import RpcWorkerLease
 
 _K8S_REQUEST_TIMEOUT_SECONDS = 30
 _RPC_BACKEND_MARKERS = ("vulkan", "cuda", "hip", "sycl", "cpu")
+# Container extended resource names keyed by vendor; CPU has none.
+_VENDOR_GPU_RESOURCE_NAMES = {
+    "nvidia": "nvidia.com/gpu",
+    "amd": "amd.com/gpu",
+    "intel": "gpu.intel.com/xe",
+}
+
+
+def vendor_gpu_resource_name(vendor: str) -> str | None:
+    """Return the container extended resource name for a vendor, if any.
+
+    CPU has no GPU extended resource, so it returns None.
+    """
+    return _VENDOR_GPU_RESOURCE_NAMES.get(str(vendor).strip().lower())
 
 
 def deployment_profile_backend(deployment: Any) -> tuple[str, str]:
@@ -145,6 +162,10 @@ class RpcWorkerClient:
         self._verify_profile_backend(lease, deployment)
         if cancel_check is not None:
             cancel_check()
+        if self._apply_gpu_count(lease, deployment):
+            # The container limit patch changed the Deployment, so re-read
+            # the scale for a fresh resource version before the replica write.
+            scale = self._read_scale(namespace, name)
         scale.spec.replicas = 1
         self._replace_scale(namespace, name, scale)
 
@@ -301,11 +322,11 @@ class RpcWorkerClient:
     def _verify_profile_backend(self, lease: RpcWorkerLease, deployment: Any) -> None:
         """Fail closed when the live Worker template is not the leased backend.
 
-        NF never patches the template, so a manual flavor switch on the same
-        Deployment must not be silently adopted under a user's explicit backend
-        choice. The Deployment label and public image coordinate are both
-        checked. Legacy leases with backend ``unknown`` retain scale-only
-        behavior.
+        NF never patches the template flavor, so a manual flavor switch on the
+        same Deployment must not be silently adopted under a user's explicit
+        backend choice. The Deployment label and public image coordinate are
+        both checked. Legacy leases with backend ``unknown`` retain
+        scale-only behavior.
         """
         expected = str(getattr(lease, "backend", "") or "unknown").strip().lower()
         reason = profile_backend_drift_reason(expected, deployment)
@@ -316,6 +337,58 @@ class RpcWorkerClient:
             f"{lease.deployment_name}: {reason}; refusing to scale an unexpected "
             "Worker profile"
         )
+
+    def _apply_gpu_count(self, lease: RpcWorkerLease, deployment: Any) -> bool:
+        """Align the bound Deployment container limit with lease.gpu_count.
+
+        The bound Deployment is stopped and operator-owned; NF may patch its
+        container resource limit because the lease snapshots the directory's
+        gpu_count. The limit is aligned whenever the container declares the
+        vendor's GPU extended resource and the current value differs from the
+        target, or when the target exceeds one and no limit is declared yet.
+        A container without resource requirements has no limit to align.
+        Returns True when the Deployment was modified, so the caller re-reads
+        the scale for a fresh resource version.
+        """
+        gpu_count = int(getattr(lease, "gpu_count", None) or 1)
+        vendor = str(getattr(lease, "vendor", "") or "").strip().lower()
+        resource_name = vendor_gpu_resource_name(vendor)
+        if resource_name is None:
+            return False
+        metadata = getattr(deployment, "metadata", None)
+        namespace = str(getattr(metadata, "namespace", "") or "")
+        name = str(getattr(metadata, "name", "") or "")
+        spec = getattr(deployment, "spec", None)
+        template = getattr(spec, "template", None)
+        pod_spec = getattr(template, "spec", None)
+        containers = getattr(pod_spec, "containers", None) or []
+        if not containers:
+            return False
+        container = containers[0]
+        resources = getattr(container, "resources", None)
+        if resources is None:
+            return False
+        limits = getattr(resources, "limits", None)
+        if limits is None:
+            limits = {}
+            resources.limits = limits
+        current = limits.get(resource_name)
+        if current == str(gpu_count):
+            return False
+        if current is None and gpu_count <= 1:
+            return False
+        limits[resource_name] = str(gpu_count)
+        try:
+            self._apps.replace_namespaced_deployment(
+                name, namespace, body=deployment,
+                _request_timeout=_K8S_REQUEST_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            raise RpcWorkerClusterError(
+                f"update RPC Worker Deployment {namespace}/{name} container "
+                f"limit failed; {exc}"
+            ) from exc
+        return True
 
     def _wait_for_zero_replicas(
         self, lease: RpcWorkerLease, *, timeout: float, interval: float,
